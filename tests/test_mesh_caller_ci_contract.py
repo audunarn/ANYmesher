@@ -129,7 +129,7 @@ def test_diagnostic_boolean_routes_only_diagnostic_and_retains_normal_full_condi
 
 CURRENT_GEOMETRY_REF='64a89ebf8c3261db417a038c4f5dfcf4914a993d'
 OLD_GEOMETRY_REF='f645523c8006efe61e94678a5056fba3c9a6a39d'
-OLD_MESHER_REF='b796ac5894624cc88107d16abe7f7e41a9566fa7'
+OLD_MESHER_REF='aa19c0fa6b796a0d7cb1793a87840f52899dfa24'
 
 
 def owner_checkout_pins(text):

@@ -1,14 +1,12 @@
 """Produce one cold six-case frozen-source S0 baseline for this exact CI image.
 
-No build, installation, numerical override, cache reset or golden update occurs.
-The reviewed manual Mac diagnostic remains a separate diagnostic-only entrypoint.
-In CI a failed run is reported but does not stop the test legs, and a reviewed
-build-file change moves the frozen reference: see docs/ci-s0-baseline.md.
+The frozen native extension is built from its own Git archive when the current
+runtime uses native code. The manual Mac diagnostic is a separate entry point.
 """
 from __future__ import annotations
 
 import argparse
-import ast
+import importlib.machinery
 import importlib
 import io
 import json
@@ -17,7 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tomllib
+import sysconfig
 import traceback
 import zipfile
 
@@ -27,7 +25,7 @@ sys.path.insert(0, str(TOOLS.parent / 'tests'))
 import _s0_baseline_contract as contract
 from diagnostic_s0_mac import ENV, inventory, supervise, write
 
-# Complete native inputs at the full-CI frozen ref (the manual diagnostic uses its own).
+# Candidate compiler and adapter inputs checked against its own commit.
 BUILD_FILES = (
     'setup.py', 'MANIFEST.in', 'src/anymesher/_native.cpp',
     'src/anymesher/_triangulation_native.hpp', 'src/anymesher/_quality_pipeline_native.hpp',
@@ -57,45 +55,26 @@ def lf(body):
     return body.replace(b'\r\n', b'\n')
 
 
-def compiler_proof(old_repo, current_repo):
-    """Exact Git blobs plus current working inputs; only the adopted metadata deltas."""
+def compiler_proof(current_repo):
+    """Bind each working candidate compiler input to its own revision."""
     rows = {}
-    for name in BUILD_FILES:
-        old = git_bytes(old_repo, 'show', contract.REFS['mesher'] + ':' + name)
+    for name in (*BUILD_FILES, 'pyproject.toml'):
         current = git_bytes(current_repo, 'show', 'HEAD:' + name)
-        assert old == current, 'native compiler/adapter Git blob changed: ' + name
         assert lf((current_repo / name).read_bytes()) == lf(current), 'working compiler input changed: ' + name
-        rows[name] = contract.hash_bytes(old)
-    old_py = git_bytes(old_repo, 'show', contract.REFS['mesher'] + ':pyproject.toml')
-    current_py = (current_repo / 'pyproject.toml').read_bytes()
-    configs = [tomllib.loads(body.decode()) for body in (old_py, current_py)]
-    python = [config['project'].pop('requires-python') for config in configs]
-    assert python == ['>=3.11', '>=3.14'], 'unexpected Python requirement change'
-    classifiers = [config['project'].pop('classifiers') for config in configs]
-    retired = ['Programming Language :: Python :: 3.' + minor for minor in ('11', '12', '13')]
-    assert all(classifiers[0].count(name) == 1 for name in retired), 'unexpected historical classifiers'
-    assert classifiers[1] == [name for name in classifiers[0] if name not in retired], 'unexpected classifier change'
-    assert configs[0] == configs[1], 'build-system/version/config differs beyond the adopted metadata exceptions'
-    tree = ast.parse(git_bytes(old_repo, 'show', contract.REFS['mesher'] + ':setup.py').decode())
-    imports = sorted({n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} |
-                     {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names})
-    assert all(name and name.split('.')[0] in ('__future__', 'os', 'shutil', 'sys', 'pathlib', 'setuptools')
-               for name in imports), 'setup imports geometry/build-generated owner constants'
-    return dict(exact_git_blobs=rows, setup_imports=imports,
-                pyproject_sha256=[contract.hash_bytes(old_py), contract.hash_bytes(current_py)],
-                exceptions=dict(requires_python=python, retired_classifiers=retired),
-                remaining_parsed_build_version_config_equal=True,
-                newline_policy='working checkout CRLF is recorded; Git compiler blobs compare byte-for-byte')
+        rows[name] = contract.hash_bytes(current)
+    return dict(candidate_inputs=rows)
 
 
-def archive_source(repo, ref, output):
+def archive_source(repo, ref, output, *extra):
     assert git_bytes(repo, 'rev-parse', ref + '^{commit}').decode().strip() == ref
-    body = git_bytes(repo, 'archive', '--format=zip', ref, 'src')
+    body = git_bytes(repo, '-c', 'core.autocrlf=false', 'archive', '--format=zip', ref, 'src', *extra)
     output.mkdir()
     with zipfile.ZipFile(io.BytesIO(body)) as archive:
         for item in archive.infolist():
             path = Path(item.filename)
-            assert not path.is_absolute() and '..' not in path.parts and path.parts[0] == 'src'
+            assert not path.is_absolute() and '..' not in path.parts
+            assert (path.parts[0] == 'src' or path.as_posix() in extra or
+                    (item.is_dir() and any(path in Path(name).parents for name in extra)))
         archive.extractall(output)
     return dict(commit=ref, archive_sha256=contract.hash_bytes(body), source=inventory(output / 'src'))
 
@@ -123,21 +102,27 @@ def loader_payload(package_root, current_repo):
                 scope='actual native artifact, with explicitly declared loader adaptation; not pure Git source')
 
 
-def add_loader(old_init, patch):
-    original = old_init.read_bytes()
-    if not patch:
-        return dict(original_sha256=contract.hash_bytes(original), overlay_sha256=contract.hash_bytes(original), patch='none')
-    source = original.decode()
-    tree = ast.parse(source)
-    prefix = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == '__future__']
-    assert prefix, 'old loader has no declared future-import insertion anchor'
-    line = max(node.end_lineno for node in prefix)
-    lines = source.splitlines(keepends=True)
-    lines.insert(line, patch)
-    old_init.write_text(''.join(lines), encoding='utf8', newline='')
-    return dict(original_sha256=contract.hash_bytes(original), overlay_sha256=contract.file_hash(old_init),
-                patch_sha256=contract.hash_bytes(patch.encode()), insertion_after_line=line,
-                scope='explicit non-Git loader-only overlay; old numerical source retained')
+def prepare_frozen_extension(root, output, required):
+    """Build with the original setup.py and verify every archived input after compilation."""
+    pristine = inventory(root)
+    package = root / 'src' / 'anymesher'
+    assert not any(p.name.startswith('_native') and p.name.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES))
+                   for p in package.iterdir()), 'frozen archive contains an extension'
+    assert all(pristine.get(name) == digest for name, digest in contract.FROZEN_INPUTS.items()), 'original compiler inputs differ from pinned Git blobs'
+    proof = dict(input_sha256=pristine, extension={}, terminal=None)
+    if required:
+        build_lib = output / 'build-lib'
+        command = [sys.executable, '-I', '-B', 'setup.py', 'build_ext', '--force',
+                   '--build-temp', str(output / 'build-temp'), '--build-lib', str(build_lib)]
+        env = dict(os.environ, ANYMESHER_REQUIRE_NATIVE='1', ANYMESHER_DISABLE_NATIVE='0')
+        terminal = supervise(command, root, env, output / 'build-process')
+        assert contract.completed_build(terminal), 'frozen native build failed or cleanup incomplete'
+        assert inventory(root) == pristine, 'archived inputs changed during frozen build'
+        binary = build_lib / 'anymesher' / ('_native' + sysconfig.get_config_var('EXT_SUFFIX'))
+        assert binary.is_file() and not binary.is_symlink(), 'missing frozen build product'
+        shutil.copyfile(binary, package / binary.name)
+        proof.update(extension={binary.name: contract.file_hash(binary)}, terminal=terminal)
+    return proof
 
 
 def child(config_path):
@@ -162,7 +147,7 @@ def child(config_path):
         geometry_backend = contract.checked_geometry_backend(anygeometry.backend_info())
         assert geometry_backend['effective'] == config['geometry_backend']['effective'], 'old/current geometry backend differs'
         native = contract.native_identity(anymesher)
-        assert native['extension'] == config['native']['extension'] and native['libraries'] == config['native']['libraries'], 'old/current native payload differs'
+        assert native['extension'] == config['frozen_extension'] and not native['libraries'], 'unexpected frozen extension payload'
         assert fixture.GOLDEN == contract.HISTORICAL
         from anymesher.native import _run_reference_native_seed
         target = _run_reference_native_seed.__code__
@@ -192,7 +177,8 @@ def child(config_path):
         assert geometry_backend == contract.checked_geometry_backend(anygeometry.backend_info()), 'old geometry backend drift'
         write(output / 'origins.json', dict(geometry=anygeometry.__file__, geometry_backend=geometry_backend,
               mesher=anymesher.__file__,
-              fixture=fixture.__file__, native=native, runtime=config['runtime']))
+              fixture=fixture.__file__, extension_origin=str(Path(extension.__file__).resolve()) if extension else None,
+              native=native, runtime=config['runtime']))
     except BaseException as error:
         failure = dict(type=type(error).__name__, message=str(error), traceback=traceback.format_exc())
     finally:
@@ -209,10 +195,11 @@ def run(args):
     geometry_repo = args.geometry_source.resolve()
     old_m_repo = args.old_mesher.resolve()
     old_g_repo = args.old_geometry.resolve()
-    proof = compiler_proof(old_m_repo, current_repo)
+    proof = compiler_proof(current_repo)
     write(output / 'compiler-proof.json', proof)
     old_g = archive_source(old_g_repo, contract.REFS['geometry'], output / 'old-geometry')
-    old_m = archive_source(old_m_repo, contract.REFS['mesher'], output / 'old-mesher')
+    old_m = archive_source(old_m_repo, contract.REFS['mesher'], output / 'old-mesher',
+                           'setup.py', 'pyproject.toml', 'README.md', 'MANIFEST.in', 'docs/LICENSE.md')
     import anygeometry
     import anymesher
     package_root = Path(anymesher.__file__).resolve().parent
@@ -220,28 +207,24 @@ def run(args):
     # Wheel mode deliberately binds installed/artifact package source to this checkout, rather than shadowing it.
     payload = loader_payload(package_root, current_repo)
     identity = contract.current_identity()
+    if os.environ.get('ANYMESHER_REQUIRE_NATIVE', '').lower() in ('1', 'true'):
+        assert identity['native']['extension'], 'required candidate native extension is absent'
     fixtures = output / 'fixtures'
     fixtures.mkdir()
     for name in contract.FIXTURES:
         shutil.copyfile(current_repo / 'tests' / name, fixtures / name)
     fixture_hashes = contract.fixture_identity(fixtures)
     contract.validate_fixture_contract(fixtures)
-    overlay = output / 'old-mesher' / 'src' / 'anymesher'
-    loader = add_loader(overlay / '__init__.py', payload['bootstrap'])
-    for name in identity['native']['extension']:
-        shutil.copyfile(package_root / name, overlay / name)
-    for name in identity['native']['libraries']:
-        destination = overlay.parent / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(package_root.parent / name, destination)
+    old_source = output / 'old-mesher' / 'src'
+    frozen_build = prepare_frozen_extension(output / 'old-mesher', output, bool(identity['native']['extension']))
     write(output / 'provenance.json', dict(old_geometry=old_g, old_mesher=old_m, compiler=proof,
-          actual_package_loader=payload, old_overlay_loader=loader,
+          actual_package_loader=payload, frozen_build=frozen_build,
           current_geometry_commit=git_bytes(geometry_repo, 'rev-parse', 'HEAD').decode().strip(),
           current_mesher_commit=git_bytes(current_repo, 'rev-parse', 'HEAD').decode().strip(),
           actual_current_origins=dict(geometry=anygeometry.__file__, mesher=anymesher.__file__)))
-    config = dict(geometry=str(output / 'old-geometry' / 'src'), mesher=str(overlay.parent),
+    config = dict(geometry=str(output / 'old-geometry' / 'src'), mesher=str(old_source),
                   fixtures=str(fixtures), output=str(output / 'cold'),
-                  runtime=identity['runtime'], native=identity['native'], geometry_backend=identity['geometry_backend'])
+                  runtime=identity['runtime'], frozen_extension=frozen_build['extension'], geometry_backend=identity['geometry_backend'])
     write(output / 'child-config.json', config)
     command = [sys.executable] + (['-I'] if sys.flags.isolated else []) + ['-B', str(Path(__file__).resolve()), '--child', str(output / 'child-config.json')]
     env = dict(os.environ, **ENV)
@@ -252,13 +235,20 @@ def run(args):
     assert contract.completed(terminal), 'cold child did not complete with verified cleanup'
     cold = json.loads((output / 'cold' / 'cold-result.json').read_text())
     assert cold['failure'] is None and cold['source_unchanged'] is True
+    expected_sources = dict(old_m['source'])
+    expected_sources.update({'anymesher/' + name: digest for name, digest in frozen_build['extension'].items()})
+    assert inventory(old_source) == expected_sources, 'frozen mesher differs from archive and independent build'
+    assert inventory(output / 'old-geometry' / 'src') == old_g['source'], 'frozen geometry differs from archive'
+    assert fixture_hashes == contract.fixture_identity(fixtures), 'cold fixture drift'
     assert identity == contract.current_identity(), 'current runtime/native/source drifted during old child'
     assert fixture_hashes == contract.fixture_identity(current_repo / 'tests'), 'fixture drift'
-    assert proof == compiler_proof(old_m_repo, current_repo), 'compiler source drift'
+    assert proof == compiler_proof(current_repo), 'compiler source drift'
     for name in contract.CASES:
         shutil.copyfile(output / 'cold' / (name + '.bin'), output / (name + '.bin'))
-    manifest = dict(schema=1, refs=contract.REFS, order=list(contract.CASES), historical_golden=contract.HISTORICAL,
-                    identity=identity, fixtures=fixture_hashes, completed=True, source_unchanged=True,
+    manifest = dict(schema=2, refs=contract.REFS, order=list(contract.CASES), historical_golden=contract.HISTORICAL,
+                    identity=identity, frozen_extension=frozen_build['extension'],
+                    cold_extension_origin=json.loads((output / 'cold' / 'origins.json').read_text())['extension_origin'],
+                    provenance_sha256=contract.file_hash(output / 'provenance.json'), fixtures=fixture_hashes, completed=True, source_unchanged=True,
                     terminal=terminal, cases=cold['cases'],
                     scope='same-runtime frozen-old cold versus current warm represented bytes; not geometric accuracy/native qualification')
     path = output / 'manifest.json'

@@ -18,8 +18,12 @@ def packet(tmp_path):
     for name in contract.CASES:
         (tmp_path / (name + '.bin')).write_bytes(raw)
         rows.append(dict(case=name, nodes=1, quads=0, tris=1, bytes=len(raw), sha256=contract.hash_bytes(raw)))
-    value = dict(schema=1, refs=contract.REFS, order=list(contract.CASES),
-                 historical_golden=contract.HISTORICAL, identity={'runtime': 'unit'}, fixtures={'fixture': 'unit'},
+    provenance = tmp_path / 'provenance.json'
+    data = {'old_' + name: dict(commit=ref, archive_sha256='1' * 64) for name, ref in contract.REFS.items()}
+    data['frozen_build'] = dict(extension={}, terminal=None, input_sha256=contract.FROZEN_INPUTS)
+    provenance.write_text(json.dumps(data))
+    value = dict(schema=2, provenance_sha256=contract.file_hash(provenance), frozen_extension={}, cold_extension_origin=None, refs=contract.REFS, order=list(contract.CASES),
+                 historical_golden=contract.HISTORICAL, identity={'runtime': 'unit', 'native': {'extension': {}}}, fixtures={'fixture': 'unit'},
                  source_unchanged=True, completed=True, cases=rows,
                  terminal=dict(status='completed', exit_code=0, cleanup_verified=True, remaining_owned=[], errors=[]))
     return raw, value
@@ -39,7 +43,7 @@ def test_packet_exact_raw_and_counts(tmp_path):
 
 
 @pytest.mark.parametrize('field,replacement', [
-    ('schema', 2), ('refs', {}), ('order', list(reversed(contract.CASES))),
+    ('schema', 1), ('frozen_extension', {'test': 'bad'}), ('provenance_sha256', 'bad'), ('refs', {}), ('order', list(reversed(contract.CASES))),
     ('historical_golden', {}), ('identity', {}), ('fixtures', {}),
     ('source_unchanged', False), ('completed', False),
 ])
@@ -144,11 +148,6 @@ def test_loader_patch_is_explicit_and_no_other_python_drift_allowed(tmp_path):
     (actual / '__init__.py').write_text(original.replace('annotations\n', 'annotations\n' + module.BOOTSTRAP))
     result = module.loader_payload(actual, tmp_path / 'source')
     assert result['bootstrap'] == module.BOOTSTRAP
-    before = contract.file_hash(source / '__init__.py')
-    adaptation = module.add_loader(source / '__init__.py', result['bootstrap'])
-    assert adaptation['original_sha256'] == before
-    assert adaptation['overlay_sha256'] != before
-    assert 'non-Git' in adaptation['scope']
     (actual / '__init__.py').write_text(original + '\nx = 2\n')
     with pytest.raises(AssertionError, match='loader'):
         module.loader_payload(actual, tmp_path / 'source')
@@ -171,6 +170,7 @@ def test_ci_runs_and_reports_the_cold_baseline_in_both_full_profiles():
         assert "steps.s0_old_geometry.outcome == 'success'" in step and "steps.s0_old_mesher.outcome == 'success'" in step
         assert 'tools/ci_s0_baseline.py' in step and '--github-env s0-binding.env' in step
         assert 'GITHUB_ENV' not in step  # the producer never writes the job environment
+        assert 'ANYMESHER_REQUIRE_NATIVE: "1"' in step
         report = job.split('- name: Report the S0 result', 1)[1].split('\n      - ', 1)[0]
         assert 'if: always()' in report and 'continue-on-error' not in report
         assert '${{ steps.s0.outcome }}' in report
@@ -433,3 +433,25 @@ def test_containment_rescans_until_no_owned_process_is_left(tmp_path, monkeypatc
     monkeypatch.setattr(time, 'sleep', lambda seconds: None)
     assert module.contain(tmp_path) == []
     assert scans == []
+
+@pytest.mark.parametrize('fault', ['wrong_mesher', 'wrong_geometry', 'missing_input', 'changed_input',
+                                   'wrong_mode', 'source_only_with_origin'])
+def test_resealed_frozen_build_provenance_must_match_original(tmp_path, fault):
+    _, row = packet(tmp_path)
+    path = tmp_path / 'provenance.json'
+    data = json.loads(path.read_bytes())
+    if fault in ('wrong_mesher', 'wrong_geometry'):
+        data['old_' + fault.split('_')[1]]['commit'] = '0' * 40
+    elif fault == 'missing_input':
+        del data['frozen_build']['input_sha256']['setup.py']
+    elif fault == 'changed_input':
+        data['frozen_build']['input_sha256']['setup.py'] = '0' * 64
+    elif fault == 'wrong_mode':
+        data['frozen_build']['extension'] = row['frozen_extension'] = {'_native.so': 'a' * 64}
+    else:
+        row['cold_extension_origin'] = '/wrong'
+    path.write_text(json.dumps(data))
+    row['provenance_sha256'] = contract.file_hash(path)
+    manifest, seal = save(tmp_path, row)
+    with pytest.raises(AssertionError):
+        contract.load_packet(manifest, seal, identity=row['identity'], fixtures=row['fixtures'])

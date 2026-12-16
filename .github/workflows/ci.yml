@@ -107,7 +107,7 @@ jobs:
         continue-on-error: true
         with:
           repository: audunarn/ANYmesh
-          ref: b796ac5894624cc88107d16abe7f7e41a9566fa7
+          ref: aa19c0fa6b796a0d7cb1793a87840f52899dfa24
           path: .s0-old-mesher
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -131,6 +131,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          ANYMESHER_REQUIRE_NATIVE: "1"
           # Inherited by every S0 descendant; the report step kills what carries it.
           ANYMESHER_S0_OWNER: s0-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
         run: |
@@ -313,7 +314,7 @@ jobs:
         continue-on-error: true
         with:
           repository: audunarn/ANYmesh
-          ref: b796ac5894624cc88107d16abe7f7e41a9566fa7
+          ref: aa19c0fa6b796a0d7cb1793a87840f52899dfa24
           path: .s0-old-mesher
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -346,6 +347,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          ANYMESHER_REQUIRE_NATIVE: "1"
           # Inherited by every S0 descendant; the report step kills what carries it.
           ANYMESHER_S0_OWNER: s0-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
         run: |

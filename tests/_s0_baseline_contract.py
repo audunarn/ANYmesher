@@ -24,7 +24,7 @@ CASES = ('planar', 'cylinder', 'cone', 'ruled', 'coons', 'native_nurbs')
 FIXTURES = ('test_qf_nurbs_s0_characterisation.py', 'test_curved_native_qualification.py',
             'test_cylindrical_atlas_binding.py')
 REFS = {'geometry': 'f645523c8006efe61e94678a5056fba3c9a6a39d',
-        'mesher': 'b796ac5894624cc88107d16abe7f7e41a9566fa7'}
+        'mesher': 'aa19c0fa6b796a0d7cb1793a87840f52899dfa24'}
 HISTORICAL = {
     'planar': '357065ccbca528c3d08905e9f38473141781069f9fd8db668cada0731565af67',
     'cylinder': '1b7a9cdfdfb3563f4ac95817ff63f77d510050c436f60476e108ea3c211d8949',
@@ -91,6 +91,8 @@ def native_identity(package):
     if spec is not None:
         assert spec.origin and Path(spec.origin).resolve().parent == root, 'native image escaped package'
         assert any(spec.origin.endswith(s) for s in importlib.machinery.EXTENSION_SUFFIXES), 'not a native extension'
+        loaded = importlib.import_module(package.__name__ + '._native')
+        assert Path(loaded.__file__).resolve() == Path(spec.origin).resolve(), 'unexpected loaded extension'
         binaries[Path(spec.origin).name] = file_hash(spec.origin)
     libraries = {}
     for directory in (root / '.dylibs', root.parent / (root.name + '.libs')):
@@ -201,10 +203,74 @@ def validate_raw(body, row):
     assert offset == len(body)
 
 
+FROZEN_INPUTS = {
+    'setup.py': '85e1eda7708475ce5d35196c466da55c21f0d65a7513a51d16df5f74e37e2d56',
+    'pyproject.toml': '38cc8673c7907ff173d5ee0e2b2cb1be10bcf221df63adabd5afa73766d91984',
+    'README.md': '52719792c3cca9fbe1f6ab0ac215b66f08d304e303795fc545931dc963e0a8e9',
+    'docs/LICENSE.md': '05f22c18e21e05c04a41cfe7bad0a9fde3b604ac9b325da9a65b169506b411aa',
+    'MANIFEST.in': '80388bbf95d4a374aebc67807d990ec2e12d396f91838e6b8d60769e1c4b1d8f',
+    'src/anymesher/_native.cpp': '95b03fdab0bc913dc663f61c7939818dfc8acdb5777f3bc7a16c5189228481ed',
+    'src/anymesher/_native_t3_storage.hpp': '383e43dac25553293bd7b41348e177d41270bef9c63649467ae2fdd0791771aa',
+    'src/anymesher/_native_v2.hpp': 'a38758e1e095ff1d0c5d5f680d08a5c0264b56aa93a94282e3b71d865cd4e14d',
+    'src/anymesher/_quality_pipeline_native.hpp': 'de8f3f17460010e57d2839c82cfca479eda2cbc2119a0edf380f419fa22d81b3',
+    'src/anymesher/_triangulation_native.hpp': '9410bf7582b03d31408c732166e457bb67674b12985bd20f1805d7c1cf86a167',
+    'src/anymesher/native.py': '0f7f9abc1f42857803e0825b4150e4f0acfed4aa420a3e19dbc326fc67610175',
+    'src/anymesher/native_cpp.py': '2e237a740b1eeafc74ac0d8c5d6ad33beeec09aac42b65f04509c119330d9475',
+}
+
+
 def completed(terminal):
     return (terminal['status'] == 'completed' and type(terminal['exit_code']) is int and
             terminal['exit_code'] == 0 and terminal['cleanup_verified'] is True and
             terminal['remaining_owned'] == [] and terminal['errors'] == [])
+
+
+def completed_build(terminal):
+    if completed(terminal):
+        return True
+    # MSVC may start VCTIP as an owned descendant. The supervisor records and
+    # terminates it. Only the toolchain's own telemetry helper has this verdict.
+    if (sys.platform != 'win32' or terminal['status'] != 'descendants_after_root_exit'
+            or not completed(dict(terminal, status='completed'))):
+        return False
+    identities = terminal['identities']
+    helpers = {Path(rec['command'][0]).parent / 'VCTIP.exe' for rec in identities.values()
+               if rec['command'] and Path(rec['command'][0]).is_absolute()
+               and Path(rec['command'][0]).name.lower() == 'cl.exe'}
+    actions = terminal['termination_checks']
+    for action in actions:
+        registered = identities.get(str(action['pid']))
+        argv = action['actual']
+        if (registered != dict(created=action['created'], command=argv) or action['expected'] != argv
+                or len(argv) != 1 or Path(argv[0]) not in helpers):
+            return False
+    return bool(actions)
+
+
+def validate_provenance(path, row, identity):
+    packet = path.parent.resolve()
+    provenance = packet / 'provenance.json'
+    assert provenance.resolve().parent == packet and not provenance.is_symlink()
+    assert provenance.stat().st_size <= MAX_BYTES and file_hash(provenance) == row['provenance_sha256']
+    data = json.loads(provenance.read_bytes())
+    for key, ref in REFS.items():
+        archive = data['old_' + key]
+        assert archive['commit'] == ref and re.fullmatch('[0-9a-f]{64}', archive['archive_sha256'])
+    frozen = data['frozen_build']
+    for name, digest in FROZEN_INPUTS.items():
+        assert frozen['input_sha256'].get(name) == digest, 'frozen build input mismatch'
+    assert frozen['extension'] == row['frozen_extension']
+    assert bool(frozen['extension']) == bool(identity['native']['extension'])
+    if frozen['extension']:
+        assert completed_build(frozen['terminal']), 'frozen build incomplete'
+        assert len(frozen['extension']) == 1
+        name, digest = next(iter(frozen['extension'].items()))
+        assert name in {'_native' + suffix for suffix in importlib.machinery.EXTENSION_SUFFIXES}
+        binary = packet / 'old-mesher' / 'src' / 'anymesher' / name
+        assert binary.resolve() == binary and file_hash(binary) == digest
+        assert row['cold_extension_origin'] == str(binary)
+    else:
+        assert frozen['terminal'] is None and row['cold_extension_origin'] is None
 
 
 def load_packet(path, seal, *, identity, fixtures):
@@ -214,9 +280,10 @@ def load_packet(path, seal, *, identity, fixtures):
     encoded = path.read_bytes()
     assert hash_bytes(encoded) == seal, 'manifest SHA mismatch'
     row = json.loads(encoded)
-    assert row['schema'] == 1 and row['refs'] == REFS and row['order'] == list(CASES), 'reference/order mismatch'
+    assert row['schema'] == 2 and row['refs'] == REFS and row['order'] == list(CASES), 'reference/order mismatch'
     assert row['historical_golden'] == HISTORICAL, 'historical constants changed'
     assert row['identity'] == identity and row['fixtures'] == fixtures, 'runtime/native/source/fixture binding mismatch'
+    validate_provenance(path, row, identity)
     assert row['source_unchanged'] is True and row['completed'] is True and completed(row['terminal']), 'incomplete baseline'
     assert [c['case'] for c in row['cases']] == list(CASES), 'case inventory mismatch'
     result = {}
