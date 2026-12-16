@@ -14,6 +14,13 @@ Native refinement and S3 repair still aim for **30 degrees**.
 Both accept an explicit `min_angle`. A caller can still request and enforce
 a stricter limit.
 
+The quad-first `quad_t3_minimum_angle` setting applies to residual triangles
+and triangles from a failed quad-first face retried on the native route.
+It leaves the Q4 limits and explicitly requested triangle-only faces alone.
+The default action is an error. With `quad_t3_angle_action="warning"`, a
+miss records the count and up to 20 final cell IDs per face and prevents
+certification. Strict certification rejects warning-only requests.
+
 Mesh validity is always required. Invalid topology, non-finite or inverted
 elements, invalid owner projection, broken conformity, and changed protected
 boundary or midside identities remain errors regardless of target enforcement.

@@ -377,3 +377,31 @@ def test_area_reporting_blocks_cancelled_or_stale_result(mutate):
     with pytest.raises(m.MeshError, match="changed" if mutate else "cancelled"):
         m.generate_hybrid_mesh_result(model, target_size=.25, element_policy="quad-first",
                                       cancellation_check=check)
+
+
+def test_fallback_preserves_angle_warning_and_strict_refusal(monkeypatch):
+    import anymesher.hybrid as h
+    from anymesher.quad.quality_gate import corner_metrics
+
+    model, (face,) = plates()
+
+    def reject(*args, **kwargs):
+        raise h.QuadQualityRejected("forced quality refusal")
+
+    monkeypatch.setattr(h, "_quad_first_execute_faces", reject)
+    options = dict(target_size=.5, element_policy="quad-first",
+                   quad_t3_minimum_angle=59., quad_t3_angle_action="warning")
+    with pytest.raises(m.MeshError, match="strict certification"):
+        m.generate_hybrid_mesh_result(model, certification_mode="strict", **options)
+    result = m.generate_hybrid_mesh_result(model, **options)
+    mesh = result.mesh
+    expected = sorted(e for e, nodes in mesh.tris.items()
+                      if corner_metrics([mesh.nodes[n] for n in nodes])[0] < 59.)
+    diagnostics = mesh.hybrid_diagnostics
+    assert expected and not result.certifiable and not diagnostics["certifiable"]
+    assert diagnostics["element_policy"]["fallback_faces"] == [face]
+    assert diagnostics["t3_angle_rule"] == dict(minimum_angle=59., action="warning",
+                                                warning_count=len(expected))
+    record = diagnostics["validation"]["faces"][face]
+    assert record["t3_angle_warning_count"] == len(expected)
+    assert record["t3_angle_warning_cells"] == expected[:20]

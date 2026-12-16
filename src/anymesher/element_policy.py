@@ -1,4 +1,5 @@
 """Resolve source-face element contracts and admit only completed meshes."""
+from dataclasses import replace
 from math import degrees, fsum
 from numbers import Integral
 
@@ -55,8 +56,17 @@ def _corner_summary(mesh, elements, check):
     return fsum(areas()), summary
 
 
-def _check_fallback_angles(mesh, faces, minimum):
+def _check_fallback_angles(result, faces, options):
+    """Apply the original residual-T3 rule to the final native retry IDs."""
+    from .quad.quality_gate import validate_triangle_angle_rule
+
+    mesh = result.mesh
+    minimum, action = validate_triangle_angle_rule(
+        options.get("quad_t3_minimum_angle", 15.), options.get("quad_t3_angle_action", "error"))
+    diagnostics = mesh.hybrid_diagnostics
     for face in faces:
+        count = 0
+        cells = []
         for element in mesh.elements_of_face.get(face, ()):
             if element not in mesh.tris:
                 raise MeshError(f"triangle retry produced a quad on face {face}")
@@ -66,8 +76,25 @@ def _check_fallback_angles(mesh, faces, minimum):
             sine = np.linalg.norm(np.cross(sides, opposite), axis=1)
             cosine = np.sum(sides * opposite, axis=1)
             angle = degrees(float(np.min(np.arctan2(sine, cosine))))
-            if not np.isfinite(angle) or angle <= 0 or angle < minimum:
+            if not np.isfinite(angle) or angle <= 0 or (angle < minimum and action == "error"):
                 raise MeshError(f"triangle retry on face {face} failed angle admission at element {element}")
+            if angle < minimum:
+                count += 1
+                if len(cells) < 20:
+                    cells.append(element)
+        if action == "warning":
+            records = diagnostics.setdefault("validation", {}).setdefault("faces", {})
+            records.setdefault(face, {}).update(t3_angle_warning_count=count,
+                                                 t3_angle_warning_cells=cells)
+    if action == "warning":
+        total = sum(record.get("t3_angle_warning_count", 0)
+                    for record in diagnostics["validation"]["faces"].values())
+        diagnostics["t3_angle_rule"] = dict(minimum_angle=minimum, action=action,
+                                            warning_count=total)
+        if total:
+            diagnostics["certifiable"] = False
+            return replace(result, certifiable=False)
+    return result
 
 
 def _record(mesh, policies, reasons, *, constrained=False, material=False, strategies=None, check=None):
@@ -261,7 +288,7 @@ def generate_with_policy(generate, geometry, *, element_policy=None, face_elemen
         if geometry.revision != revision:
             raise MeshError("geometry changed during element policy selection")
         if reasons:
-            _check_fallback_angles(result.mesh, reasons, options.get("quad_t3_minimum_angle", 15.))
+            result = _check_fallback_angles(result, reasons, options)
         _record(result.mesh, policies, reasons, strategies=result.strategy_by_face, check=options.get("cancellation_check"))
         if geometry.revision != revision:
             raise MeshError("geometry changed during element policy selection")
