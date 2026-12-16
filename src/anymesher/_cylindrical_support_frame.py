@@ -27,7 +27,7 @@ from anygeometry.surfaces import CoonsSurface, Cylinder, _evaluate_surface_many,
 
 from .errors import MeshError
 
-# GeometryModel.face_trim_loops_uv default, used by project_to_face(_many).
+# GeometryModel.face_trim_loops_uv default, used for the winding check only.
 _TRIM_CURVE_SAMPLES = 17
 
 # Ruled-strip orientation certificate (MESH-B fix round 2), see _certify_ruled_strip.
@@ -342,10 +342,41 @@ def _certify_ruled_strip(owner, face, surface) -> dict:
     return certificate
 
 
+class _ProjectionSource:
+    """One lazy, detached coordinate evaluator per binding preparation.
+
+    The native Cylinder route handles the material boundary band, partial
+    charts and owner refusal policy. A sampled polygon cannot reproduce those
+    decisions. Clear only an admitted face's display map on first use. All
+    binding, orientation and publication evidence stays on the real owner.
+    """
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.revision = owner.revision
+        self.model = None
+
+    def for_frame(self, frame):
+        owner = frame.owner
+        if owner is not self.owner or owner.revision != self.revision:
+            raise MeshError("support-frame cylinder projection is stale")
+        # Do not read or populate the cache with provisional trim edits.
+        committed = owner._transaction_journal is None
+        model = self.model if committed else None
+        if model is None:
+            model = owner.clone(include_features=False)
+        if model.faces[frame.face_id].parameterization is not None:
+            model.set_face_parameterization(frame.face_id, None)
+        if committed:
+            self.model = model
+        return model
+
+
 class CylinderSupportFrame:
     """Face queries of one parameterized Cylinder face, in its support frame."""
 
-    __slots__ = ("owner", "face_id", "face", "surface", "_trim_loops", "orientation_certificate")
+    __slots__ = ("owner", "face_id", "face", "surface", "_trim_loops", "orientation_certificate",
+                 "_projection")
 
     def __init__(self, owner, face_id: int) -> None:
         if type(owner) is not GeometryModel:
@@ -360,6 +391,7 @@ class CylinderSupportFrame:
         self.face_id = int(face_id)
         self.face = face
         self.surface = surface
+        self._projection = _ProjectionSource(owner)
         self._trim_loops = None
         self.orientation_certificate = None
         self._admit_orientation()
@@ -494,38 +526,15 @@ class CylinderSupportFrame:
             self._trim_loops = tuple(polygon(loop) for loop in (self.face.loop,) + tuple(self.face.holes))
         return tuple(loop.copy() for loop in self._trim_loops)
 
-    def _project_builtin(self, targets, trim_loops):
-        owner = self.owner
-        uv, inside_domain = owner._builtin_projection_uv_many(self.surface, targets)
-        projected = _evaluate_surface_many(self.surface, uv).reshape((-1, 3))
-        inside_trim = owner._points_in_face_trim(uv, trim_loops)
-        for index in np.flatnonzero(~(inside_domain & inside_trim)):
-            # Frame-free: the closest point of the face's boundary edges.
-            boundary = owner._closest_face_boundary_point(self.face_id, targets[index])
-            projected[index] = boundary
-            uv[index] = np.asarray(self.face_local_uv(self.face_id, boundary), dtype=float)
-        distances = np.linalg.norm(projected - targets, axis=1)
-        return projected, uv, distances
+    def share_projection_with(self, other):
+        if self.owner is not other.owner or self._projection.revision != other._projection.revision:
+            raise MeshError("cannot share support projections across owners or revisions")
+        self._projection = other._projection
 
     def project_to_face(self, face_id, point):
-        target = np.asarray(point, dtype=float)
-        if target.shape != (3,) or not np.all(np.isfinite(target)):
-            raise GeometryError("projection point must be a finite 3-vector")
-        trim_loops = self.face_trim_loops_uv(face_id)
-        projected, uv, distances = self._project_builtin(target.reshape(1, 3), trim_loops)
-        return projected[0], (float(uv[0, 0]), float(uv[0, 1])), float(distances[0])
+        self._check(face_id)
+        return self._projection.for_frame(self).project_to_face(self.face_id, point)
 
     def project_to_face_many(self, face_id, xyz, initial_uv=None):
         self._check(face_id)
-        points = np.asarray(xyz, dtype=float)
-        if points.ndim == 1 and points.size == 0:
-            points = points.reshape(0, 3)
-        if points.ndim == 1 and points.shape == (3,):
-            points = points.reshape(1, 3)
-        if points.ndim != 2 or points.shape[1] != 3 or not np.all(np.isfinite(points)):
-            raise GeometryError("projection points must be a finite (n, 3) array")
-        if initial_uv is not None and len(self.owner._uv_array(initial_uv)) != len(points):
-            raise GeometryError("initial_uv must match the number of projection points")
-        if len(points) == 0:
-            return np.empty((0, 3)), np.empty((0, 2)), np.empty(0)
-        return self._project_builtin(points, self.face_trim_loops_uv(face_id))
+        return self._projection.for_frame(self).project_to_face_many(self.face_id, xyz, initial_uv)

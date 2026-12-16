@@ -8275,6 +8275,7 @@ def generate_hybrid_mesh_result(
     quadratic_material = order == "quadratic" and nurbs_selected
     material_region_bindings = prepare_material_regions(
         geometry, native_faces, source_to_final_faces, order="linear" if quadratic_material else order,
+        quadratic_material=quadratic_material,
         native_options=native_options, supplied_seeding=supplied_seeding,
         edge_overrides=final_overrides or {}, cancellation_check=cancellation_check,
         geometry_approximation_error=geometry_approximation_error)

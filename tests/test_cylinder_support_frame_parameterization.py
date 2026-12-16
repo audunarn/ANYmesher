@@ -451,6 +451,75 @@ def _support_chart(model, face):
     return CylindricalMetricChart.from_geometry(model, face, support_frame_parameterization=True)
 
 
+def test_support_projection_uses_owner_boundary_search_without_mutating_the_display_map():
+    model, face = _mitred_patch(True)
+    twin, same = _mitred_patch(False)
+    original, revision = model.faces[face], model.revision
+    view = _support_chart(model, face).support_view
+    # Halfway between two samples of the lower rail, just below the true
+    # mitre but above the sampled chord. A polygon admits the wrong foot.
+    theta = .3 + math.radians(6.) / 32
+    x, y = 6.5 * math.cos(theta), 6.5 * math.sin(theta)
+    outside = (x, y, math.tan(math.pi / 8) * x - 1.e-6)
+    inside = (x, y, 3.)
+    expected = twin.project_to_face(same, outside)
+    assert expected[2] > 5.e-7
+    for got, want in zip(view.project_to_face(face, outside), expected, strict=True):
+        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
+    batch = [outside, inside]
+    for got, want in zip(view.project_to_face_many(face, batch),
+                         twin.project_to_face_many(same, batch), strict=True):
+        assert got.shape == want.shape and got.tobytes() == want.tobytes()
+    with pytest.raises(GeometryError, match="initial_uv"):
+        view.project_to_face_many(face, batch, initial_uv=[(.5, .5)])
+    assert model.faces[face] is original and model.revision == revision
+    assert isinstance(original.parameterization, CoonsSurface)
+    model.add_point(11., 12., 13.)
+    with pytest.raises(MeshError, match="stale"):
+        view.project_to_face(face, outside)
+    with pytest.raises(MeshError, match="stale"):
+        view.project_to_face_many(face, batch)
+
+
+def test_support_projections_share_one_detached_copy_across_components(monkeypatch):
+    model, face = _mitred_patch(True)
+    other, _ = _mitred_patch(True, z0=10., z1=16.)
+    model.insert_model(other)
+    second, = set(model.faces) - {face}
+    bindings = prepare_bindings(model, (face, second), NativeMeshingOptions(),
+                                support_frame_parameterizations=True)
+    copies = []
+    clone = GeometryModel.clone
+
+    def counted(owner, **kwargs):
+        result = clone(owner, **kwargs)
+        copies.append(result)
+        return result
+
+    monkeypatch.setattr(GeometryModel, "clone", counted)
+    for fid, z in ((face, 3.), (second, 13.), (face, 3.)):
+        binding = bindings[fid]
+        ((_, chart),) = binding.charts
+        point = (6.5 * math.cos(.35), 6.5 * math.sin(.35), z)
+        assert chart.support_view.project_to_face(fid, point)[2] < 1.e-12
+        assert isinstance(model.faces[fid].parameterization, CoonsSurface)
+        binding.validate()
+    assert len(copies) == 1
+    assert copies[0].model_id != model.model_id
+
+    # Provisional edits are visible within their transaction and cannot
+    # contaminate the committed projection evaluator after a rollback.
+    ref = model.entity_ref("edge", model.faces[face].loop[0].edge)
+    with pytest.raises(RuntimeError, match="roll back"):
+        with model.transaction():
+            model.tag(ref, "test-projection")
+            chart.support_view.project_to_face(face, point)
+            assert len(copies) == 2 and copies[-1].tags_for(ref) == model.tags_for(ref)
+            raise RuntimeError("roll back")
+    chart.support_view.project_to_face(face, point)
+    assert len(copies) == 2 and copies[0].tags_for(ref) == model.tags_for(ref)
+
+
 def _radial_dot(model, face, u, v):
     """face normal . the radial direction at the face's own point (support normal, R > 0)."""
     point = model.face_point(face, u, v)
