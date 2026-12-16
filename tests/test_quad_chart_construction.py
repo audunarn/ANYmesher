@@ -196,20 +196,33 @@ def test_graded_developed_cylinder_keeps_the_seam(order):
 @pytest.mark.parametrize("order", ["linear", "quadratic"])
 @pytest.mark.parametrize("kind", ["cone", "ruled", "coons"])
 def test_graded_curved_split_respects_physical_size_and_owner(kind, order):
+    _check_graded_curved_mesh(kind, order, "triangle-split")
+
+
+@pytest.mark.parametrize("order", ["linear", "quadratic"])
+@pytest.mark.parametrize("kind", ["cone", "ruled", "coons"])
+def test_graded_curved_grid_respects_physical_size_and_owner(kind, order):
+    _check_graded_curved_mesh(kind, order, "chart-grid")
+
+
+def _check_graded_curved_mesh(kind, order, backend):
     import numpy as np
     from test_curved_native_qualification import _support_residual
 
     model, face, surface = _model_face(kind)
     before = to_dict(model)
     center = surface.evaluate(.5, .5)
+    # The aligned loop admits a fitted grid until we fix a source chain.
+    overrides = {model.faces[face].loop[0].edge: 12} if backend == "triangle-split" else {}
     result = generate_hybrid_mesh_result(
         model, target_size=.3, order=order, element_policy="all-quad",
+        overrides=overrides,
         refinements=[Refinement(size=.135, radius=.45, center=tuple(center))])
     mesh = result.mesh
     assert to_dict(model) == before
     assert mesh.quads and not mesh.tris
     assert _support_residual(mesh, surface) < 1.e-9
-    assert mesh.hybrid_diagnostics["front"]["faces"][face]["seed_triangulation_backend"] == "triangle-split"
+    assert mesh.hybrid_diagnostics["front"]["faces"][face]["seed_triangulation_backend"] == backend
     near, far = [], []
     for e in mesh.quads:
         corners = mesh.corners_of(e)
@@ -230,7 +243,8 @@ def test_graded_curved_split_respects_physical_size_and_owner(kind, order):
     for edge in model.edges:
         chain = mesh.nodes_of_edge[edge]
         step = 2 if order == "quadratic" else 1
-        assert (len(chain) - 1) % (2 * step) == 0
+        stride = 2 * step if backend == "triangle-split" else step
+        assert (len(chain) - 1) % stride == 0
         for i in range(0, len(chain) - 1, step):
             side, = sides.pop(tuple(sorted((chain[i], chain[i + step]))))
             assert side[2] == (chain[i + 1] if step == 2 else None)
@@ -338,18 +352,42 @@ def test_graded_periodic_opening_quality(order, h):
     assert median(near) < .8*median(far)
 
 
+def _graded_split_options(model, face, surface):
+    # Fixed source divisions exercise the coarse triangle subdivision on
+    # both parametric supports. These counts produce a failed interior star.
+    return dict(
+        target_size=.4, order="quadratic", element_policy="all-quad",
+        overrides={use.edge: count for use, count in
+                   zip(model.faces[face].loop, (6, 8, 6, 8), strict=True)},
+        refinements=[Refinement(size=.1, radius=.43, center=tuple(surface.evaluate(.32, .7)))])
+
+
 @pytest.mark.parametrize("kind", ["coons", "ruled"])
-def test_graded_split_repairs_interior_stars(kind):
+def test_graded_split_repairs_interior_stars(kind, monkeypatch):
+    import numpy as np
+    from anymesher import _child_quality
     from test_curved_native_qualification import _support_residual
     from anymesher.quality import verify_mesh_quality
 
+    repair = _child_quality.repair_children
+    moved_interior = []
+
+    def observe_repair(points, quads, fixed, check, *, stage):
+        original = np.array(points)
+        remaining = repair(points, quads, fixed, check, stage=stage)
+        if stage == "quad-first:split" and remaining == 0:
+            assert np.array_equal(points[:fixed], original[:fixed])
+            moved_interior.append(not np.array_equal(points[fixed:], original[fixed:]))
+        return remaining
+
+    monkeypatch.setattr(_child_quality, "repair_children", observe_repair)
     model, face, surface = _model_face(kind)
     before = to_dict(model)
     stages = set()
     mesh = generate_hybrid_mesh_result(
-        model, target_size=.4, order="quadratic", element_policy="all-quad",
-        cancellation_check=stages.add, refinements=[
-            Refinement(size=.1, radius=.43, center=tuple(surface.evaluate(.32, .7)))]).mesh
+        model, cancellation_check=stages.add, **_graded_split_options(model, face, surface)).mesh
+    assert mesh.hybrid_diagnostics["front"]["faces"][face]["seed_triangulation_backend"] == "triangle-split"
+    assert any(moved_interior)
     assert "quad-first:split quality repair" in stages
     assert mesh.quads and not mesh.tris and to_dict(model) == before
     assert _support_residual(mesh, surface) < 1.e-9
@@ -361,10 +399,11 @@ def test_cancel_graded_chart_work(phase):
     from anymesher import MeshError
     if phase == "quad-first:graded-grid":
         model, _ = _sector_model(True)
-        center = (1, 0, 1)
+        options = dict(target_size=.4, element_policy="all-quad",
+                       refinements=[Refinement(size=.1, radius=.43, center=(1, 0, 1))])
     else:
-        model, _, surface = _model_face("coons")
-        center = tuple(surface.evaluate(.32, .7))
+        model, face, surface = _model_face("coons")
+        options = _graded_split_options(model, face, surface)
     before = to_dict(model)
     error = MeshError("stop graded chart")
 
@@ -373,8 +412,6 @@ def test_cancel_graded_chart_work(phase):
             raise error
 
     with pytest.raises(MeshError) as caught:
-        generate_hybrid_mesh_result(
-            model, target_size=.4, element_policy="all-quad", cancellation_check=cancel,
-            refinements=[Refinement(size=.1, radius=.43, center=center)])
+        generate_hybrid_mesh_result(model, cancellation_check=cancel, **options)
     assert caught.value is error
     assert to_dict(model) == before
