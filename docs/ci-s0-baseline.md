@@ -5,9 +5,9 @@ the same CI runtime. The first run uses a frozen old source: ANYgeometry and ANY
 `tests/_s0_baseline_contract.py::REFS`. The second run uses the current source. The tests in
 `tests/test_qf_nurbs_s0_characterisation.py` and `tests/test_worker_isolation.py` then compare the current
 bytes with that sealed baseline. Before it meshes anything, the script proves that the native build inputs
-(`BUILD_FILES` in `tools/diagnostic_s0_mac.py`) are byte-identical at the frozen mesher ref and at `HEAD`. It
-also checks that `pyproject.toml` differs only by the listed exceptions (including the move to
-Python 3.14 only: `requires-python` and the retired 3.11-3.13 classifiers).
+(`BUILD_FILES` in `tools/ci_s0_baseline.py`) are byte-identical at the frozen mesher ref and at `HEAD`. It
+also checks that `pyproject.toml` differs only by the approved move to
+Python 3.14 only: `requires-python` and the retired 3.11-3.13 classifiers.
 
 ## Result handling (owner decision 2026-11-25)
 
@@ -74,9 +74,8 @@ Move it in the same pull request:
    - `.github/workflows/ci.yml`: both `.s0-old-mesher` checkouts (`pytest` and `wheel-full-linux`)
    - `tests/test_mesh_caller_ci_contract.py`: `OLD_MESHER_REF`
 3. Move the `pyproject.toml` proof together with the ref. `compiler_proof` in `tools/ci_s0_baseline.py`
-   hard-codes the old/new runtime dependencies and the two dev additions as differences between the frozen ref
-   and `HEAD`. Rewrite those assertions to the differences between X and `HEAD`, which are none when X is the
-   build-file commit itself. Update any test that pins them in the same commit.
+   permits only the measured Python requirement and classifier changes. Compare metadata at X and
+   `HEAD` and pin the actual differences in the proof and mutation tests.
 4. If the old ANYgeometry ref cannot run with X, move it the same way. That means `REFS['geometry']`, both
    `.s0-old-geometry` checkouts in `ci.yml`, and `OLD_GEOMETRY_REF` in `tests/test_mesh_caller_ci_contract.py`.
 5. Do not move the manual Mac diagnostic as part of this. `.github/workflows/s0-mac-diagnostic.yml` and
@@ -87,5 +86,5 @@ Move it in the same pull request:
    With a normal merge commit, X stays reachable from `main`.
 
 A build-file change merged without these steps leaves S0 reported as failing on every leg until a later PR
-moves the reference. Status at the time of writing: the frozen mesher ref `aa19c0f` predates the
-`native_cpp.py` changes up to `210e56a`, so S0 reports a compiler-proof failure on `main`.
+moves the reference. The full CI now pins
+`b796ac5894624cc88107d16abe7f7e41a9566fa7`, including the exact-predicate, ghost-seed and finite-hull headers.

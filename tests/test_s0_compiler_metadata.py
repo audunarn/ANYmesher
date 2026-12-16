@@ -25,19 +25,18 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
 ]
-dependencies = ["numpy>=1.26", "ANYgeometry[planar]>=0.4.5,<0.5"]
+dependencies = ["numpy>=1.26", "ANYgeometry[planar]>=0.4.7,<0.5"]
 [project.optional-dependencies]
-dev = ["build>=1.2", "pytest>=8", "twine>=5"]
+dev = ["build>=1.2", "setuptools>=77.0.3", "wheel", "pytest>=8", "twine>=5"]
 '''
-CURRENT = OLD.replace('>=0.4.5,<0.5', '>=0.4.7,<0.5').replace(
-    '"build>=1.2",', '"build>=1.2", "setuptools>=77.0.3", "wheel",').replace(
+CURRENT = OLD.replace(
     'requires-python = ">=3.11"', 'requires-python = ">=3.14"')
 for minor in ('11', '12', '13'):
     CURRENT = CURRENT.replace('  "Programming Language :: Python :: 3.' + minor + '",\n', '')
 
 
 def inputs(monkeypatch, tmp_path, *, current=CURRENT, historical=OLD,
-           git_change=False, working_change=False):
+           git_change=False, working_change=False, changed=None):
     old = tmp_path / 'old'
     current_repo = tmp_path / 'current'
     blobs = {name: b'compiler bytes\n' for name in tool.BUILD_FILES}
@@ -47,7 +46,7 @@ def inputs(monkeypatch, tmp_path, *, current=CURRENT, historical=OLD,
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body.replace(b'\n', b'\r\n'))
     (current_repo / 'pyproject.toml').write_text(current, encoding='utf-8')
-    changed = tool.BUILD_FILES[-1]
+    changed = changed or tool.BUILD_FILES[-1]
     if working_change:
         with (current_repo / changed).open('ab') as stream:
             stream.write(b'working mutation')
@@ -68,11 +67,7 @@ def inputs(monkeypatch, tmp_path, *, current=CURRENT, historical=OLD,
 
 def test_exact_adopted_metadata_and_crlf_working_inputs_are_allowed(monkeypatch, tmp_path):
     proof = tool.compiler_proof(*inputs(monkeypatch, tmp_path))
-    assert proof['exceptions']['dev_addition'] == 'setuptools>=77.0.3'
-    assert proof['exceptions']['dev_wheel_addition'] == 'wheel'
-    assert proof['exceptions']['runtime_dependencies'] == [
-        ['numpy>=1.26', 'ANYgeometry[planar]>=0.4.5,<0.5'],
-        ['numpy>=1.26', 'ANYgeometry[planar]>=0.4.7,<0.5']]
+    assert set(proof['exceptions']) == {'requires_python', 'retired_classifiers'}
     assert set(proof['exact_git_blobs']) == set(tool.BUILD_FILES)
     assert proof['remaining_parsed_build_version_config_equal'] is True
 
@@ -87,7 +82,7 @@ def test_missing_duplicate_versioned_or_case_changed_wheel_is_refused(monkeypatc
 
 @pytest.mark.parametrize('replacement', ['', '"setuptools>=77.0.3", "setuptools>=77.0.3",',
                                           '"setuptools>=78",'])
-def test_original_exact_setuptools_exception_is_preserved(monkeypatch, tmp_path, replacement):
+def test_setuptools_mutations_are_refused(monkeypatch, tmp_path, replacement):
     with pytest.raises(AssertionError):
         tool.compiler_proof(*inputs(monkeypatch, tmp_path,
             current=CURRENT.replace('"setuptools>=77.0.3",', replacement)))
@@ -109,7 +104,7 @@ def test_unknown_config_version_build_runtime_or_dev_changes_are_refused(monkeyp
         tool.compiler_proof(*inputs(monkeypatch, tmp_path, current=current))
 
 
-def test_wheel_must_be_a_current_addition_not_a_changed_old_baseline(monkeypatch, tmp_path):
+def test_changed_historical_dev_dependency_is_refused(monkeypatch, tmp_path):
     old = OLD.replace('"build>=1.2",', '"build>=1.2", "wheel",')
     with pytest.raises(AssertionError):
         tool.compiler_proof(*inputs(monkeypatch, tmp_path, historical=old))
@@ -123,3 +118,12 @@ def test_compiler_git_and_working_mutations_still_refuse(monkeypatch, tmp_path, 
     with pytest.raises(AssertionError, match=message):
         tool.compiler_proof(*inputs(monkeypatch, tmp_path,
             git_change=git_change, working_change=working_change))
+
+
+@pytest.mark.parametrize('name', [
+    '_exact_probe_native.hpp', '_ghost_seed_native.hpp', '_finite_hull_native.hpp',
+])
+def test_new_compiler_headers_are_proven(monkeypatch, tmp_path, name):
+    with pytest.raises(AssertionError, match='native compiler/adapter Git blob changed'):
+        tool.compiler_proof(*inputs(monkeypatch, tmp_path, changed='src/anymesher/' + name,
+                                    git_change=True))

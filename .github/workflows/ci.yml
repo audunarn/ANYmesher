@@ -39,7 +39,7 @@ jobs:
           repository: audunarn/ANYgeometry
           # Current consumer tests/builds require this owner API revision.
           # Numerical evidence corpus and its acceptance checks stay unchanged.
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - run: python -m pip install --no-deps -e .ecosystem/ANYgeometry
@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - run: python -m pip install --upgrade pip
@@ -107,13 +107,13 @@ jobs:
         continue-on-error: true
         with:
           repository: audunarn/ANYmesh
-          ref: aa19c0fa6b796a0d7cb1793a87840f52899dfa24
+          ref: b796ac5894624cc88107d16abe7f7e41a9566fa7
           path: .s0-old-mesher
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -188,7 +188,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -220,7 +220,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -260,7 +260,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: pypa/cibuildwheel@v4.1.1
@@ -313,13 +313,13 @@ jobs:
         continue-on-error: true
         with:
           repository: audunarn/ANYmesh
-          ref: aa19c0fa6b796a0d7cb1793a87840f52899dfa24
+          ref: b796ac5894624cc88107d16abe7f7e41a9566fa7
           path: .s0-old-mesher
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -412,7 +412,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: 64a89ebf8c3261db417a038c4f5dfcf4914a993d
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5

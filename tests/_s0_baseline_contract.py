@@ -24,7 +24,7 @@ CASES = ('planar', 'cylinder', 'cone', 'ruled', 'coons', 'native_nurbs')
 FIXTURES = ('test_qf_nurbs_s0_characterisation.py', 'test_curved_native_qualification.py',
             'test_cylindrical_atlas_binding.py')
 REFS = {'geometry': 'f645523c8006efe61e94678a5056fba3c9a6a39d',
-        'mesher': 'aa19c0fa6b796a0d7cb1793a87840f52899dfa24'}
+        'mesher': 'b796ac5894624cc88107d16abe7f7e41a9566fa7'}
 HISTORICAL = {
     'planar': '357065ccbca528c3d08905e9f38473141781069f9fd8db668cada0731565af67',
     'cylinder': '1b7a9cdfdfb3563f4ac95817ff63f77d510050c436f60476e108ea3c211d8949',
