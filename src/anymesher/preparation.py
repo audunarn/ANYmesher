@@ -506,7 +506,42 @@ def _face_pairs(
                 )
             if len(pairs) % 64 == 0:
                 _cancel(cancellation_check, "structural face broad phase")
-    return tuple(sorted(pairs))
+    # The owner's support box includes the plane's unit square even if it
+    # is far outside the bounded material. Keep candidate accounting above.
+    if not pairs:
+        return ()
+    refined = {}
+    for face_id in sorted({face for pair in pairs for face in pair}):
+        if type(geometry.faces[face_id].surface) is Plane:
+            _cancel(cancellation_check, "structural plate rim broad phase")
+            hits = _plate_rim_candidates(geometry, face_id)
+            if hits is not None:
+                refined[face_id] = hits
+    return tuple((a, b) for a, b in sorted(pairs)
+                 if (a not in refined or b in refined[a]) and (b not in refined or a in refined[b]))
+
+
+def _plate_rim_candidates(geometry, face_id):
+    """An exact straight planar polygon lies in the box of its vertices."""
+    from ._material_region_binding import straight_material_plane
+    if not straight_material_plane(geometry, face_id):
+        return None
+    from anygeometry.planar_exact import ExactPlane
+    from anygeometry.exact_predicates import exact_vector
+    face = geometry.faces[face_id]
+    plane = ExactPlane.from_plane(face.surface)
+    vertices = {v for loop in (face.loop, *face.holes) for use in loop
+                for v in (geometry.edges[use.edge].start, geometry.edges[use.edge].end)}
+    for vertex in vertices:
+        point = geometry.vertex_position(vertex)
+        if plane.world(*plane.uv(point)) != exact_vector(point):
+            return None
+    bounds = geometry.bounds(("vertex", v) for v in sorted(vertices))
+    if bounds is None:
+        return None
+    # Keep the same owner spatial padding as the first broad phase.
+    return {candidate for kind, candidate in geometry.spatial_candidates(
+        bounds[:3], bounds[3:], kinds=("face",)) if kind == "face"}
 
 
 def _straight_edge_bounds(
@@ -1112,6 +1147,16 @@ def prepare_structural_closure(
                 if 'positive-area overlap' in str(error):
                     raise MeshError('positive-area overlap requires Fragment Overlaps to select ownership before meshing: '
                                     +str(error)) from error
+                # Reapplying a saved contact may be refused by the geometry
+                # owner. Keep the typed joint failure for every public route.
+                from ._interior_joint_inputs import face_interior_edges
+                from ._joint_coverage import JointCoverageError
+                affected = {f: tuple(edges) for f in source_faces
+                            if (edges := face_interior_edges(geometry, f))}
+                if affected:
+                    raise JointCoverageError(
+                        f"cannot prepare interior joints on selected faces {affected}: {error}"
+                    ) from error
                 raise MeshError(f"automatic intersection batch preparation failed: {error}") from error
         for name,count in (("maximum_face_records",len(working.faces)),
                            ("maximum_edge_records",len(working.edges))):

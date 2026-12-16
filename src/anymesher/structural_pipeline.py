@@ -363,7 +363,7 @@ class _ConnectivityIndex:
         return value
 
     def face(self, face_id: int) -> _FaceTargetIndex:
-        key = int(face_id)
+        key = self._pipeline._region_owners.get(face_id, int(face_id))
         index = self._faces.get(key)
         if index is None:
             mesh = self._mesh
@@ -452,6 +452,7 @@ class StructuralMeshingPipeline:
         except (TypeError, ValueError) as error:
             raise ValueError("an explicit valid mutation policy is required") from error
         self.view = view
+        self._region_owners: dict[int, int] = {}
         components = build_structural_components(view)
         if active_sheet_ids is not None or active_member_ids is not None:
             active_sheets = frozenset(
@@ -522,7 +523,8 @@ class StructuralMeshingPipeline:
                             (("sheet", sheet_id), ("face", face_id)),
                         )
                     )
-                elif mesh is not None and not mesh.elements_of_face.get(face_id):
+                elif mesh is not None and not mesh.elements_of_face.get(
+                        self._region_owners.get(face_id, face_id)):
                     issues.append(
                         PreflightIssue(
                             "unmeshed-face",
@@ -775,9 +777,9 @@ class StructuralMeshingPipeline:
         A beam meshed at its own size on a shared shell edge has stations that
         differ from the canonical ``nodes_of_edge`` chain, so the axis/offset
         zip used for ordinary beams does not describe it.  Its stations come
-        from the beam elements; an eccentric node's axis point is the coupled
-        shell point (position minus the coupling eccentricity).  ``None`` for
-        every ordinary edge.
+        from the beam elements. On a curved side, shape weights recover
+        the parameter even when the coupled point lies off the arc. Ordinary
+        edges return ``None``.
         """
 
         cache = self._member_station_projection_cache
@@ -820,6 +822,14 @@ class StructuralMeshingPipeline:
         if not independent:
             return None
         threshold = self.view.effective_length(self.view.edge_length(edge_id))
+        from ._independent_beams import CHORD_CURVES, independent_curve_axis
+        if isinstance(self.view.edges[edge_id].curve, CHORD_CURVES):
+
+            stations = independent_curve_axis(self.view, mesh, edge_id, chain, beam_nodes,
+                                            coupling_of, threshold)
+            if cache is not None:
+                cache[("curved-stations", edge_id)] = stations
+            return tuple(sorted((t, node) for node, t in stations.items()))
         stations: dict[int, float] = {}
         for node in beam_nodes:
             point = np.asarray(mesh.nodes[node], dtype=float)
@@ -983,7 +993,7 @@ class StructuralMeshingPipeline:
                 {
                     element
                     for face in faces
-                    for element in mesh.elements_of_face.get(face, ())
+                    for element in mesh.elements_of_face.get(self._region_owners.get(face, face), ())
                 }
             )
         )
@@ -1135,6 +1145,21 @@ class StructuralMeshingPipeline:
                 plate_nodes = (master,)
                 weights = (1.0,)
                 projected = np.asarray(mesh.nodes[master], dtype=float)
+            elif (len(spans) == 1 and self._member_station_projection_cache is not None
+                  and beam_node in self._member_station_projection_cache.get(
+                      ("curved-stations", attachment.target_id), {})):
+                # The independently meshed member and its target use this
+                # same edge. Its checked FE foot can lie off the exact curve.
+                t = self._member_station_projection_cache["curved-stations", attachment.target_id][beam_node]
+                record = index.coupling_for_beam_node(beam_node)
+                if record is None or abs(t-target_parameter) > self.view.tolerance.parameter:
+                    return None, PreflightIssue(
+                        "unresolved-attachment",
+                        f"attachment {attachment.id} has inconsistent curve station",
+                        (("attachment", int(attachment.id)),),
+                    )
+                plate_nodes, weights = record.plate_nodes, record.weights
+                projected = sum(w*mesh.nodes[n] for n, w in zip(plate_nodes, weights, strict=True))
             else:
                 hit = bvh.locate(
                     point,

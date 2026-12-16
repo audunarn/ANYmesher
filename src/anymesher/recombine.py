@@ -9,6 +9,8 @@ from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
+from ._angle_policy import DEFAULT_MINIMUM_ANGLE
+
 from .core import MeshCore, corner_edges
 from .errors import MeshError
 from .quality_v2 import quad_candidate_quality
@@ -245,7 +247,7 @@ def recombine_triangles_with_report(
     edges_are_ids: bool = False,
     min_scaled_jacobian: float = 0.20,
     max_aspect_ratio: float = 4.0,
-    min_angle: float = 30.0,
+    min_angle: float = DEFAULT_MINIMUM_ANGLE,
     max_angle: float = 150.0,
     max_warpage: float = 0.10,
     cancellation_check: Callable[[str], None] | None = None,

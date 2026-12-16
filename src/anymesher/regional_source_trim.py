@@ -294,7 +294,7 @@ def _plan_annulus(source, data, base, by_uv, field, overrides, recombine, qualit
     if quality is not None and not set(quality) <= {'max_element_growth','min_angle','max_angle',
                                                    'max_aspect_ratio','min_scaled_jacobian','max_warpage'}:
         return None
-    settings = SurfaceMeshOptions(**(quality or {}))
+    settings = SurfaceMeshOptions.for_admission(**(quality or {}))
     for grade in (False,True):
         blocks = _neighbor_blocks(cells,index) if grade else []
         if blocks is None:
@@ -505,7 +505,7 @@ def _plan_multicell_annulus(source, data, base, by_uv, field, overrides, recombi
     m = [len(c)-1 for c in chains]
     if not _convex(hull) or m[0] != m[2] or m[1] != m[3]:
         return None
-    settings = SurfaceMeshOptions(**(quality or {}))
+    settings = SurfaceMeshOptions.for_admission(**(quality or {}))
     uv = np.asarray([r[0] for r in old])
     corner_uv = np.asarray([rows[c[0]][0] for c in chains])
     lower, upper = corner_uv.min(axis=0), corner_uv.max(axis=0)

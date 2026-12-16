@@ -19,9 +19,10 @@ try:
 except ImportError:  # Older supported ANYgeometry builds predate schema 6.
     ExtrudedSurface = ()
 
+from ._joint_coverage import require_joint_coverage
 from .errors import MeshError, StructuredQualityRejected, NativeSurfaceUnsupported
 from .quad.validate import QuadQualityRejected
-from .hybrid import (HybridMeshResult, _requested_quality, generate_hybrid_mesh_result,
+from .hybrid import (HybridMeshResult, _geometry_plate_junction_edge_ids, _requested_quality, generate_hybrid_mesh_result,
                      validate_mesh_quality)
 from .quality import verify_mesh_quality
 from .quad.front import FrontNoCandidate, FrontRejected
@@ -540,8 +541,23 @@ def generate_automatic_mesh_result(
     first = dict(meshing_options)
     if first.get('face_ids') is not None:
         first['face_ids'] = tuple(first['face_ids'])
+
+    from ._joint_coverage import guard_selected_owners
+    guard_selected_owners(geometry, first.get("face_ids"), first)
+
+    def ready(result, method, attempts):
+        require_joint_coverage(geometry, result.mesh, _geometry_plate_junction_edge_ids(geometry),
+                               first.get("face_ids"))
+        check_budget("automatic joint coverage complete", invoke_callback=False)
+        selected = AutomaticMeshResult(result, method, "ready", tuple(attempts))
+        result.mesh.hybrid_diagnostics["automation"] = selected.to_dict()
+        return selected
+
     original_recipes = _attempt_options(first, fallback_structured_options)
-    if policy.strict_method:
+    by_face = (first.get("element_policy") is not None
+               or first.get("face_element_policies") is not None)
+    if policy.strict_method or by_face:
+        # Policy dispatch owns its own retries. Legacy recipes clear controls.
         recipes = original_recipes[:1]
     else:
         recipes = _prefer_analytic_trim_recipe(geometry, first, original_recipes)
@@ -596,8 +612,7 @@ def generate_automatic_mesh_result(
             })
         else:
             attempts.append({"method": "quad_first", "status": "selected"})
-            selected = AutomaticMeshResult(result, "quad_first", "ready", tuple(attempts))
-            result.mesh.hybrid_diagnostics["automation"] = selected.to_dict()
+            selected = ready(result, "quad_first", attempts)
             _record_curvilinear_recovery(result, curvilinear_recovery_selection, "quad_first",
                                          speculative_recipe)
             return selected
@@ -721,8 +736,7 @@ def generate_automatic_mesh_result(
                 first_recoverable = MeshError(reason)
             continue
         attempts.append({"method": method, "status": "selected"})
-        selected = AutomaticMeshResult(result, method, "ready", tuple(leading + attempts))
-        result.mesh.hybrid_diagnostics["automation"] = selected.to_dict()
+        selected = ready(result, method, leading + attempts)
         _record_curvilinear_recovery(result, curvilinear_recovery_selection, method, recipe)
         return selected
 
@@ -773,6 +787,10 @@ def generate_automatic_mesh_result(
                 refusal = seeding_refusal or first_recoverable
                 refusal.add_note(f"No inspection mesh was published: {error}")
                 raise refusal
+            require_joint_coverage(geometry, candidate.mesh, _geometry_plate_junction_edge_ids(geometry),
+                                   first.get("face_ids"))
+            candidate = replace(candidate, certifiable=False)
+            candidate.mesh.hybrid_diagnostics["certifiable"] = False
             quality = verify_mesh_quality(candidate.mesh)
             check_budget("inspection quality complete", invoke_callback=False)
             attempts.append({

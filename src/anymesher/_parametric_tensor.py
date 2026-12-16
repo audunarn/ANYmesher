@@ -1,4 +1,4 @@
-"""Opt-in station-conforming tensor core for one untrimmed four-corner owner face.
+"""Opt-in station-conforming tensor core for one rectangular four-corner owner face.
 
 The boundary rows already registered by the owner-bound route are the only
 authority: they are never moved, resampled or removed. The interior is the
@@ -33,6 +33,7 @@ class TensorAdmission:
     eligible: bool
     code: str
     detail: str = ''
+    bounds: tuple | None = None
 
 
 def _active_controls(pcurve):
@@ -66,10 +67,11 @@ def _active_controls(pcurve):
     return controls[keep]
 
 
-def nurbs_tensor_admission(geometry, face_id) -> TensorAdmission:
+def nurbs_tensor_admission(geometry, face_id, *, allow_trim=False) -> TensorAdmission:
     """Pure, read-only check that one face can ever feed the tensor core.
 
-    Admits an untrimmed four-edge NURBS face whose sides are iso-parametric UV-box sides with no collapsed side.
+    Admits a rectangular four-edge NURBS face whose sides are iso-parametric UV-box sides with no collapsed side.
+    By default require the full unit box. Owner-bound callers can also admit rectangular trims.
     An exact canonical sweep may supply the geometry owner's read-only NURBS view;
     the source definition is never rewritten and all the same checks still apply.
     It proves nothing about stations, size field, junctions or quality; those are decided later by
@@ -101,6 +103,7 @@ def nurbs_tensor_admission(geometry, face_id) -> TensorAdmission:
         return no('not_four_edges', f'{len(face.loop)} edges')
     t = np.linspace(0., 1., _SAMPLES)
     sides = []
+    ends_uv = []
     for use in face.loop:
         try:
             uv = geometry.face_boundary_uv(face_id, use.edge, t)
@@ -128,20 +131,33 @@ def nurbs_tensor_admission(geometry, face_id) -> TensorAdmission:
             sides.append(('v', float(uv[0, 1])))
         else:
             return no('not_iso_parametric_rectangle', f'edge {use.edge} is not an iso-parameter side')
+        ends_uv.extend(uv[[0, -1]])
         ends = np.asarray([surface.evaluate(*uv[0]), surface.evaluate(*uv[-1])], dtype=float)
         if np.linalg.norm(ends[0] - ends[1]) == 0.0 and np.ptp(uv[:, 0] if sides[-1][0] == 'v' else uv[:, 1]) > 0.0:
             return no('degenerate_edge', f'edge {use.edge} collapses to a point')
     constant_u = sorted(value for kind, value in sides if kind == 'u')
     constant_v = sorted(value for kind, value in sides if kind == 'v')
-    unit = np.array([0., 1.])
-    if (len(constant_u) != 2 or len(constant_v) != 2
-            or np.max(np.abs(np.asarray(constant_u) - unit)) > _BOX_TOLERANCE
-            or np.max(np.abs(np.asarray(constant_v) - unit)) > _BOX_TOLERANCE):
+    if len(constant_u) != 2 or len(constant_v) != 2:
+        return no('not_iso_parametric_rectangle', 'expected two sides per direction')
+    lo, hi = np.array([constant_u, constant_v]).T
+    if not allow_trim and (np.any(np.abs(lo) > _BOX_TOLERANCE)
+                           or np.any(np.abs(hi-1.) > _BOX_TOLERANCE)):
         return no('not_iso_parametric_rectangle', 'sides are not the four sides of the unit UV box')
-    return TensorAdmission(True, 'eligible')
+    if np.any(lo < 0.) or np.any(hi > 1.) or np.any(hi-lo <= _BOX_TOLERANCE):
+        return no('not_iso_parametric_rectangle', 'invalid UV rectangle extent')
+    # Every side must span its full interval. Test in local coordinates
+    # without changing the source UVs used for lifting or certification.
+    local = (np.asarray(ends_uv)-lo)/(hi-lo)
+    corners = np.rint(local)
+    if (not np.all(np.abs(local-corners) < _BOX_TOLERANCE)
+            or not np.isin(corners, (0., 1.)).all()
+            or not np.all(np.bincount((corners @ [1, 2]).astype(int), minlength=4) == 2)
+            or not np.all(np.abs(corners[::2]-corners[1::2]).sum(axis=1) == 1)):
+        return no('not_iso_parametric_rectangle', 'sides do not span the UV rectangle')
+    return TensorAdmission(True, 'eligible', bounds=(tuple(lo), tuple(hi)))
 
 
-def parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, protected_rows):
+def parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, protected_rows, *, binding=None, chains=None):
     """Return ``(core, provenance)`` or raise ``ParametricTensorUnsupported``."""
     outer = np.asarray(outer, dtype=float)
     if holes:
@@ -160,6 +176,19 @@ def parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, pro
     uv = outer[:, :2] @ inverse
     if not np.isfinite(uv).all():
         raise ParametricTensorUnsupported("chart inverse is not finite")
+    if binding is not None and chains is not None:
+        from ._curved_tensor import curved_loop, registered_grid
+        loop = curved_loop(binding)
+        if loop is not None:
+            sides, full = registered_grid(loop, chains, rows, outer)
+            return _assemble_grid(outer, rows, sides, full)
+    if binding is not None and (np.any(uv.min(axis=0) > _BOX_TOLERANCE)
+                                or np.any(uv.max(axis=0) < 1.-_BOX_TOLERANCE)):
+        admission = nurbs_tensor_admission(binding.geometry, binding.representative, allow_trim=True)
+        if not admission.eligible:
+            raise ParametricTensorUnsupported(admission.detail or admission.code)
+        lo, hi = np.asarray(admission.bounds)
+        uv = (uv-lo)/(hi-lo)
     on_box = ((np.abs(uv) < _BOX_TOLERANCE) | (np.abs(uv - 1.0) < _BOX_TOLERANCE)
               | ((uv > -_BOX_TOLERANCE) & (uv < 1.0 + _BOX_TOLERANCE)))
     near = lambda value, target: np.abs(value - target) < _BOX_TOLERANCE
@@ -204,6 +233,13 @@ def parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, pro
     cross = steps_x[:, None, 0] * steps_y[None, :, 1] - steps_x[:, None, 1] * steps_y[None, :, 0]
     if not np.all(np.isfinite(cross)) or not np.all(cross > 0.0):
         raise ParametricTensorUnsupported("tensor cells are not positively oriented")
+    full = offset_bottom[:, None, :] + offset_left[None, :, :] + origin
+    return _assemble_grid(outer, rows, sides, full)
+
+
+def _assemble_grid(outer, rows, sides, full):
+    count = len(outer)
+    nx, ny = len(sides[0])-1, len(sides[1])-1
     # Rows: boundary rows keep their input order; interior rows follow.
     grid = -np.ones((nx + 1, ny + 1), dtype=np.int64)
     grid[:, 0] = sides[0]
@@ -214,7 +250,6 @@ def parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, pro
     grid[interior] = count + np.arange(int(interior.sum()))
     points = np.zeros((int(grid.max()) + 1, 3), dtype=float)
     points[:count, :outer.shape[1]] = outer
-    full = offset_bottom[:, None, :] + offset_left[None, :, :] + origin
     points[grid[interior], :2] = full[interior]
     cells = np.stack((grid[:-1, :-1], grid[1:, :-1], grid[1:, 1:], grid[:-1, 1:]), axis=-1).reshape(-1, 4)
     core = MeshCore(points, np.empty((0, 3), dtype=np.int64), cells)

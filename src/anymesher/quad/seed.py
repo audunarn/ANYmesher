@@ -15,7 +15,7 @@ from .domain import CylindricalQuadDomain, PlanarQuadDomain, Vec2, face_query_fr
 from .state import QuadMeshState
 from .rectangle_seed import rectangle_seed_data
 from .edge_aligned_seed import edge_aligned_seed_data
-from .ring_stations import ring_constraints, ring_interior_points
+from .ring_stations import exceeds_ring_budget, ring_constraints, ring_interior_points
 
 _FINE_CANDIDATE_BUDGET = 250000
 
@@ -24,12 +24,46 @@ def _project_boundary_station(domain, station):
     project = getattr(domain, "project_station", None)
     return project(station) if callable(project) else domain.project(station.position)
 
+def _project_loop(domain, stations, check, *, strip=False, rim=None):
+    batch = getattr(domain, "project_many", None)
+    if batch is None:
+        return tuple(_project_boundary_station(domain, s) for s in stations)
+    result = []
+    for start in range(0, len(stations), 32):
+        if check is not None:
+            check("quad-first:project-boundary")
+        group = stations[start:start+32]
+        points = [s.position for s in group]
+        if strip:
+            from ._strip_grid import material_positions
+            result.extend(material_positions(domain, points, check))
+        elif rim is None:
+            result.extend(batch(points))
+        else:
+            canonical, receipts = rim
+            # Incident edges can round their shared endpoint differently.
+            # Project precisely the XYZ that assembly will publish. Reject
+            # inconsistent sources before any change of representative.
+            for i, station in enumerate(group):
+                source = canonical[station.key].position
+                if source != station.position:
+                    scale = max(1., *map(abs, source), *map(abs, station.position))
+                    if not np.allclose(source, station.position, atol=1.e-10*scale, rtol=0.):
+                        raise MeshError(f"inconsistent source positions for station {station.key}")
+                    points[i] = source
+            rows = batch(points)
+            for station, point, row in zip(group, points, rows, strict=True):
+                receipts[station.key] = tuple(point), tuple(row)
+            result.extend(rows)
+    return tuple(result)
+
+
 def _shoelace(loop_points: np.ndarray) -> float:
     loop = np.asarray(loop_points, dtype=float)
     if loop.ndim != 2 or loop.shape[1] < 2 or len(loop) < 3:
         raise MeshError("shoelace loop must contain at least three points")
-    x = loop[:, 0]
-    y = loop[:, 1]
+    x = loop[:, 0] - loop[0, 0]
+    y = loop[:, 1] - loop[0, 1]
     value = 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
     if not np.isfinite(value):
         raise MeshError("shoelace area is not finite")
@@ -300,9 +334,9 @@ def _cylindrical_station_lattice(domain, registry, outer, target_size):
         return None
     tolerance = 1e-10 * max(1.0, float(np.max(upper-lower)))
     axes: list[list[np.ndarray]] = [[], []]
+    projected = {s.key: uv for s, uv in zip(registry.outer_stations(domain), outer, strict=True)}
     for edge_id, forward in domain.edge_uses:
-        chain = np.asarray([_project_boundary_station(domain, station)
-                            for station in registry.chain(edge_id, forward)], dtype=float)
+        chain = np.asarray([projected[s.key] for s in registry.chain(edge_id, forward)], dtype=float)
         if np.max(chain[:, 1])-np.min(chain[:, 1]) <= tolerance:
             axis = 0
         elif np.max(chain[:, 0])-np.min(chain[:, 0]) <= tolerance:
@@ -461,6 +495,9 @@ def _adaptive_interior_points(
     size_field: SizeField | None,
     cancellation_check: Callable[[str], None] | None = None,
     ring_points: Sequence[Vec2] | None = None,
+    *,
+    field_scale: float = 1.0,
+    curved_pairs: bool = False,
 ) -> np.ndarray:
     """Deterministic, physical-distance seed for nonrectangular owner charts.
 
@@ -491,7 +528,7 @@ def _adaptive_interior_points(
     extent = upper - lower
     tol = 1.0e-10 * max(1.0, float(np.max(extent)))
     h_min = min(
-        [float(target_size), *(float(zone.size) for zone in size_field.zones)]
+        [float(target_size), *(field_scale * float(zone.size) for zone in size_field.zones)]
     ) if size_field is not None else float(target_size)
     fine_step = h_min / 2.0
     if not np.isfinite(fine_step) or fine_step <= 0.0:
@@ -520,7 +557,7 @@ def _adaptive_interior_points(
                 raise
             return
         h_local = (
-            float(size_field.size_at(xyz.reshape((1, 3)))[0])
+            field_scale * float(size_field.size_at(xyz.reshape((1, 3)))[0])
             if size_field is not None else float(target_size)
         )
         clearance = float("inf")
@@ -555,6 +592,35 @@ def _adaptive_interior_points(
             inside &= ~_strict_inside_mask(xs, ys, hole, tol)
         flags = iter(inside.tolist())
         return [[(point, next(flags)) for point in row] for row in rows]
+
+    if curved_pairs:
+        # A straight lattice can land almost tangent to a circular hole.
+        # Offer material-side points first, one per curved pair of intervals.
+        for index, ring in enumerate(rings):
+            xy = np.asarray(ring)
+            start, mid = xy[::2], xy[1::2]
+            delta = np.roll(start, -1, axis=0) - start
+            lengths = np.linalg.norm(delta, axis=1)
+            normal = np.column_stack((-delta[:, 1], delta[:, 0]))
+            x, y = (xy - xy[0]).T
+            ccw = x @ np.roll(y, -1) > y @ np.roll(x, -1)
+            if ccw == bool(index):
+                normal *= -1.
+            bent = np.abs(np.sum((mid - start) * normal, axis=1)) > tol * lengths
+            if not bent.any():
+                continue
+            sizes = (field_scale * size_field.size_at(np.array([domain.lift(p) for p in mid[bent]]))
+                     if size_field is not None else np.full(bent.sum(), target_size))
+            proposals = mid[bent] + normal[bent] * (
+                .85 * np.minimum(1., sizes / lengths[bent]))[:, None]
+            xs, ys = proposals.T
+            inside = _strict_inside_mask(xs, ys, outer, tol)
+            for hole in holes:
+                inside &= ~_strict_inside_mask(xs, ys, hole, tol)
+            for i, point in enumerate(proposals[inside]):
+                if cancellation_check is not None and i % 128 == 0:
+                    cancellation_check("quad-first:curved-boundary-seed")
+                offer(tuple(point), coarse=True)
 
     coarse_counts = np.maximum(1, np.ceil(extent / float(target_size)).astype(int))
     if ring_points is None:
@@ -643,6 +709,80 @@ def _targeted_reseed(
     return np.asarray(made, dtype=float).reshape((-1, 2))
 
 
+def _split_seed(geometry, domain, registry, outer, holes, field, h, check):
+    """Halve eligible source chains for a coarse CDT, without changing the registry."""
+    from .boundary import _split_chart_chains
+    from ._triangle_split import split_triangles
+
+    if not _split_chart_chains(geometry, domain, graded=field is not None and not field.is_uniform):
+        return None
+    if any(registry.edge_divisions(e) % 2
+           for loop in (domain.edge_uses, *domain.hole_edge_uses) for e, _ in loop):
+        return None
+    rings = [np.asarray(r, dtype=float) for r in (outer, *holes)]
+    boundary = rings[0][::2]
+    voids = [r[::2] for r in rings[1:]]
+    if np.prod(np.ceil(np.ptp(boundary, axis=0) / (2*h))) > _FINE_CANDIDATE_BUDGET:
+        return None
+    center = np.mean(boundary, axis=0)
+    from anygeometry.curves import Arc
+    curved = type(domain) is PlanarQuadDomain and any(
+        isinstance(geometry.edges[e].curve, Arc)
+        for loop in (domain.edge_uses, *domain.hole_edge_uses) for e, _ in loop)
+    if curved:
+        # The coarse chord cuts inside an arc. Measure clearance from the
+        # fine chain, then retain only points inside both polygons.
+        interior = _adaptive_interior_points(
+            domain, rings[0], rings[1:], 2*h, field, check, field_scale=2., curved_pairs=True)
+        xs, ys = interior.T
+        tol = 1.e-10 * max(1., float(np.ptp(boundary, axis=0).max()))
+        inside = _strict_inside_mask(xs, ys, boundary, tol)
+        for void in voids:
+            inside &= ~_strict_inside_mask(xs, ys, void, tol)
+        interior = interior[inside]
+    elif field is not None and not field.is_uniform:
+        # The coarse triangles will be subdivided. Scale both the background
+        # and local physical spacing, keeping refinement supports unchanged.
+        interior = _adaptive_interior_points(
+            domain, boundary, voids, 2*h, field, check, field_scale=2.)
+    elif (not voids and np.max(np.linalg.norm(boundary-center, axis=1)) <= 3*h
+            and _strict_inside(center, boundary, 0.)
+            and not _SegmentGrid((boundary,), h).closer_than(center, h)):
+        interior = center.reshape(1, 2)
+    else:
+        interior = _interior_lattice(domain, boundary, voids, 2*h)
+    coarse = triangulate_polygon(
+        boundary, holes=voids, interior_points=interior, backend=_SEED_TRIANGULATION_BACKEND,
+        _reference_native_seed=True, cancellation_check=check)
+    result = split_triangles(coarse, rings, check)
+    if result is not None or (not curved and (field is None or field.is_uniform)):
+        return result
+    # A sharp sizing transition can leave skinny triangles. Relax only
+    # interior vertices, then recheck every child before using the candidate.
+    from dataclasses import replace
+    vertices = coarse.points.copy()
+    first = sum(len(r) // 2 for r in rings)
+    if first == len(vertices):
+        return split_triangles(coarse, rings, check, repair=True)
+    origin = coarse.triangles.ravel()
+    neighbor = np.roll(coarse.triangles, -1, axis=1).ravel()
+    counts = np.bincount(origin, minlength=len(vertices))[first:, None]
+    if np.any(counts == 0):
+        return None
+    for iteration in range(6):
+        if check is not None:
+            check("quad-first:graded-relaxation")
+        sums = np.zeros_like(vertices)
+        np.add.at(sums, origin, vertices[neighbor])
+        vertices[first:] = .5 * (vertices[first:] + sums[first:] / counts)
+        if iteration in (1, 5):
+            result = split_triangles(replace(coarse, points=vertices.copy()), rings, check,
+                                     repair=iteration == 5)
+            if result is not None:
+                return result
+    return None
+
+
 def build_planar_quad_seed(
     geometry: GeometryModel,
     face_id: int,
@@ -655,6 +795,8 @@ def build_planar_quad_seed(
     layout_policy: str = "existing",
     cancellation_check: Callable[[str], None] | None = None,
     edge_aligned: bool = False,
+    all_quad: bool = False,
+    _rim_projections=None,
 ) -> PlanarQuadSeed:
     if layout_policy not in ("existing", "adaptive"):
         raise MeshError("layout_policy must be 'existing' or 'adaptive'")
@@ -673,16 +815,38 @@ def build_planar_quad_seed(
     if abs(registry.target_size-float(target_size)) > 1.0e-15*max(1.0,abs(float(target_size))):
         raise MeshError("boundary registry target_size differs from seed target_size")
     stations = registry.outer_stations(domain)
-    outer = tuple(_project_boundary_station(domain, station) for station in stations)
+    # Chart vertices are a subset of the boundary stations. Their span
+    # already proves some requests infeasible before thousands of expensive
+    # owner projections. Never feed this lower bound to triangulation.
+    ringed = None
+    strip = False
+    if (isinstance(domain, CylindricalQuadDomain) and layout_policy == "adaptive"
+            and source_aligned_cut is None):
+        too_large = exceeds_ring_budget(domain.outer_chart, target_size, _FINE_CANDIDATE_BUDGET)
+        strip = domain.face_id in getattr(registry, "strip_faces", ())
+        outer = domain.outer_chart if too_large else _project_loop(
+            domain, stations, cancellation_check,
+            strip=strip, rim=_rim_projections)
+        projected = ({s.key: uv for s, uv in zip(stations, outer, strict=True)}
+                     if registry.ring_edges and not too_large else {})
+        ringed = ring_interior_points(
+            domain, registry, float(target_size), lambda station: projected[station.key],
+            outer, _FINE_CANDIDATE_BUDGET, cancellation_check)
+        if too_large:
+            raise MeshError("adaptive seed exceeds fine candidate budget")
+    else:
+        outer = _project_loop(domain, stations, cancellation_check, rim=_rim_projections)
     hole_polys: list[np.ndarray] = []
     for index in range(len(domain.hole_edge_uses)):
         hole_stations = registry.hole_stations(domain, index)
-        hole_points = [_project_boundary_station(domain, station) for station in hole_stations]
+        hole_points = _project_loop(domain, hole_stations, cancellation_check,
+                                    strip=strip, rim=_rim_projections)
         if len(hole_points) < 3:
             raise MeshError("hole boundary has fewer than three stations")
         hole_polys.append(np.asarray(hole_points, dtype=float))
     regular = None
-    if layout_policy == "adaptive" and source_aligned_cut is None:
+    lattice = getattr(registry, "cut_grids", {}).get(domain.face_id)
+    if lattice is None and layout_policy == "adaptive" and source_aligned_cut is None:
         regular = rectangle_seed_data(
             geometry, domain, registry, outer, size_field, cancellation_check,
             target_size=target_size,
@@ -696,7 +860,33 @@ def build_planar_quad_seed(
                 geometry, domain, registry, outer, size_field, cancellation_check,
                 target_size=target_size,
             )
+    if lattice is None and regular is None and all_quad and source_aligned_cut is None:
+        regular = edge_aligned_seed_data(
+            geometry, domain, registry, outer, size_field, cancellation_check,
+            target_size=target_size, transfinite=True,
+        )
+        if regular is None:
+            from .edge_aligned_seed import rectilinear_seed
+            regular = rectilinear_seed(geometry, domain, outer, hole_polys, size_field, cancellation_check)
+    # A checked strip already balances physical sizes in both directions.
+    # Unconstrained Q5 smoothing can pinch a graded row on a remote owner.
+    fitted_grid = strip and regular is not None and regular[0].backend == "transfinite"
+    graded_grid = domain.face_id in getattr(registry, "graded_faces", ())
+    if (regular is None and all_quad and source_aligned_cut is None
+            and layout_policy == "adaptive" and (lattice is not None or graded_grid or size_field is None or size_field.is_uniform)
+            and (lattice is not None or type(domain) in (PlanarQuadDomain, CylindricalQuadDomain))):
+        from ._chart_grid import chart_grid
+        regular = chart_grid(outer, hole_polys, cancellation_check, _FINE_CANDIDATE_BUDGET,
+                             aligned=graded_grid, lattice=lattice)
+        fitted_grid = regular is not None
+    split = False
+    if regular is None and all_quad and source_aligned_cut is None and layout_policy == "adaptive":
+        regular = _split_seed(geometry, domain, registry, outer, hole_polys,
+                              size_field, target_size, cancellation_check)
+        split = regular is not None
     if regular is not None:
+        if hole_polys:
+            stations = registry.all_loop_stations(domain)
         triangulation, state = regular
         station_to_node = {station.key: row for row, station in enumerate(stations)}
         if len(station_to_node) != len(stations):
@@ -707,7 +897,7 @@ def build_planar_quad_seed(
             raise MeshError("PQ2 seed mutated source geometry")
         return PlanarQuadSeed(domain, registry, float(target_size), tuple(station_to_node),
                               triangulation, state, station_to_node,
-                              edge_aligned=bool(edge_aligned))
+                              edge_aligned=fitted_grid or (bool(edge_aligned) and not split))
     constraints: tuple[np.ndarray, ...] = ()
     central_points: tuple[Vec2, ...] = ()
     station_lattice = _cylindrical_station_lattice(domain, registry, outer, float(target_size))
@@ -733,10 +923,6 @@ def build_planar_quad_seed(
             interior = np.asarray(accepted, dtype=float).reshape((-1, 2))
     else:
         if layout_policy == "adaptive":
-            ringed = ring_interior_points(
-                domain, registry, float(target_size),
-                lambda station: _project_boundary_station(domain, station),
-                outer, _FINE_CANDIDATE_BUDGET, cancellation_check)
             interior = _adaptive_interior_points(
                 domain, outer, tuple(hole_polys), float(target_size), size_field,
                 cancellation_check,

@@ -204,6 +204,13 @@ def ring_station_parameters(geometry, domains, target_size, *, skip=(),
     return result
 
 
+def exceeds_ring_budget(outer, h, budget):
+    """Bound the same rectangular fine lattice used by the adaptive seed."""
+    extent = np.ptp(np.asarray(outer, dtype=float), axis=0)
+    fine = np.maximum(1, np.ceil(extent / (h / 2.0)))
+    return float(fine[0]) * float(fine[1]) > budget
+
+
 def ring_interior_points(domain, registry, target_size, project, outer, budget,
                          cancellation_check=None):
     """``(points, rings)`` of a ringed strip, or ``None`` when it carries none.
@@ -220,9 +227,7 @@ def ring_interior_points(domain, registry, target_size, project, outer, budget,
         return None
     h = float(target_size)
     # Over the seed's candidate budget: build nothing, the seed refuses it.
-    extent = np.ptp(np.asarray(outer, dtype=float), axis=0)
-    fine = np.maximum(1, np.ceil(extent / (h / 2.0)).astype(int))
-    if int(fine[0]) * int(fine[1]) > budget:
+    if exceeds_ring_budget(outer, h, budget):
         return None
     tolerance = 1.0e-6 * h
     chains = [np.asarray([project(station) for station in _polled(

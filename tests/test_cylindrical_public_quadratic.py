@@ -62,3 +62,32 @@ def test_public_quadratic_cylindrical_refinement(hole, recombine, tmp_path):
                 assert midsides[tuple(sorted((a, b)))] == middle
     (tmp_path / "public_diagnostics.json").write_text(
         json.dumps(result.triangulation_backend_by_face, sort_keys=True, default=str), encoding="utf-8")
+
+
+@pytest.mark.parametrize("metric", ["legacy", "isotropic_spatial"])
+def test_automatic_trimmed_cylinder_preserves_triangle_only_sector(metric):
+    model, _ = _sector_model(hole=True)
+    # Keep the S0 fixture byte-identical. Strip only the disposable
+    # fixture's structural ownership before testing automatic preparation.
+    model.remove_sheet(next(iter(model.sheets)))
+    model.remove_part(next(iter(model.parts)))
+    assert not model.face_uses and not model.sheets and not model.parts
+    before = _persistent_state(model)
+    sector = min(model.faces)
+    result = hybrid.generate_hybrid_mesh_result(
+        model, target_size=.4, native_backend="python", order="quadratic",
+        element_policy="quad-first", face_element_policies={sector: "triangle-only"},
+        native_options=NativeMeshingOptions(
+            point_placement="frontal_delaunay", metric_mode=metric,
+        ),
+    )
+    mesh = result.mesh
+    assert _persistent_state(model) == before
+    assert mesh.quads and mesh.elements_of_face[sector]
+    assert all(len(mesh.tris[e]) == 6 for e in mesh.elements_of_face[sector])
+    assert result.triangulation_backend_by_face[sector]["cylindrical_component"]["accepted"]
+    assert_valid_mesh(hybrid._neutral_shell_core(mesh))
+    for use in model.faces[sector].loop:
+        for face in model.faces_using_edge(use.edge):
+            assert set(mesh.nodes_of_edge[use.edge]) <= {
+                n for e in mesh.elements_of_face[face] for n in mesh.shells[e]}

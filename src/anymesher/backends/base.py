@@ -111,7 +111,15 @@ def generate_mesh(
 
     key = str(backend).strip().lower()
     selected = resolve_backend(key)
-    if key != "auto":
+    from .._joint_coverage import guard_selected_owners
+    if options.get("face_ids") is not None:
+        options["face_ids"] = tuple(options["face_ids"])
+    interior = guard_selected_owners(
+        geometry, options.get("face_ids"), options if key in ("auto", "native") else None
+    )
+    # Compatibility fallbacks cannot prove station identity or face policy.
+    if (key != "auto" or interior or options.get("element_policy") is not None
+            or options.get("face_element_policies") is not None):
         return selected(geometry, **options)
     try:
         return selected(geometry, **options)

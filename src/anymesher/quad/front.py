@@ -88,11 +88,12 @@ def _orient(view: View | QuadMeshState, a: int, b: int, c: int) -> float:
 def area2(view: View | QuadMeshState, body: Sequence[int]) -> float:
     """Signed double area (shoelace) of the vertex body, in node-id walk order."""
     n = len(body)
+    ox, oy = view.position(body[0])
     s = 0.0
     for i in range(n):
         x1, y1 = view.position(body[i])
         x2, y2 = view.position(body[(i + 1) % n])
-        s += x1 * y2 - x2 * y1
+        s += (x1 - ox) * (y2 - oy) - (x2 - ox) * (y1 - oy)
     return s
 
 
@@ -174,7 +175,7 @@ def _boundary_nodes(
         paths.append(tuple(path))
 
     best = max(paths, key=lambda t: area2(view, t))
-    if area2(view, best) <= EPS:
+    if area2(view, best) <= 0.0:
         raise FrontRejected("candidate boundary is degenerate")
     return best
 

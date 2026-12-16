@@ -296,7 +296,7 @@ def retained_core(geometry, face, binding, mesh, registry, outer, protected, tra
         quality = trim.get('quality')
         if trim.get('annulus'):
             from .surface_mesh import SurfaceMeshOptions
-            actual = SurfaceMeshOptions()
+            actual = SurfaceMeshOptions.for_admission()
             if quality_options is not None:
                 policy = quality_options.quality_policy
                 actual = SurfaceMeshOptions(min_scaled_jacobian=policy.minimum_scaled_jacobian,

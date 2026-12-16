@@ -20,6 +20,7 @@ from __future__ import annotations
 from math import acos, degrees, hypot, isfinite
 from typing import Sequence
 
+from .._angle_policy import DEFAULT_MINIMUM_ANGLE
 from ..structured import MeshQualityPolicy
 
 __all__ = [
@@ -33,17 +34,17 @@ __all__ = [
     "validate_triangle_angle_rule",
 ]
 
-# Q4 admission: every corner in [20, 160] degrees (which implies a corner
-# scaled Jacobian of at least sin(20 deg) ~ 0.34 > 0.20) and edge ratio <= 10.
+# The common minimum applies to both families. Keep the Q4 upper
+# angle, scaled Jacobian and edge ratio as independent requirements.
 QUAD_FIRST_Q4_POLICY = MeshQualityPolicy(
     minimum_scaled_jacobian=0.20,
     maximum_aspect_ratio=10.0,
-    minimum_angle=20.0,
+    minimum_angle=DEFAULT_MINIMUM_ANGLE,
     maximum_angle=160.0,
 )
 # Residual triangles are closures of the seed triangulation; publication
 # rejects anything thinner than this.
-QUAD_FIRST_T3_MIN_ANGLE = 15.0
+QUAD_FIRST_T3_MIN_ANGLE = DEFAULT_MINIMUM_ANGLE
 # Scale-free degeneracy tolerance (relative to squared edge lengths).
 RELATIVE_EPS = 1.0e-10
 
@@ -90,7 +91,11 @@ def quad_violation(
     points: Sequence[Point], policy: MeshQualityPolicy = QUAD_FIRST_Q4_POLICY,
 ) -> str | None:
     """Describe the first policy violation of a CCW quad, or ``None``."""
-    min_angle, max_angle, jacobian, aspect = corner_metrics(points)
+    return quad_metrics_violation(corner_metrics(points), policy)
+
+
+def quad_metrics_violation(metrics, policy: MeshQualityPolicy = QUAD_FIRST_Q4_POLICY):
+    min_angle, max_angle, jacobian, aspect = metrics
     if jacobian < policy.minimum_scaled_jacobian:
         return f"scaled Jacobian {jacobian:.4f} < {policy.minimum_scaled_jacobian:g}"
     if max_angle > policy.maximum_angle:
@@ -106,7 +111,11 @@ def triangle_violation(
     points: Sequence[Point], minimum_angle: float = QUAD_FIRST_T3_MIN_ANGLE,
 ) -> str | None:
     """Describe a residual-T3 violation of a CCW triangle, or ``None``."""
-    min_angle, _max_angle, jacobian, _aspect = corner_metrics(points)
+    return triangle_metrics_violation(corner_metrics(points), minimum_angle)
+
+
+def triangle_metrics_violation(metrics, minimum_angle: float):
+    min_angle, _max_angle, jacobian, _aspect = metrics
     if jacobian <= 0.0:
         return "triangle is not positively oriented"
     if min_angle < minimum_angle:

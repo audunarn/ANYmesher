@@ -172,7 +172,8 @@ def _quadratic_settings(size_field, native_options, quality_options, recombine, 
 
 def finish_quadratic_components(geometry, mesh, bindings, boundary_registry, *,
                                 native_options, size_field, quality_options,
-                                recombine, backend, pinned_edges=(), beam_edges=(),
+                                recombine, backend, triangle_faces=frozenset(),
+                                pinned_edges=(), beam_edges=(),
                                 declared_junction_edges=(), supplied_seeding=False,
                                 metric_model_uuid=None, metric_geometry_revision=None,
                                 face_diagnostics, cancellation_check=None):
@@ -217,7 +218,8 @@ def finish_quadratic_components(geometry, mesh, bindings, boundary_registry, *,
         # Keep the global node inventory for allocation, but no external cells.
         trial = refine_quadratic_component(
             geometry, seed, binding, boundary_registry.entries(), settings,
-            eligible_edges=eligible, metric_model_uuid=metric_model_uuid,
+            eligible_edges=eligible, triangle_faces=faces.intersection(triangle_faces),
+            metric_model_uuid=metric_model_uuid,
             metric_geometry_revision=metric_geometry_revision,
             cancellation_check=cancellation_check,
         )

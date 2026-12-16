@@ -1,19 +1,20 @@
 """Canonical target-size boundary stations for planar quad domains."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import ceil, floor, isfinite
 from numbers import Integral
 from types import MappingProxyType
 from typing import Iterable, Mapping, Sequence
 from anygeometry.model import GeometryModel
-from anygeometry.curves import Arc
+from anygeometry.curves import Arc, Straight
 from ..errors import MeshError
 from ..refinement import SizeField
 from ..seeding import (
     _apply_face_boundary_minimums, _apply_face_shape_minimums,
     edge_demand, edge_distribution, solve_seeding,
 )
-from .domain import CylindricalQuadDomain, PlanarQuadDomain, Vec3
+from .domain import (ConicalQuadDomain, CylindricalQuadDomain, ParametricQuadDomain,
+                     PlanarQuadDomain, Vec3)
 from .ring_stations import ring_station_parameters
 
 @dataclass(frozen=True, order=True)
@@ -39,8 +40,12 @@ class BoundaryStationRegistry:
     chains: Mapping[int, tuple[BoundaryStation, ...]]
     # Edges whose stations lie on the shared rings of trimmed cylinder faces.
     ring_edges: frozenset[int] = frozenset()
+    graded_faces: frozenset[int] = frozenset()
+    strip_faces: frozenset[int] = frozenset()
+    cut_grids: Mapping = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "cut_grids", MappingProxyType(dict(self.cut_grids)))
         object.__setattr__(self, "divisions", MappingProxyType(dict(self.divisions)))
         object.__setattr__(self, "chains", MappingProxyType(dict(self.chains)))
 
@@ -56,6 +61,9 @@ class BoundaryStationRegistry:
         _canonical_stations: Mapping[int, Sequence[float]] | None = None,
         _independent_refined_counts: bool = False,
         _adaptive_independent_counts: bool = False,
+        _all_quad_faces: frozenset[int] = frozenset(),
+        _prefer_cylindrical_grid: bool = False,
+        _annular_growth_limit: float = 1.5,
         _ring_stations: bool = True,
         _cancellation_check=None,
     ) -> "BoundaryStationRegistry":
@@ -186,8 +194,31 @@ class BoundaryStationRegistry:
                         1, int(round(edge_demand(geometry, edge_id, field))),
                         curved_minimums.get(edge_id, 1),
                     )
+        grid, strips, lattices = {}, {}, {}
+        grid_domains = (CylindricalQuadDomain, ConicalQuadDomain, ParametricQuadDomain)
+        candidates = ({d.face_id for d in domains}
+                      if _prefer_cylindrical_grid else _all_quad_faces)
+        if _adaptive_independent_counts and candidates and any(
+                type(d) in grid_domains and d.face_id in candidates for d in domains):
+            from ._graded_grid import graded_grid
+            from .seed import _FINE_CANDIDATE_BUDGET
+            grid, strips, lattices = graded_grid(
+                geometry, domains, candidates, field,
+                set(selected_overrides) | (set(canonical_stations) - ring_edges),
+                _FINE_CANDIDATE_BUDGET, _cancellation_check, growth_limit=_annular_growth_limit)
+            # Only replace automatically proposed rings. Explicit protections
+            # have already excluded their entire connected component.
+            ring_edges = ring_edges.difference(strips, grid)
+            canonical_stations.update(strips)
+            canonical_stations.update(grid)
         for edge_id, parameters in canonical_stations.items():
             counts[edge_id] = len(parameters) - 1
+        if _all_quad_faces:
+            fixed = set(selected_overrides) | set(canonical_stations)
+            requested = counts.copy()
+            _balance_quad_parity(domains, _all_quad_faces, counts, fixed)
+            if _adaptive_independent_counts:
+                _prefer_split_chains(geometry, domains, _all_quad_faces, counts, fixed, requested, uniform=field.is_uniform)
         chains: dict[int, tuple[BoundaryStation, ...]] = {}
         for edge_id in edge_ids:
             edge = geometry.edges[edge_id]
@@ -214,6 +245,8 @@ class BoundaryStationRegistry:
         result = cls(
             str(geometry.model_id), int(geometry.revision), float(target_size),
             {eid: int(counts[eid]) for eid in edge_ids}, chains, ring_edges,
+            frozenset(d.face_id for d in domains if d.edge_uses[0][0] in grid),
+            frozenset(d.face_id for d in domains if d.edge_uses[0][0] in strips), lattices,
         )
         for domain in domains:
             domain.assert_current(geometry)
@@ -291,3 +324,87 @@ def _has_composite_mapped_side(geometry: GeometryModel, face_id: int) -> bool:
     if len(face.corners) != 4 or face.holes:
         return False
     return any(len(side) != 1 for side in face.sides())
+
+
+def _split_chart_chains(geometry, domain, *, graded):
+    """Supported boundaries for a coarse seed with exact fine stations.
+
+    Cone arcs need not be straight in the chart. The coarse chord is only
+    used to propose cells. Each child uses the actual registry midpoint.
+    """
+    if graded and type(domain) is ParametricQuadDomain:
+        allowed = (Straight,)
+    elif type(domain) is PlanarQuadDomain or (
+            graded and type(domain) in (CylindricalQuadDomain, ConicalQuadDomain)):
+        allowed = (Straight, Arc)
+    else:
+        return False
+    return all(type(geometry.edges[e].curve) in allowed
+               for loop in (domain.edge_uses, *domain.hole_edge_uses) for e, _ in loop)
+
+
+def _prefer_split_chains(geometry, domains, hard_faces, counts, fixed, requested, *, uniform=True):
+    """Enable coarse refinement without disturbing other owners or parity.
+
+    Compare the parity solution with rounding each original count up to
+    even. Switch a whole group or none, so no edge grows twice and no
+    ineligible neighbor loses its existing station or parity constraints.
+    """
+    users = {}
+    eligible = set()
+    even = {e: n + n % 2 for e, n in requested.items()}
+    changes = {}
+    for domain in domains:
+        face = domain.face_id
+        edges = {e for loop in (domain.edge_uses, *domain.hole_edge_uses) for e, _ in loop}
+        changes[face] = {e for e in edges if counts[e] != even[e]}
+        for e in changes[face]:
+            users.setdefault(e, set()).add(face)
+        if (face in hard_faces and not changes[face] & fixed
+                and (len(domain.edge_uses) != 4 or domain.hole_edge_uses or not uniform)
+                and _split_chart_chains(geometry, domain, graded=not uniform)):
+            eligible.add(face)
+    blocked = list(changes.keys() - eligible)
+    while blocked:
+        for e in changes[blocked.pop()]:
+            for neighbor in users[e] & eligible:
+                eligible.remove(neighbor)
+                blocked.append(neighbor)
+    for e in {e for face in eligible for e in changes[face]}:
+        counts[e] = even[e]
+
+
+def _balance_quad_parity(domains, hard_faces, counts, fixed):
+    """Solve boundary parity over GF(2), adding at most one station per free edge.
+
+    Shared edges are one variable across faces. Reversed uses and holes count
+    identically. Repeated uses of the same edge cancel in a parity equation.
+    """
+    pivots = {}
+    for domain in sorted(domains, key=lambda d: d.face_id):
+        if domain.face_id not in hard_faces:
+            continue
+        odd = set()
+        for loop in (domain.edge_uses, *domain.hole_edge_uses):
+            for edge, _ in loop:
+                odd.symmetric_difference_update((edge,))
+        rhs = sum(counts[e] for e in odd) % 2
+        free = odd - fixed
+        while free:
+            pivot = min(free)
+            if pivot not in pivots:
+                pivots[pivot] = free, rhs
+                break
+            row, bit = pivots[pivot]
+            free ^= row
+            rhs ^= bit
+        else:
+            if rhs:
+                raise MeshError(f"all-quad boundary parity conflicts with fixed stations near face {domain.face_id}")
+    extra = set()
+    for pivot in sorted(pivots, reverse=True):
+        row, rhs = pivots[pivot]
+        if len(extra & row) % 2 != rhs:
+            extra.add(pivot)
+    for edge in extra:
+        counts[edge] += 1

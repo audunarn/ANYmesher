@@ -1,13 +1,15 @@
 """Beams that are meshed at their own size on a shared shell edge.
 
 A beam line that is also a shell boundary edge normally shares the canonical
-``nodes_of_edge`` chain with the plating.  When the size field carries entity
-sizes and the beam's own target asks for a different number of elements than
-that chain, the beam is rebuilt on its **own** stations:
+``nodes_of_edge`` chain with the plating. Rebuild when its size requests a different
+count or a declared point lacks a beam corner. In the latter case preserve
+the shell grading and split only the affected spans:
 
 * the shell chain, ``nodes_of_edge`` and every shell element stay exactly as
   generated (canonical geometry chain, never regraded for the beam);
-* stations that coincide with a canonical chain node reuse that node (the two
+* on an arc a B3 midside is a fresh chord midpoint tied at the source
+  half-parameter, even when that parameter matches a shell station;
+* other stations that coincide with a canonical chain node reuse that node (the two
   vertex ends always do), and an eccentric station reuses an existing offset
   node of a neighbouring beam when it stands off the same chain node by the
   same displacement, so joints keep their shared nodes *and* their couplings;
@@ -31,9 +33,13 @@ call (request scoped, nothing global).
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
+
+from anygeometry.curves import Arc
+from anygeometry.exact_curves import EXACT_CURVES
 
 from .errors import MeshError
 from .mesh import Coupling, Mesh
@@ -45,6 +51,9 @@ __all__ = [
     "independent_beam_edges",
 ]
 
+# Only owner-evaluable curves may propose a separate chordal beam.
+# Membership alone does not establish station identity or qualification.
+CHORD_CURVES = (Arc, *EXACT_CURVES)
 INDEPENDENT_BEAM_EDGES = "independent_beam_edges"
 # Stations created between two cancellation polls inside one edge.
 STATION_POLL = 64
@@ -106,6 +115,7 @@ def apply_independent_beams(
     offsets: Mapping[int, float | Sequence[float]],
     shell_edges: Iterable[int],
     cancellation_check: Callable[[str], None] | None = None,
+    *, station_plans=None, station_owner=None,
 ) -> tuple[int, ...]:
     """Rebuild every qualifying beam on its own stations; returns the edge IDs.
 
@@ -119,17 +129,63 @@ def apply_independent_beams(
     # ``beam_offsets`` is optional on the public API (None); no offsets means
     # centerline beams.
     offsets = {} if offsets is None else offsets
-    flagged = independent_beam_edges(geometry, mesh, beam_edge_ids, size_field, shell_edges)
-    if not flagged:
+    selected = set(map(int, beam_edge_ids)).intersection(map(int, shell_edges))
+    if not selected:
+        return ()
+    flagged = independent_beam_edges(geometry, mesh, selected, size_field, selected)
+    owner = geometry if station_owner is None else station_owner
+    if not flagged and not (owner.attachments or owner.junctions):
         return ()
     _poll(cancellation_check, "independent beams: start")
-    index = _Index(geometry, mesh, cancellation_check)
-    for edge_id in sorted(flagged):
+    required = _RequiredStations(owner)
+    plans = {}
+    step = 2 if mesh.is_quadratic else 1
+    for edge in sorted(selected):
+        if edge not in flagged and not required.has_points:
+            continue
+        _poll(cancellation_check, f"independent beams: plan edge {edge}")
+        anchors = required.required_parameters(edge) if required.has_points else ()
+        if edge not in flagged and not any(1.0e-9 < t < 1.0 - 1.0e-9 for t in anchors):
+            continue
+        chain = mesh.nodes_of_edge[edge]
+        stations = _shell_parameters(geometry, mesh, edge, chain)
+        if edge in flagged:
+            from .refinement import SizeField
+            from .seeding import edge_distribution
+
+            distribution = edge_distribution(
+                geometry, edge, flagged[edge], SizeField(geometry, size_field.beam_target(edge))
+            )
+            corners = np.concatenate(([0.0], distribution, [1.0]))
+        else:
+            # Keep grading and every existing shell corner. A B3 chord
+            # midpoint cannot stand in for a declared beam endpoint.
+            # Inverse projection can return the float adjacent to 0 or 1.
+            # Only canonicalize endpoints after checking their actual XYZ.
+            length = float(geometry.edge_length(edge))
+            tolerance = max(float(geometry.tolerance.effective_length(length)),
+                            1.0e-12 * max(length, 1.0))
+            ends = geometry.sample_edge(edge, [0., 1.])
+            if not all(np.linalg.norm(mesh.nodes[n] - p) <= tolerance
+                       for n, p in zip((chain[0], chain[-1]), ends, strict=True)):
+                raise MeshError(f"edge {edge} shell endpoint does not match the source")
+            corners = stations[::step].copy()
+            corners[0], corners[-1] = 0., 1.
+        planned = _insert_stations(edge, corners, anchors)
+        if edge not in flagged and len(planned) == len(corners):
+            continue
+        flagged[edge] = len(planned) - 1
+        plans[edge] = stations, planned
+    if not plans:
+        return ()
+    index = _Index(mesh, cancellation_check)
+    for edge_id, (stations, corners) in plans.items():
         _poll(cancellation_check, f"independent beams: edge {edge_id}")
-        _rebuild_edge(
-            geometry, mesh, edge_id, flagged[edge_id], size_field, offsets, index,
-            cancellation_check,
+        parameters = _rebuild_edge(
+            geometry, mesh, edge_id, stations, corners, offsets, index, cancellation_check,
         )
+        if station_plans is not None:
+            station_plans[edge_id] = tuple(map(float, parameters))
     _refresh_member_associations(geometry, mesh, flagged)
     known = {int(edge) for edge in mesh.hybrid_diagnostics.get(INDEPENDENT_BEAM_EDGES, ())}
     mesh.hybrid_diagnostics[INDEPENDENT_BEAM_EDGES] = sorted(known | set(flagged))
@@ -187,10 +243,9 @@ class _Index:
     """Request-scoped lookups, built once and kept current while rebuilding."""
 
     def __init__(
-        self, geometry, mesh: Mesh,
+        self, mesh: Mesh,
         cancellation_check: Callable[[str], None] | None = None,
     ) -> None:
-        self.geometry = geometry
         self.mesh = mesh
         self.cancellation_check = cancellation_check
         self.node = max((0, *mesh.nodes), default=0)
@@ -207,9 +262,6 @@ class _Index:
             self._note_coupling(int(record), coupling)
         self._shells_of_node: dict[int, list[int]] | None = None
         self._owner_of: dict[int, int] | None = None
-        self._required: dict[int, list] | None = None
-        self._view = None
-        self._registry = None
 
     # -- ids -------------------------------------------------------------
     def next_node(self) -> int:
@@ -318,40 +370,38 @@ class _Index:
         }
         return _LocalShells(mesh, touching, self._owner_of)
 
-    # -- declared stations -------------------------------------------------
-    def required_parameters(self, edge_id: int) -> list[float]:
-        """Edge parameters of declared attachment/junction point stations."""
 
-        # Owner records (ANYgeometry structural): ``Attachment.member_id`` /
-        # ``member_range`` and ``Junction.member_uses[*].member_id`` /
-        # ``member_range``, read through the same meshing view the structural
-        # pipeline uses.  A point station is only a station when it lies on a
-        # member that uses this edge; one that cannot be resolved there is a
-        # typed failure, never skipped.
-        if self._required is None:
-            from .boundary import MemberRegistry
-            from .meshing_view import GeometryMeshingView
+class _RequiredStations:
+    """Resolve point declarations against the selected structural owner."""
 
-            view = GeometryMeshingView(self.geometry)
-            self._view = view
-            self._registry = MemberRegistry(view)
-            by_member: dict[int, list] = {}
-            for attachment in view.attachments.values():
-                if attachment.member_id is not None and attachment.member_range.is_point:
-                    by_member.setdefault(int(attachment.member_id), []).append(
-                        ("attachment", int(attachment.id), attachment.member_range)
+    def __init__(self, geometry):
+        from .boundary import MemberRegistry
+        from .meshing_view import GeometryMeshingView
+
+        view = GeometryMeshingView(geometry)
+        self._view = view
+        by_member: dict[int, list] = {}
+        for attachment in view.attachments.values():
+            if attachment.member_id is not None and attachment.member_range.is_point:
+                by_member.setdefault(int(attachment.member_id), []).append(
+                    ("attachment", int(attachment.id), attachment.member_range)
+                )
+        for junction in view.junctions.values():
+            for use in junction.member_uses:
+                if use.member_id is not None and use.member_range.is_point:
+                    by_member.setdefault(int(use.member_id), []).append(
+                        ("junction", int(junction.id), use.member_range)
                     )
-            for junction in view.junctions.values():
-                for use in junction.member_uses:
-                    if use.member_id is not None and use.member_range.is_point:
-                        by_member.setdefault(int(use.member_id), []).append(
-                            ("junction", int(junction.id), use.member_range)
-                        )
-            self._required = by_member  # type: ignore[assignment]
+        self._required = by_member
+        self.has_points = bool(by_member)
+        if self.has_points:
+            self._registry = MemberRegistry(view)
+
+    def required_parameters(self, edge_id: int) -> list[float]:
         edge = int(edge_id)
         found: set[float] = set()
         for member_id in sorted(int(item) for item in self._view.members_using_edge(edge)):
-            for kind, record_id, member_range in self._required.get(member_id, ()):  # type: ignore[union-attr]
+            for kind, record_id, member_range in self._required.get(member_id, ()):
                 try:
                     location = self._registry.locate(member_id, member_range.start)
                 except (KeyError, ValueError) as error:
@@ -369,9 +419,9 @@ def _chain_weights(
 ) -> tuple[tuple[int, ...], tuple[float, ...]]:
     """Interpolation of one edge parameter over the actual canonical chain."""
 
-    corners = chain_parameters[::step]
-    last = len(corners) - 2
-    element = int(np.clip(np.searchsorted(corners, parameter, side="right") - 1, 0, last))
+    # Locate the owning interval without copying a strided corner array.
+    last = (len(chain_parameters) - 1) // step - 1
+    element = max(0, min(last, (bisect_right(chain_parameters, parameter) - 1) // step))
     if step == 1:
         first, second = chain_parameters[element], chain_parameters[element + 1]
         span = float(second - first)
@@ -394,19 +444,99 @@ def _chain_weights(
     return tuple(int(chain[base + offset]) for offset in range(3)), weights
 
 
+def curved_shell_parameters(owner, mesh, edge, chain, tolerance):
+    """Source parameters of literal shell nodes, in the source direction."""
+    samples = [owner.closest_edge_point(edge, mesh.nodes[n]) for n in chain]
+    params = np.asarray([t for _, t, _ in samples], dtype=float)
+    stride = 2 if mesh.is_quadratic else 1
+    if (len(chain) <= stride or (len(chain)-1) % stride or len(set(chain)) != len(chain)
+            or not np.isfinite(params).all() or np.any((params < 0.) | (params > 1.))
+            or not np.all(np.diff(params) > 0.)
+            or any(not 0. <= distance <= tolerance for _, _, distance in samples)):
+        raise MeshError(f"edge {edge} has invalid curved shell stations")
+    return params
+
+
+def independent_curve_axis(owner, mesh, edge, chain, nodes, ties, tolerance):
+    """Invert a shell interpolation by linear reproduction of its parameter.
+
+    Projecting the interpolated XYZ back to the source curve loses the station.
+    Verify the full shape weights on one canonical side before accepting t.
+    """
+    params = curved_shell_parameters(owner, mesh, edge, chain, tolerance)
+    axis = dict(zip(chain, params, strict=True))
+    stride = 2 if mesh.is_quadratic else 1
+    stations = {}
+    for node in nodes:
+        if node in axis:
+            stations[node] = float(axis[node])
+            continue
+        record = ties.get(node)
+        if record is None or not record.plate_nodes or any(m not in axis for m in record.plate_nodes):
+            raise MeshError(f"edge {edge} independent arc node {node} lacks shell incidence")
+        masters = record.plate_nodes
+        first = axis[masters[0]]
+        t = float(first + sum(w*(axis[m]-first)
+                              for m, w in zip(masters, record.weights, strict=True)))
+        if not 0. <= t <= 1.:
+            raise MeshError(f"edge {edge} independent arc station outside source")
+        expected, weights = ((masters, (1.,)) if len(masters) == 1 else
+                             _chain_weights(chain, params, t, stride))
+        if (masters != expected or not np.allclose(record.weights, weights, rtol=0., atol=1.e-12)):
+            raise MeshError(f"edge {edge} independent arc interpolation is inconsistent")
+        foot = sum(w*mesh.nodes[m] for m, w in zip(masters, weights, strict=True))
+        if not np.allclose(mesh.nodes[node]-foot, record.eccentricity, rtol=0., atol=tolerance):
+            raise MeshError(f"edge {edge} independent arc eccentricity is inconsistent")
+        stations[node] = t
+    return stations
+
+
+def _shell_parameters(geometry, mesh, edge, chain):
+    if isinstance(geometry.edges[edge].curve, CHORD_CURVES):
+        length = float(geometry.edge_length(edge))
+        tolerance = max(
+            float(geometry.tolerance.effective_length(length)), 1.0e-12 * max(length, 1.0)
+        )
+        return curved_shell_parameters(geometry, mesh, edge, chain, tolerance)
+    stations = np.asarray([geometry.closest_edge_point(edge, mesh.nodes[n])[1] for n in chain])
+    if not np.isfinite(stations).all() or np.any(np.diff(stations) <= 0.0):
+        raise MeshError(f"edge {edge} shell stations are not increasing along the edge")
+    return stations
+
+
+def _insert_stations(edge, corners, anchors):
+    # Anchors are sorted. Merge them once without repeatedly sorting or
+    # scanning the growing chain for every connection.
+    added = []
+    for anchor in anchors:
+        if not (1.0e-9 < anchor < 1.0 - 1.0e-9):
+            continue
+        right = bisect_right(corners, anchor)
+        if (right and anchor - corners[right-1] <= 1.0e-10
+                or right < len(corners) and corners[right] - anchor <= 1.0e-10
+                or added and anchor - added[-1] <= 1.0e-10):
+            continue
+        added.append(anchor)
+    if len(corners) + len(added) - 1 > MAX_BEAM_DIVISIONS:
+        raise MeshError(f"edge {edge}: declared stations exceed the {MAX_BEAM_DIVISIONS} division bound")
+    if added:
+        corners = np.sort(np.concatenate((corners, added)))
+    if np.any(np.diff(corners) <= 1.0e-12):
+        raise MeshError(f"edge {edge}: a declared station coincides with a beam corner")
+    return corners
+
+
 def _rebuild_edge(
     geometry,
     mesh: Mesh,
     edge_id: int,
-    divisions: int,
-    size_field,
+    chain_parameters: np.ndarray,
+    corners: np.ndarray,
     offsets: Mapping[int, float | Sequence[float]],
     index: _Index,
     cancellation_check: Callable[[str], None] | None = None,
-) -> None:
+) -> np.ndarray:
     from .mapped import _attached_face_normal, _offset_target_faces, _owner_normals_around, nodal_normals
-    from .refinement import SizeField
-    from .seeding import edge_distribution
 
     step = 2 if mesh.is_quadratic else 1
     chain = [int(node) for node in mesh.nodes_of_edge[edge_id]]
@@ -434,27 +564,6 @@ def _rebuild_edge(
         if index.beam_refs.get(node, 0) <= 0:
             index.drop_node(node)
 
-    # Stations: uniform in arc length at the beam's own size, keeping declared
-    # attachment/junction point stations.
-    corners = np.concatenate((
-        [0.0],
-        edge_distribution(
-            geometry, edge_id, divisions, SizeField(geometry, size_field.beam_target(edge_id))
-        ),
-        [1.0],
-    ))
-    snapped = [float(value) for value in corners]
-    for anchor in index.required_parameters(edge_id):
-        if not (1.0e-9 < anchor < 1.0 - 1.0e-9):
-            continue
-        nearest = min(range(len(snapped)), key=lambda item: abs(snapped[item] - anchor))
-        if abs(snapped[nearest] - anchor) <= 1.0e-10:
-            continue
-        snapped.append(float(anchor))
-        snapped.sort()
-    corners = np.asarray(snapped, dtype=float)
-    if np.any(np.diff(corners) <= 1.0e-12):
-        raise MeshError(f"edge {edge_id}: a declared station coincides with a beam corner")
     if step == 2:
         parameters = np.empty(2 * len(corners) - 1, dtype=float)
         parameters[::2] = corners
@@ -464,13 +573,7 @@ def _rebuild_edge(
     axis_points = np.asarray(geometry.sample_edge(edge_id, parameters), dtype=float)
 
     chain_points = np.asarray([mesh.nodes[node] for node in chain], dtype=float)
-    chain_parameters = np.asarray(
-        [float(geometry.closest_edge_point(edge_id, point)[1]) for point in chain_points],
-        dtype=float,
-    )
-    if np.any(np.diff(chain_parameters) <= 0.0):
-        raise MeshError(f"edge {edge_id} shell stations are not increasing along the edge")
-
+    curved = isinstance(geometry.edges[edge_id].curve, CHORD_CURVES)
     normals: dict[int, np.ndarray] = {}
     target_faces: tuple[int, ...] = ()
     if eccentric and len(raw_offset) == 1:
@@ -493,14 +596,30 @@ def _rebuild_edge(
                     geometry, target_faces, mesh.nodes[node], edge_id=edge_id, node_id=node
                 )
 
+    # A B3 midpoint belongs to the endpoint chord, including when the
+    # endpoints have different offsets. Keep the exact source parameter
+    # for the shell interpolation, never move an existing shell node.
+    curve_chords = step == 2 and curved
     beam_nodes: list[int] = []
     pending: list[Coupling] = []
     for station, (parameter, axis) in enumerate(zip(parameters, axis_points)):
         if station and station % STATION_POLL == 0:
             _poll(cancellation_check, f"independent beams: edge {edge_id} station {station}")
-        distances = np.linalg.norm(chain_points - axis, axis=1)
-        nearest = int(np.argmin(distances))
-        coincident = chain[nearest] if float(distances[nearest]) <= tolerance else None
+        if curve_chords and station % 2:
+            beam_nodes.append(index.next_node())
+            continue
+        if curved:
+            # A nearly closed arc can have spatially close but topologically
+            # distant ends. Only consider the two bracketing source stations.
+            right = bisect_right(chain_parameters, parameter)
+            nearest = min(range(max(0, right-1), min(len(chain), right+1)),
+                          key=lambda k: abs(chain_parameters[k]-parameter))
+            distance = np.linalg.norm(chain_points[nearest]-axis)
+        else:
+            distances = np.linalg.norm(chain_points - axis, axis=1)
+            nearest = int(np.argmin(distances))
+            distance = distances[nearest]
+        coincident = chain[nearest] if float(distance) <= tolerance else None
         masters = weights = None
         if coincident is None or eccentric:
             masters, weights = _chain_weights(chain, chain_parameters, float(parameter), step)
@@ -553,6 +672,20 @@ def _rebuild_edge(
             ))
         beam_nodes.append(node)
 
+    if curve_chords:
+        for i in range(1, len(beam_nodes), 2):
+            if i % STATION_POLL == 1:
+                _poll(cancellation_check, f"independent beams: edge {edge_id} chord {i}")
+            node = beam_nodes[i]
+            mesh.nodes[node] = .5*(mesh.nodes[beam_nodes[i-1]] + mesh.nodes[beam_nodes[i+1]])
+            masters, weights = _chain_weights(chain, chain_parameters, float(parameters[i]), step)
+            close = next((m for m in masters
+                          if np.linalg.norm(mesh.nodes[m]-axis_points[i]) <= tolerance), None)
+            if close is not None:
+                masters, weights = (close,), (1.,)
+            foot = sum(w*mesh.nodes[m] for m, w in zip(masters, weights, strict=True))
+            pending.append(Coupling(node, masters, weights, tuple(mesh.nodes[node]-foot)))
+
     new_elements: list[int] = []
     for start in range(0, len(beam_nodes) - step, step):
         element = index.next_element()
@@ -570,3 +703,4 @@ def _rebuild_edge(
     coupling_tolerance = float(geometry.tolerance.effective_length(0.0))
     for node in dict.fromkeys(beam_nodes):
         index.single_owner(int(node), coupling_tolerance)
+    return parameters

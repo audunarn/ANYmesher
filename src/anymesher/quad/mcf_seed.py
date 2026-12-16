@@ -126,7 +126,7 @@ def _pair_quad(
     return shared_edge, quad
 
 
-def _pair_graph(state: QuadMeshState):
+def _pair_graph(state: QuadMeshState, check=None):
     edge_to_t3: dict[tuple[int, int], list[int]] = defaultdict(list)
     for cid in sorted(int(c) for c in state.cells):
         if state.cell_kind(cid) != "T3":
@@ -136,7 +136,9 @@ def _pair_graph(state: QuadMeshState):
 
     adjacency: dict[int, set[int]] = defaultdict(set)
     pair_data: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, ...]]] = {}
-    for _edge, incident in sorted(edge_to_t3.items()):
+    for index, (_edge, incident) in enumerate(sorted(edge_to_t3.items())):
+        if index % 512 == 0:
+            _cancel(check, "quad-first:pair-graph")
         if len(incident) != 2:
             continue
         a, b = sorted(incident)
@@ -500,3 +502,30 @@ def optimize_q4_seed_mcf(
 
 
 __all__ = ["Q4MCFReport", "optimize_q4_seed_mcf"]
+
+
+def pair_complete_seed(state, cancellation_check=None):
+    """Atomically pair the entire seed using quality-admissible dual edges."""
+    from ._matching import perfect_matching
+
+    remaining = {c for c in state.cells if state.cell_kind(c) == "T3"}
+    if not remaining or len(remaining) % 2:
+        return 0
+    adjacency, candidates = _pair_graph(state, cancellation_check)
+    if not remaining <= adjacency.keys():
+        return 0
+    pairs = perfect_matching(adjacency, cancellation_check)
+    if not pairs:
+        return 0
+    with state.transaction() as tx:
+        for index, (a, b) in enumerate(pairs):
+            if index % 512 == 0:
+                _cancel(cancellation_check, "quad-first:complete-pairing-apply")
+            tx.remove_cell(a)
+            tx.remove_cell(b)
+            tx.allocate_cell(candidates[a, b][1], "Q4")
+        for a, b in sorted(state.front):
+            tx.remove_front_edge(a, b)
+        _cancel(cancellation_check, "quad-first:complete-pairing-commit")
+        tx.commit()
+    return len(pairs)
