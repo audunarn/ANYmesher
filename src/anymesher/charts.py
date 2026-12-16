@@ -418,7 +418,8 @@ class FaceChart:
 
         targets = _rows(points, 3, "projection points")
         batched = self._batch_call(
-            ("project_faces", "project_to_faces", "project_face_batch", "project_faces_batch"),
+            ("project_faces", "project_to_faces", "project_face_batch", "project_faces_batch",
+             "project_to_face_many"),
             targets,
         )
         if batched is not _MISSING:

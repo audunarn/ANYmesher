@@ -1399,6 +1399,12 @@ def frontal_delaunay_refine(
                 batch_rows=min(4096,options.cancellation_interval),
                 cancellation_check=cancellation_check)
 
+    # A staged quadratic boundary has registered midpoint stations even
+    # with a uniform legacy field. Apply the same geometric proposal checks
+    # used for spatial fields without changing metric evaluation or sizing.
+    guard_proposals = isinstance(provider, SpatialMetricField) and (
+        options.metric_mode == "isotropic_spatial" or _split_proposal is not None
+    )
     owner_metric_encroachment = (short_edge_offcentre and owner_xyz_eligible
                                  and options.metric_mode == 'isotropic_spatial')
     growth_limit = None
@@ -1736,11 +1742,7 @@ def frontal_delaunay_refine(
                                      _minimum_angle_target=minimum_angle_target)]
                          if short_edge_offcentre else [_offcentre(coordinates, local_tensors, target_size)])
             circumcentre = _circumcentre(coordinates)
-            if (
-                circumcentre is not None
-                and options.metric_mode == "isotropic_spatial"
-                and isinstance(provider, SpatialMetricField)
-            ):
+            if circumcentre is not None and guard_proposals:
                 # An off-centre is the nearer alternative to the circumcentre,
                 # not a license to jump past it and seed another thin cavity.
                 edge_index = (_short_edge_metric_frame(coordinates, local_tensors)[-1]
@@ -1770,7 +1772,7 @@ def frontal_delaunay_refine(
                     rejected.add(key)
                     geometry_limited += 1
                     continue
-                if options.metric_mode == "isotropic_spatial" and isinstance(provider, SpatialMetricField):
+                if guard_proposals:
                     # A circumcentre/off-centre may encroach a segment even
                     # when that segment already satisfies its metric length.
                     # Resolve splittable constraints before inserting the

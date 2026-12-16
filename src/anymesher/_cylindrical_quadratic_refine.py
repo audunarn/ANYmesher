@@ -33,7 +33,7 @@ class QuadraticRefinementTrial:
 
 
 def refine_quadratic_component(geometry, seed, binding, station_entries, settings, *,
-                               eligible_edges=(), metric_model_uuid=None,
+                               eligible_edges=(), triangle_faces=frozenset(), metric_model_uuid=None,
                                metric_geometry_revision=None, cancellation_check=None):
     """Refine a complete certified native sector component without publication.
 
@@ -341,6 +341,10 @@ def refine_quadratic_component(geometry, seed, binding, station_entries, setting
         triangulated_working = deepcopy(working)
         for face in faces:
             checkpoint("quadratic component late recombination")
+            # Shared splits and promotion still cover the whole component.
+            # Pair triangles only on owners that permit quads.
+            if face in triangle_faces:
+                continue
             next_element = max(next_element, max(working.shells, default=0) + 1)
             ids, points, triangles, loops, edges, intervals, sign = face_data(face)
             report, _ = surface_mesh._qualified_recombination(

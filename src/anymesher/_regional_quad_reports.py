@@ -1,7 +1,7 @@
 """Translate public quad-first reports across a bijection of published mesh IDs.
 
-Q4 seed matching, front edges and validation rows describe face-local states
-before global labels are allocated. Q5 exposes both resident and global node
+Q4 seed matching and front edges use face-local labels. Validation warnings
+reference published shell element IDs. Q5 exposes both resident and global node
 lists. The quadratic certificate contains global midpoint nodes.
 """
 from copy import deepcopy
@@ -41,7 +41,8 @@ _Q4 = {**COUNT("applied_pairs candidate_components eligible_components final_q4 
                "solved_components worker_calls"), "total_cost": _as_int, "status": _string,
        "arc_counts": [_count], "component_bounds": [_count], "component_sizes": [_count]}
 _Q4_FACE = {**_Q4, **COUNT("generation_before generation_after"), "added_q4_ids": [_count], "selected_pairs": [_pair]}
-_Q4_SUMMARY = {**_Q4, "faces": _face_map(_Q4_FACE), "added_q4_ids_by_face": _face_map([_count]),
+_Q4_SUMMARY = {**_Q4, "faces": _face_map(lambda row, path: _optional_fields(
+    _Q4_FACE, {"complete_seed_pairs": _count})(row, path)), "added_q4_ids_by_face": _face_map([_count]),
                "generation_by_face": _face_map(COUNT("before after")), "selected_pairs_by_face": _face_map([_pair])}
 
 _Q5 = {**COUNT("applied attempts budget budget_cap eligible_nodes worker_calls"),
@@ -319,6 +320,11 @@ def quad_first_fields(record, ids, mesh):
     out.update(_smart_mapped_fields(record))
     _validate_report(out['front'], 'front', {'faces': _face_map(_front_face)})
     _validate_report(out['validation'], 'validation', {'faces': _face_map(_VALIDATION)})
+    for row in out["validation"]["faces"].values():
+        row["t3_angle_warning_cells"] = [
+            ids.shell(cell, "validation.t3_angle_warning_cells")
+            for cell in row["t3_angle_warning_cells"]
+        ]
     _validate_report(out['t3_angle_rule'], 't3_angle_rule', {'minimum_angle': _finite, 'action': _string,
                                                            'warning_count': _count})
     _validate_report(out['q4'], 'q4', _Q4_SUMMARY)

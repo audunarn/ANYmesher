@@ -389,22 +389,67 @@ def straight_source_plane(geometry, face):
             and all(type(geometry.edges[use.edge].curve) is Straight for use in definition.loop))
 
 
-def generation_curvilinear_faces(geometry, selected):
-    """Choose the source-cell route for tensor faces and independent literal planes.
+def direct_quad_chart(geometry, selected):
+    """Explicit quad requests may use the original polynomial surface charts."""
+    from anygeometry.surfaces import CoonsSurface, RuledSurface
+    return (any(isinstance(geometry.faces[f].surface, (CoonsSurface, RuledSurface))
+                for f in selected)
+            and not any(_existing_curvilinear_face(geometry, f) for f in selected))
 
-    Connected mixed preparations may create shared material constraints and
-    retain their existing generation route.
-    """
+
+def straight_material_plane(geometry, face_id):
+    """A literal plane bounded entirely by declared straight edges."""
+    from anygeometry import Plane
+    from anygeometry.curves import Straight
+    face = geometry.faces[face_id]
+    if type(face.surface) is not Plane or face.parameterization is not None:
+        return False
+    edges = [use.edge for loop in (face.loop, *face.holes) for use in loop]
+    return (len(edges) == len(set(edges)) and all(len(loop) >= 3 for loop in (face.loop, *face.holes))
+            and all(type(geometry.edges[e].curve) is Straight for e in edges))
+
+
+def _complete_boundary_fans(geometry, selected):
+    """Every incident owner must be selected and reachable via shared edges."""
+    selected = set(selected)
+    incident = {}
+    for face in geometry.faces.values():
+        for loop in (face.loop, *face.holes):
+            for use in loop:
+                edge = geometry.edges[use.edge]
+                for vertex in (edge.start, edge.end):
+                    incident.setdefault(vertex, {}).setdefault(face.id, set()).add(use.edge)
+    for owners in incident.values():
+        if len(owners) == 1 or selected.isdisjoint(owners):
+            continue
+        if not selected.issuperset(owners):
+            return False
+        remaining = dict(owners)
+        _, reached = remaining.popitem()
+        while remaining:
+            adjacent = [face for face, edges in remaining.items() if not reached.isdisjoint(edges)]
+            if not adjacent:
+                return False
+            for face in adjacent:
+                reached.update(remaining.pop(face))
+    return True
+
+
+def generation_curvilinear_faces(geometry, selected):
+    """Fresh source proofs may include straight plates with complete boundary fans."""
     selected = tuple(selected)
     existing = tuple(face for face in selected if _existing_curvilinear_face(geometry, face))
     other = set(selected).difference(existing)
     if other and all(polynomial_tensor_chart(geometry, face) is not None for face in other):
         return selected
-    planes = {f for f in other if straight_source_plane(geometry, f)}
-    if planes and len(planes) < len(selected):
-        from .regional_source_faces import _ordinary_face, _vertex_faces
-        incidence = _vertex_faces(geometry)
-        if all(_ordinary_face(geometry, f, incidence) for f in selected):
+    planes = {f for f in other if straight_material_plane(geometry, f)}
+    if planes and len(planes) < len(selected) and all(
+            polynomial_tensor_chart(geometry, f) is not None for f in other-planes):
+        # Generation proves each region afresh. A trim on this or another
+        # support does not entail reuse of a previously published chart.
+        from ._interior_joint_inputs import face_interior_edges
+        if (not any(face_interior_edges(geometry, f) for f in selected)
+                and _complete_boundary_fans(geometry, selected)):
             return selected
     return existing
 
@@ -425,9 +470,9 @@ def region_requires_curvilinear(region, *, source_plane=False):
     support = getattr(region, 'support', None)
     if type(support) is Plane and source_plane:
         from anygeometry.arrangement_geometry import LinePath
-        if (len(region.faces) == 1 and not region.cancelled_seams and len(region.boundaries) == 1
-                and len(region.boundaries[0]) == 4
-                and all(type(path.curve) is LinePath for path in region.boundaries[0])):
+        if (len(region.faces) == 1 and not region.cancelled_seams and region.boundaries
+                and all(len(loop) >= 3 and all(type(path.curve) is LinePath for path in loop)
+                        for loop in region.boundaries)):
             return True
     return (isinstance(support, NurbsSurface) or
             isinstance(support, Plane) and any(isinstance(path.curve, PlaneNurbsCurve)
@@ -1103,8 +1148,12 @@ class MaterialRegionBinding:
             _check_cancellation(cancellation_check, 'NURBS curvilinear published cells')
             if nodes is None or any(node not in rows for node in nodes):
                 raise MeshError('NURBS published cell lost source chart correspondence')
+            ring = nodes
+            if len(nodes) in (6, 8):
+                half = len(nodes)//2
+                ring = tuple(n for pair in zip(nodes[:half], nodes[half:]) for n in pair)
             boundaries = tuple((side, *sides[(a, b)]) for side, (a, b) in enumerate(
-                zip(nodes, (*nodes[1:], nodes[0]))) if (a, b) in sides)
+                zip(ring, (*ring[1:], ring[0]))) if (a, b) in sides)
             cells.append(CurvilinearMaterialCell(
                 self.geometry.handle('face', self.representative), tuple(nodes),
                 tuple(rows[node] for node in nodes),
@@ -1181,10 +1230,13 @@ class MaterialRegionBinding:
                        or tuple(nodes) != cell.node_ids
                        for (_element, nodes), cell in zip(published, receipt.cells))):
             raise MeshError('NURBS final publication differs from owner-proved cells')
+        if mesh.order not in ("linear", "quadratic"):
+            raise MeshError("NURBS publication has unknown element order")
+        factor = 2 if mesh.order == "quadratic" else 1
         for element, nodes in published:
             if ((element in mesh.tris) == (element in mesh.quads)
-                    or (element in mesh.tris and len(nodes) != 3)
-                    or (element in mesh.quads and len(nodes) != 4)):
+                    or (element in mesh.tris and len(nodes) != 3*factor)
+                    or (element in mesh.quads and len(nodes) != 4*factor)):
                 raise MeshError('NURBS final publication has ambiguous element kinds')
             if tuple(mesh.tris.get(element, mesh.quads.get(element, ()))) != nodes:
                 raise MeshError('NURBS final connectivity changed after source-cell proof')
@@ -1690,6 +1742,9 @@ class MaterialRegionBinding:
                 if index % 256 == 0:
                     _check_cancellation(cancellation_check, 'material region constraint incidence')
                 active_rows.update(map(int, cell))
+                if len(cell) in (6, 8):
+                    # Protected source intervals join corners to midsides.
+                    cell = cell.reshape(2, -1).T.ravel()
                 for first, second in zip(cell, np.roll(cell, -1)):
                     key = tuple(sorted((int(first), int(second))))
                     incidence[key] = incidence.get(key, 0) + 1
@@ -1767,9 +1822,18 @@ class MaterialRegionBinding:
             used.update(cell)
         nodes = sorted(used)
         local = {node: row for row, node in enumerate(nodes)}
+        # A quadratic cell is one physical element. Reshaping every six
+        # or eight entries into two rows manufactures a midside polygon.
+        factor = 2 if mesh.order == "quadratic" else 1
+        def connectivity(cells, corners):
+            width = factor * corners
+            if any(len(cell) != width for cell in cells):
+                raise MeshError("material cell width disagrees with published order")
+            return np.asarray([[local[node] for node in cell] for cell in cells],
+                              dtype=int).reshape(len(cells), width)
+
         core = MeshCore(np.asarray([mesh.nodes[node] for node in nodes]),
-                        np.asarray([[local[node] for node in cell] for cell in triangles], dtype=int).reshape(-1, 3),
-                        np.asarray([[local[node] for node in cell] for cell in quads], dtype=int).reshape(-1, 4))
+                        connectivity(triangles, 3), connectivity(quads, 4))
         self.validate_constraints(core, mesh, registry, {row: node for node, row in local.items()}, cancellation_check)
         chart = AnalyticMetricChart(self.geometry, self.representative, cancellation_check,
                                     region_binding=self)
@@ -1930,7 +1994,7 @@ def _station_balance_splits(geometry, owner_stations, maximum_gradation):
     return tuple(sorted(splits))
 
 
-def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None):
+def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None,quadratic_free=False,cut_stations=None):
     """Authenticate a complete shared plan before allocating any boundary IDs."""
     from .hybrid import _station_parameters
     from contextlib import nullcontext
@@ -1938,6 +2002,8 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
     bindings=tuple(bindings)
     scope = (nullcontext(None) if maximum_gradation is None else
              prepared_material_boundary_sampling_operation())
+    if quadratic_free:
+        from ._quadratic_material import material_stations
     with scope as depth_limit:
         shared_parameters={}
         for binding in _pair_sampling_order(bindings):
@@ -1946,6 +2012,11 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
             own={int(path.source_edge):_station_parameters(geometry,int(path.source_edge),
                 int(seeding[int(path.source_edge)]),size_field)
                 for loop in binding.region.boundaries for path in loop}
+            if cut_stations:
+                own.update(cut_stations.get(binding.representative, {}))
+            if quadratic_free:
+                for edge in own:
+                    own[edge] = material_stations(geometry.edges[edge].curve, own[edge])
             requested=_pair_sampling_parameters(binding,own,shared_parameters)
             for edge,targets in binding.prepare_curvilinear_seed(requested,cancellation_check).items():
                 shared_parameters.setdefault(edge,set()).update(targets)

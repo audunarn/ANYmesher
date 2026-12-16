@@ -130,3 +130,15 @@ def test_public_tensor_request_still_requires_final_quality_gate(monkeypatch):
     assert len(calls) == 1 and calls[0][2]['accepted']
     assert calls[0][1].quality_policy.minimum_angle == 1.
     assert to_dict(model) == before
+
+
+@pytest.mark.parametrize("limit", [True, 0.99, 1.51, float("nan"), float("inf"), "1.2"])
+def test_ring_trial_cannot_loosen_or_spoof_growth(limit):
+    from anymesher._tensor_contract import request_refusal
+    reason = request_refusal({"ring_growth_target": limit}, None, None)
+    assert "ring_growth_target" in reason
+    from anymesher import MeshError, generate_hybrid_mesh_result
+    from test_qf_nurbs_s0_characterisation import nurbs_patch
+    m, _ = nurbs_patch()
+    with pytest.raises(MeshError, match="ring_growth_target"):
+        generate_hybrid_mesh_result(m, target_size=.2, ring_growth_target=limit)

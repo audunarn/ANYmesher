@@ -22,6 +22,8 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
+from ._angle_policy import DEFAULT_MINIMUM_ANGLE, PREFERRED_MINIMUM_ANGLE
+
 from .errors import MeshError
 from .mesh import Mesh
 
@@ -61,7 +63,7 @@ class S3QualityPolicy:
     a policy explicitly.
     """
 
-    minimum_angle_deg: float = 30.0
+    minimum_angle_deg: float = PREFERRED_MINIMUM_ANGLE
     maximum_angle_deg: float = 150.0
     maximum_edge_ratio: float = 4.0
     minimum_scaled_jacobian: float = 0.20
@@ -105,7 +107,7 @@ S3_TARGET_QUALITY_POLICY = S3QualityPolicy()
 """Preferred S3 shape: bounded repair works towards it but never fails on it."""
 
 S3_ADMISSION_FLOOR_POLICY = S3QualityPolicy(
-    minimum_angle_deg=15.0,
+    minimum_angle_deg=DEFAULT_MINIMUM_ANGLE,
     minimum_normalized_area=0.30,
 )
 """Least S3 shape the solver requires.

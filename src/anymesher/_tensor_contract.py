@@ -46,12 +46,20 @@ PARAMETERS = {
     # The outer final-admission wrapper consumes explicit policies; the producer
     # receives only its None default. Never silently honour a bypassed policy.
     'quality_options': ('none',),
+    'ring_growth_target': ('honoured', 'guides ring sizing without changing final quality validation'),
     'structural_preparation': ('object',),
     'qualified_s3': ('neutral', 'post-mesh admission'),
     'quad_options': ('custom', 'whole-object equality'),
     'quad_t3_minimum_angle': ('neutral', 'applies to T3 cells; the tensor emits none'),
     'quad_t3_angle_action': ('neutral', 'applies to T3 cells; the tensor emits none'),
     'layout_policy': ('equals', (None, 'existing')),
+    'element_policy': ('none',),
+    'face_element_policies': ('none',),
+    '_all_quad_faces': ('neutral', 'final policy verifies the requested family on every face'),
+    '_connected_extrusions': ('empty',),
+    '_shared_quadratic_edges': ('empty',),
+    '_policy_front': ('neutral', 'only selects a front before structural closure'),
+    '_triangle_faces': ('neutral', 'only coordinated grids may split cells for triangle-only faces'),
     'quad_face_ids': ('custom', 'compared with the selected faces by the gate'),
     'overlap_policy': ('neutral', 'junction policy; the tensor admits no declared junction edges'),
     'mutation_policy': ('neutral', 'ownership of the input model'),
@@ -60,7 +68,7 @@ PARAMETERS = {
     'audit_policy': ('neutral', 'audit'),
     'cancellation_check': ('neutral', 'cooperative cancellation'),
     '_native_surface_options': ('object',),
-    '_evaluate_declared_junction_alignment': ('neutral', 'junction edges are refused by the tensor'),
+    '_evaluate_declared_junction_alignment': ('neutral', 'plate grid checks junction alignment unconditionally, other junctions refused'),
     '_refine_declared_junction_transition': ('equals', (False,)),
     '_defer_finalization': ('neutral', 'finalization timing'),
     '_respect_native_growth_limit': ('neutral', 'the tensor enforces the growth gate itself'),
@@ -265,7 +273,13 @@ def _mapping_class(prefix):
     return {'StructuralPreparationOptions': StructuralPreparationOptions}[_MAPPING_CLASSES[prefix]]
 
 
+def valid_ring_growth_target(value):
+    return (type(value) is float or type(value) is int) and 1. <= value <= 1.5
+
+
 def _check(name, value, rule):
+    if name == 'ring_growth_target' and not valid_ring_growth_target(value):
+        return f'{name} is invalid'
     kind = rule[0]
     if kind in ('neutral', 'stations', 'honoured'):
         return None
@@ -285,7 +299,7 @@ def _check(name, value, rule):
     return f'{name} has an unusable rule {rule!r}'
 
 
-def request_refusal(request, native_options, quad_options):
+def request_refusal(request, native_options, quad_options, *, spatial_cut_grid=False, triangle_grid=False):
     """First reason the request cannot be honoured, naming the field; ``None`` when within the allowlist.
 
     ``request`` maps parameter names to the caller values (``layout_policy`` before the gate resolves it);
@@ -294,6 +308,18 @@ def request_refusal(request, native_options, quad_options):
     for name, value in request.items():
         if name == 'geometry':
             continue
+        if name == 'recombine' and value is False and spatial_cut_grid and triangle_grid:
+            continue
+        if name == 'refinements' and spatial_cut_grid:
+            from anygeometry.entities import EntityRef
+            from .refinement import Refinement
+            if (_is_type(type(value), list, tuple) and all(
+                    type(zone) is Refinement and (
+                        (zone.center is not None and zone.mode == 'refine')
+                        or (zone.mode == 'override' and type(zone.ref) is EntityRef
+                            and zone.ref.kind == 'face'))
+                    for zone in value)):
+                continue
         rule = PARAMETERS.get(name)
         if rule is None:
             return f'{name} is not classified for the tensor route'
@@ -325,3 +351,19 @@ def non_default_gate_options(options):
     return ', '.join(f'{path}={value!r}' for path, cls_name, field, value, default
                      in _differences(options, reference, 'quality_options', type(options).__name__, None)
                      if cls_name is not None and (cls_name, field) in SCALAR_ALLOWLIST and _is_scalar(value, default))
+
+
+def tensor_quality(physical, quality_options):
+    """Share the physical thresholds between grid search and final admission."""
+    from .quality_v2 import evaluate_quality
+    from .surface_mesh import SurfaceMeshOptions, _quality_threshold_report, _published_growth
+    from .structured import StructuredMeshingOptions
+    policy = StructuredMeshingOptions().quality_policy if quality_options is None else quality_options.quality_policy
+    growth = 1.5 if quality_options is None else quality_options.max_element_growth
+    settings = SurfaceMeshOptions(
+        min_scaled_jacobian=policy.minimum_scaled_jacobian, max_aspect_ratio=policy.maximum_aspect_ratio,
+        min_angle=policy.minimum_angle, max_angle=policy.maximum_angle, max_warpage=policy.maximum_warpage,
+        max_element_growth=growth)
+    report = _quality_threshold_report(evaluate_quality(physical), settings)
+    maximum_growth, growth_poor = _published_growth(physical, growth)
+    return report, maximum_growth, growth_poor

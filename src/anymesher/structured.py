@@ -17,6 +17,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from ._angle_policy import DEFAULT_MINIMUM_ANGLE
+
 from anygeometry.curves import Straight
 from anygeometry.entities import EntityRef, OrientedEdge
 from anygeometry.model import GeometryModel
@@ -80,7 +82,7 @@ class MeshQualityPolicy:
     maximum_aspect_ratio: float = 4.0
     # Default admission matches the qualified solver floor. The 30-degree
     # preferred S3 repair target is not an implicit rejection threshold.
-    minimum_angle: float = 15.0
+    minimum_angle: float = DEFAULT_MINIMUM_ANGLE
     maximum_angle: float = 150.0
     maximum_warpage: float = 0.10
 

@@ -54,6 +54,7 @@ from .mapped import (
 )
 from .mesh import Mesh
 from .meshing_view import GeometryMeshingView
+from ._interior_joint_inputs import face_interior_edges, interior_joint_inputs
 from .prepared import remap_prepared_mesh_associations
 from .preparation import (
     StructuralPreparationOptions,
@@ -227,6 +228,7 @@ def _active_edges(
     result = set(int(item) for item in beam_edges)
     for face_id in face_ids:
         face = geometry.faces[face_id]
+        result.update(face_interior_edges(geometry, face_id))
         for loop in (face.loop, *face.holes):
             result.update(int(item.edge) for item in loop)
     return tuple(sorted(result))
@@ -262,6 +264,7 @@ def _mappable(geometry: GeometryModel, face_id: int) -> bool:
     face = geometry.faces[face_id]
     return (
         len(face.corners) == 4
+        and not face_interior_edges(geometry, face_id)
         and not face.holes
         and not mapped_face_folds(geometry, face_id)
     )
@@ -589,7 +592,7 @@ def _ensure_edge_registry(
     seeding: Seeding,
     size_field: SizeField,
     order: str,
-    *, owner_stations=None,
+    *, owner_stations=None, shared_quadratic_edges=(), joint_parameters=None,
 ) -> None:
     next_node = _next_identifier(mesh.nodes)
     steps_per_division = 2 if order == "quadratic" else 1
@@ -608,8 +611,24 @@ def _ensure_edge_registry(
                     mesh.nodes[next_node] = np.asarray(point, dtype=float)
                     next_node += 1
             stations = int(seeding[edge_id]) * steps_per_division
-            parameters = (np.asarray(sorted(targets), dtype=float) if targets is not None else
-                          _station_parameters(geometry, edge_id, stations, size_field))
+            if targets is not None:
+                parameters = np.asarray(sorted(targets), dtype=float)
+            elif joint_parameters and edge_id in joint_parameters:
+                base = joint_parameters[edge_id]
+                parts, remainder = divmod(stations, len(base)-1)
+                if remainder or parts not in (1, 2, 4):
+                    raise MeshError("incompatible graded plate station count")
+                parameters = np.interp(np.arange(stations+1)/parts, np.arange(len(base)), base)
+            elif edge_id in shared_quadratic_edges:
+                # Match the quad producer: grade corners once, then insert
+                # the parameter midpoint of each interval. Grading 2*n
+                # stations independently moves midsides on nonuniform edges.
+                corners = _station_parameters(geometry, edge_id, int(seeding[edge_id]), size_field)
+                parameters = np.empty(stations + 1, dtype=float)
+                parameters[::2] = corners
+                parameters[1::2] = (corners[:-1] + corners[1:]) * .5
+            else:
+                parameters = _station_parameters(geometry, edge_id, stations, size_field)
             sequence = [mesh.node_of_vertex[edge.start]]
             if len(parameters) > 2:
                 points = (geometry.sample_edge(edge_id, parameters[1:-1]) if targets is None else
@@ -620,8 +639,9 @@ def _ensure_edge_registry(
                     next_node += 1
             sequence.append(mesh.node_of_vertex[edge.end])
             mesh.nodes_of_edge[edge_id] = sequence
-        parameters = (np.asarray(sorted(targets), dtype=float) if targets is not None else
-                      _station_parameters(geometry, edge_id, len(sequence) - 1, size_field))
+        else:
+            parameters = (np.asarray(sorted(targets), dtype=float) if targets is not None else
+                          _station_parameters(geometry, edge_id, len(sequence) - 1, size_field))
         if targets is None and isinstance(geometry.edges[edge_id].curve, Straight):
             # Existing straight-edge nodes can include canonical B3 chord
             # midpoints. Register their actual owner parameters rather than
@@ -1820,6 +1840,13 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
                 diagnostics = _mesh_native_face_once(geometry, mesh, face_id,
                     **attempt_options, _interior_resolution_scale=2. ** -retry,
                     _owner_size_zone_count=len(initial_zones) + len(localized_zones))
+            # Close the read-only corner chart scope before changing
+            # its chord authority. The attempt snapshot still protects
+            # the new stations and the final cell proof on a retry.
+            if options.get('_quadratic_material_count') == 1:
+                from ._quadratic_material import promote_material
+                promote_material(mesh, options['boundary_registry'], (binding,),
+                                 set(options['component_seed_registry'].assigned_node_ids), check)
             if material_read is not None:
                 diagnostics['detached_material_evaluations'] = material_read['evaluations']
             if initial_zones:
@@ -1858,7 +1885,8 @@ from ._route_receipt import build_receipt as build_route_receipt
 def _try_parametric_tensor(geometry, face_id, outer, holes, constraints, pinned, chart_inverse,
                            protected_rows, analytic_chart, quality_options, binding,
                            interior_scale, diagnostics, declared_junction_edges=(), order='linear',
-                           recombine=True, size_field=None, owner_zone_count=0, request_refusal=None):
+                           recombine=True, size_field=None, owner_zone_count=0, request_refusal=None, chains=None, check=None, graded_cut=False, ring_plan=None,
+                           triangle_grid=False, registered_nodes=None):
     """Opt-in tensor core, or None (typed refusal recorded) so the native route runs unchanged."""
     from ._parametric_tensor import ParametricTensorUnsupported, parametric_tensor_core
     from ._route_receipt import TensorRefusal
@@ -1876,41 +1904,74 @@ def _try_parametric_tensor(geometry, face_id, outer, holes, constraints, pinned,
     region = binding.region
     edges = {int(path.source_edge) for paths in region.boundaries for path in paths}
     edges.update(int(path.source_edge) for path in region.interior_constraints)
-    if edges & declared:
-        return refuse('tensor route does not evaluate declared-junction alignment', TensorRefusal.DECLARED_JUNCTION)
+    junctions = edges & declared
+    if junctions:
+        from ._material_region_binding import straight_material_plane
+        if not (graded_cut and chains is not None and not region.interior_constraints
+                and straight_material_plane(geometry, face_id)):
+            return refuse('tensor route does not evaluate declared-junction alignment', TensorRefusal.DECLARED_JUNCTION)
     if interior_scale < 1.:
         return refuse('owner proof requested finer resolution than a fixed tensor can supply',
                       TensorRefusal.FINER_RESOLUTION_REQUIRED)
-    if not recombine:
+    if not recombine and not (triangle_grid and graded_cut and chains is not None):
         return refuse('tensor route yields quadrilaterals only; recombine=False was requested',
                       TensorRefusal.TRIANGLES_REQUESTED)
     # Owner-added curvature / source-cell zones are the last ``owner_zone_count`` zones; the tensor lets the
-    # owner proof judge those. Anything the caller asked for (zones, entity sizes) cannot be honoured.
+    # owner proof judge those. Only a planned cut grid consumes user spatial
+    # zones. Other candidates retain the uniform-field contract.
     if (size_field is None or type(size_field) is not SizeField or size_field.edge_sizes
-            or len(size_field.zones) != owner_zone_count):
+            or (not graded_cut and len(size_field.zones) != owner_zone_count)):
         return refuse('tensor route cannot honour a non-uniform size field or feature controls',
                       TensorRefusal.NON_UNIFORM_SIZING)
     try:
-        core, _ = parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, protected_rows)
+        if (holes or graded_cut) and chains is not None:
+            if (constraints and any(map(len, constraints))) or (pinned is not None and len(pinned)):
+                return refuse('opening grid requires free interior rows', TensorRefusal.UNSUPPORTED_FACE)
+            from ._material_cut_grid import cut_core, edge_layout
+            layout = None if ring_plan is not None else edge_layout(binding, graded=graded_cut)
+            if ring_plan is None and not layout:
+                return refuse('opening grid requires two aligned side directions', TensorRefusal.UNSUPPORTED_FACE)
+            core = cut_core(outer, holes, chart_inverse, protected_rows, check,
+                            plan=ring_plan, chains=chains, frame=layout[1] if layout else None)
+            if junctions:
+                from ._material_cut_grid import check_plane_junction
+                alignment = check_plane_junction(
+                    core, protected_rows, chains, junctions, inverse=chart_inverse, support=region.support)
+            diagnostics["material_grid_candidate"] = "annular" if ring_plan is not None else "orthogonal"
+        else:
+            core, _ = parametric_tensor_core(outer, holes, constraints, pinned, chart_inverse, protected_rows,
+                                             binding=binding, chains=chains)
     except ParametricTensorUnsupported as error:
         return refuse(str(error), TensorRefusal.UNSUPPORTED_FACE)
-    from .quality_v2 import evaluate_quality
-    from .surface_mesh import SurfaceMeshOptions, _quality_threshold_report, _published_growth
-    policy = StructuredMeshingOptions().quality_policy if quality_options is None else quality_options.quality_policy
-    growth = 1.5 if quality_options is None else quality_options.max_element_growth
-    settings = SurfaceMeshOptions(
-        min_scaled_jacobian=policy.minimum_scaled_jacobian, max_aspect_ratio=policy.maximum_aspect_ratio,
-        min_angle=policy.minimum_angle, max_angle=policy.maximum_angle, max_warpage=policy.maximum_warpage,
-        max_element_growth=growth)
+    from ._tensor_contract import tensor_quality
     xyz = np.asarray(analytic_chart.evaluate(core.node_coordinates[:, :2]), dtype=float)
+    if triangle_grid:
+        from ._material_cut_grid import split_material_grid
+        # Use the literal boundary rows that final analytic admission checks.
+        xyz = xyz.copy()
+        for row, node in protected_rows.items():
+            xyz[row] = registered_nodes[node]
+        try:
+            core = split_material_grid(core, xyz, check)
+        except ParametricTensorUnsupported as error:
+            return refuse(str(error), TensorRefusal.UNSUPPORTED_FACE)
     physical = MeshCore(xyz, core.triangle_connectivity, core.quad_connectivity)
-    report = _quality_threshold_report(evaluate_quality(physical), settings)
-    maximum_growth, growth_poor = _published_growth(physical, growth)
+    report, maximum_growth, growth_poor = tensor_quality(physical, quality_options)
     if not report['accepted'] or growth_poor:
         from ._tensor_contract import non_default_gate_options
         named = non_default_gate_options(quality_options)
         return refuse('tensor candidate misses the final quality or growth gate'
                       + (f' (non-default {named})' if named else ''), TensorRefusal.QUALITY_OR_GROWTH_GATE)
+    if junctions:
+        # The split retains every exterior edge of each checked parent.
+        # Never count a triangle pair as a published quadrilateral.
+        if triangle_grid:
+            diagnostics["plate_junction_triangle_pairs"] = {
+                "segments": alignment["quad_edge_count"],
+                "maximum_normal_error_degrees": alignment["maximum_normal_error_degrees"],
+            }
+        else:
+            diagnostics["plate_junction_alignment"] = alignment
     diagnostics['parametric_tensor_quality'] = {'worst': report['worst'], 'maximum_growth': maximum_growth}
     return core
 
@@ -1936,13 +1997,19 @@ def _mesh_native_face_once(
     refine_declared_junction_transition: bool,
     cancellation_check: Callable[[str], None] | None,
     _cylindrical_binding: Any = None,
+    _plate_loops: tuple = (),
+    _plate_all_quad: bool = False,
     _material_region_binding: Any = None,
     _material_input_eligibility: Any = None,
+    _quadratic_material_count: int = 0,
     _respect_growth_limit: bool = False,
     _interior_resolution_scale: float = 1.,
     _nurbs_tensor: str | None = None,
     _owner_size_zone_count: int = 0,
     _nurbs_tensor_refusal: str | None = None,
+    _graded_cut: bool = False,
+    _triangle_grid: bool = False,
+    _ring_plan=None,
 ) -> dict[str, Any]:
     if getattr(component_seed_registry, "_deferred_cylindrical_components", None):
         from ._cylindrical_recombine import assert_face_open
@@ -1973,7 +2040,7 @@ def _mesh_native_face_once(
             geometry,
             mesh,
             face_id,
-            face.loop,
+            _plate_loops[0] if _plate_loops else face.loop,
             quadratic=quadratic,
             counter_clockwise=True,
             boundary_registry=boundary_registry,
@@ -1990,7 +2057,7 @@ def _mesh_native_face_once(
                 boundary_registry=boundary_registry,
                 automatically_seeded_shared_edges=automatically_seeded_shared_edges,
             )
-            for loop in face.holes
+            for loop in (_plate_loops[1:] if _plate_loops else face.holes)
         )
     loops = (outer, *holes)
     cylindrical_chart = None
@@ -2101,6 +2168,13 @@ def _mesh_native_face_once(
         region_constraints, region_pinned_ids, region_pinned_uv = _material_region_binding.interior(
             mesh, boundary_registry,
             boundary_rows={node: row for loop in loops for node, row in zip(loop.node_ids, loop.uv)})
+    joint_rows = None
+    interior_edges = face_interior_edges(geometry, face_id)
+    if interior_edges:
+        if _material_region_binding is not None:
+            raise MeshError("persistent interior joints require a single-face native chart")
+        region_constraints, region_pinned_uv, joint_rows = interior_joint_inputs(
+            geometry, mesh, face_id, interior_edges, loops, _native_chart_uv)
     chart_constraints = tuple(segment @ chart_transform for segment in region_constraints)
     chart_pinned = region_pinned_uv @ chart_transform
     automatically_seeded_shared_segments: dict[
@@ -2143,7 +2217,7 @@ def _mesh_native_face_once(
     # chart segment lets the surface filler add interior points without adding
     # unregistered boundary stations.
     chart_size = max(segments) * (1.0 + 64.0 * np.finfo(float).eps)
-    if planar_support is not None and size_field.is_uniform:
+    if planar_support is not None and (size_field.is_uniform or _plate_loops):
         # Boundary pins constrain the boundary, not the spacing of the whole
         # planar interior. Keep the registered-segment floor (no new boundary
         # stations) while applying the nominal size in this physical chart.
@@ -2309,7 +2383,7 @@ def _mesh_native_face_once(
         recombine = False
     native_outer, native_holes = chart_outer, chart_holes
     native_constraints, native_pinned = chart_constraints, chart_pinned
-    protected_input_rows = None
+    protected_input_rows = joint_rows
     if _material_region_binding is not None:
         if _material_input_eligibility is None:
             raise MeshError('material input provenance requires route eligibility context')
@@ -2344,7 +2418,8 @@ def _mesh_native_face_once(
     retained = retained_core(
         geometry, face_id, _material_region_binding, mesh, boundary_registry,
         native_outer, protected_input_rows, chart_transform, holes=native_holes,
-        constraints=native_constraints, pinned=native_pinned, order=order,
+        constraints=native_constraints, pinned=native_pinned,
+        order='quadratic' if _quadratic_material_count else order,
         declared=declared_junction_edges, mapped=_nurbs_tensor,
         recombine=recombine, size_field=size_field, owner_zones=_owner_size_zone_count,
         cancellation_check=cancellation_check, quality_options=quality_options)
@@ -2354,7 +2429,9 @@ def _mesh_native_face_once(
             chart_inverse, protected_input_rows, analytic_chart, quality_options,
             _material_region_binding, _interior_resolution_scale, surface_diagnostics,
             declared_junction_edges, order, recombine, size_field, _owner_size_zone_count,
-            _nurbs_tensor_refusal)
+            _nurbs_tensor_refusal, chains=mesh.nodes_of_edge if _nurbs_tensor == 'allowed' else None,
+            check=cancellation_check, graded_cut=_graded_cut, ring_plan=_ring_plan,
+            triangle_grid=_triangle_grid, registered_nodes=mesh.nodes)
         if tensor_core is None and _nurbs_tensor in ('required', 'mapped'):
             # Explicit quad-first never falls back to the native route.
             from .quad.public_integration import QuadPublicUnsupported
@@ -2370,15 +2447,37 @@ def _mesh_native_face_once(
                 min_scaled_jacobian=policy.minimum_scaled_jacobian, max_aspect_ratio=policy.maximum_aspect_ratio,
                 min_angle=policy.minimum_angle, max_angle=policy.maximum_angle, max_warpage=policy.maximum_warpage,
                 max_element_growth=quality_options.max_element_growth, prefer_quality_policy=True,
-                declared_junction=False, native_options=face_native_options)
+                declared_junction=("plate_junction_alignment" in surface_diagnostics
+                                   or "plate_junction_triangle_pairs" in surface_diagnostics),
+                native_options=face_native_options)
         primary_output_origin = getattr(core, '_output_row_provenance', None)
         primary_output_entry = (primary_output_origin.source_by_row, primary_output_origin.source_to_row)
         if tensor_core is not None:
+            boundary_count = len(native_outer) + sum(map(len, native_holes))
             surface_diagnostics['parametric_tensor'] = {
-                'cells': int(core.quad_active.sum()), 'nodes': int(core.num_nodes),
-                'boundary_nodes': len(native_outer), 'interior_nodes': int(core.num_nodes) - len(native_outer),
+                'cells': int(core.triangle_active.sum() if _triangle_grid else core.quad_active.sum()),
+                'nodes': int(core.num_nodes),
+                'boundary_nodes': boundary_count, 'interior_nodes': int(core.num_nodes) - boundary_count,
                 'insertion_accounting': {'cuts': 0, 'staged_nodes': 0, 'admitted_nodes': 0,
                                          'touched_cells': 0, 'work': 0, 'retained_insertions': 0}}
+    elif _plate_all_quad:
+        from ._planar_imprint import subdivide_plate
+
+        coarse_diagnostics = {}
+        seed = mesh_planar_surface(
+            native_outer[::2], [row[::2] for row in native_holes],
+            target_size=chart_size, recombine=True, order="linear",
+            backend=native_backend, owner=geometry.handle("face", face_id),
+            cancellation_check=cancellation_check, diagnostics=coarse_diagnostics,
+            native_options=face_native_options, _boundary_is_seeded=True,
+            _grade_imprint=True, _polish_quality_candidates=True,
+            _imprint_field=size_field, _metric_to_physical=metric_to_physical)
+        core = subdivide_plate(seed, chart_loops, quadratic, cancellation_check)
+        surface_diagnostics.update(
+            requested_backend=native_backend, selected_backend=coarse_diagnostics["selected_backend"],
+            actual_backend=coarse_diagnostics["actual_backend"],
+            fallback_reason=coarse_diagnostics.get("fallback_reason"),
+            plate_subdivision={"quads": len(core.quad_connectivity), "seed": coarse_diagnostics})
     elif quality_options is None:
         core = mesh_planar_surface(
             native_outer,
@@ -2408,7 +2507,9 @@ def _mesh_native_face_once(
             _supplemental_metric_field=supplemental_metric_field,
             _preserve_spatial_refinement=(cylindrical_chart is not None or analytic_chart is not None),
             _polish_quality_candidates=planar_support is not None,
-            _boundary_is_seeded=seeded_general_chart,
+            _grade_imprint=bool(_plate_loops),
+            _imprint_field=size_field if _plate_loops else None,
+            _boundary_is_seeded=bool(_plate_loops) or seeded_general_chart or joint_rows is not None,
             _protected_node_ids=protected_input_rows,
             _respect_growth_limit=_respect_growth_limit,
             _mandatory_only_frontal_seed=initial_owner_seed_clearance,
@@ -2420,7 +2521,7 @@ def _mesh_native_face_once(
                 type(geometry) is GeometryModel and type(face.surface) is Plane
                 and face.parameterization is None
                 and not quadratic and type(size_field) is SizeField and size_field.is_uniform
-                and not face.holes and not chart_constraints and not len(chart_pinned)
+                and not _plate_loops and not face.holes and not chart_constraints and not len(chart_pinned)
                 and all(type(geometry.edges[item.edge].curve) is Straight for item in face.loop)
                 and type(face_native_options) is NativeMeshingOptions
                 and (native_backend is None or type(native_backend) is str)
@@ -2506,7 +2607,7 @@ def _mesh_native_face_once(
             _supplemental_metric_field=supplemental_metric_field,
             _preserve_spatial_refinement=(cylindrical_chart is not None or analytic_chart is not None),
             _polish_quality_candidates=planar_support is not None,
-            _boundary_is_seeded=seeded_general_chart,
+            _boundary_is_seeded=seeded_general_chart or joint_rows is not None,
             _protected_node_ids=protected_input_rows,
             _respect_growth_limit=_respect_growth_limit,
             _mandatory_only_frontal_seed=initial_owner_seed_clearance,
@@ -2651,7 +2752,7 @@ def _mesh_native_face_once(
         region_core_to_global = output_origin.validate(core)
     if analytic_chart is not None:
         from .surface_mesh import SurfaceMeshOptions as AnalyticQualityOptions
-        settings = (AnalyticQualityOptions() if quality_options is None else surface_options)
+        settings = (AnalyticQualityOptions.for_admission() if quality_options is None else surface_options)
         registered = np.asarray([mesh.nodes[node] for loop in loops for node in loop.node_ids])
         registered_rows = None
         if _material_region_binding is not None:
@@ -2698,6 +2799,17 @@ def _mesh_native_face_once(
     else:
         core_to_global.update(region_core_to_global)
 
+    if joint_rows is not None:
+        origin = getattr(core, "_output_row_provenance", None)
+        if origin is None:
+            raise MeshError(f"native face {face_id} lost its protected interior joint stations")
+        emitted = origin.validate(core)
+        if set(emitted.values()) != set(joint_rows.values()):
+            raise MeshError(f"native face {face_id} omitted a protected interior joint station")
+        if any(emitted.get(row) != node for row, node in core_to_global.items()):
+            raise MeshError(f"native face {face_id} changed a boundary station identity")
+        core_to_global.update(emitted)
+
     if quadratic:
         edge_midsides = _core_edge_midsides(core)
         offset = 0
@@ -2716,6 +2828,16 @@ def _mesh_native_face_once(
                         f"native face {face_id} produced conflicting midside identity"
                     )
             offset += count
+        if joint_rows is not None:
+            row_by_node = {node: row for row, node in emitted.items()}
+            for edge in interior_edges:
+                chain = mesh.nodes_of_edge[edge]
+                for i in range(0, len(chain) - 2, 2):
+                    a, mid, b = chain[i:i+3]
+                    side = tuple(sorted((row_by_node[a], row_by_node[b])))
+                    local_mid = edge_midsides.get(side)
+                    if local_mid is None or core_to_global.setdefault(local_mid, mid) != mid:
+                        raise MeshError(f"face {face_id} lost quadratic joint edge {edge} midside {mid}")
 
     for record in surface_diagnostics.get("native_v2", {}).get("shared_nodes", ()):
         core_node = int(record["local_node_id"])
@@ -2838,6 +2960,13 @@ def _mesh_native_face_once(
         next_node += 1
 
     _publish_native_face_elements(mesh, face_id, core, core_to_global)
+    if quadratic and joint_rows is not None:
+        # Source-curve midsides can leave the chart chord. Re-certify the
+        # actual 3D maps after replacing local midsides with registry nodes.
+        for family, shells in (("Q8", mesh.quads), ("T6", mesh.tris)):
+            elements = {e: shells[e] for e in mesh.elements_of_face[face_id] if e in shells}
+            if elements:
+                _validate_promoted_element_family(mesh.nodes, elements, family)
     if _nurbs_tensor == 'mapped':
         grid = core._parametric_tensor_grid
         mesh.grid_of_face[face_id] = np.asarray(
@@ -2845,7 +2974,10 @@ def _mesh_native_face_once(
     if _material_region_binding is not None:
         uv = coordinates[:, :2] @ chart_inverse if retained is None else retained._retained_source_uv
         _material_region_binding.record_curvilinear_rows(uv, core_to_global)
-        _material_region_binding.certify_curvilinear_published(mesh, boundary_registry, cancellation_check)
+        if not _quadratic_material_count:
+            _material_region_binding.certify_curvilinear_published(mesh, boundary_registry, cancellation_check)
+        # A shared quadratic component must finish every corner topology
+        # before replacing any common chain with half intervals.
         if retained is not None:
             stage_reused_source_face(_material_region_binding, face_id, core, core_to_global, mesh)
     if _material_region_binding is not None:
@@ -2893,18 +3025,14 @@ def _audit_geometry(
     if mode is CertificationMode.INTERACTIVE:
         if change_set is None:
             return None, False
-        try:
-            from anygeometry.audit import audit_changed_region
-        except ImportError as error:
-            raise MeshError(
-                "interactive changed-region audit requires ANYgeometry 0.2 gap-closure APIs"
-            ) from error
-        return audit_changed_region(geometry, change_set, policy=policy), False
+        return geometry.audit_changed_region(change_set, policy=policy), False
 
-    from anygeometry.audit import strict_audit
-
-    report = strict_audit(geometry, policy=policy)
-    certifiable = bool(getattr(report, "certifiable", True))
+    report = geometry.strict_audit(policy=policy)
+    if (getattr(report, "revision", None) != geometry.revision
+            or str(getattr(report, "model_id", None)) != str(geometry.model_id)
+            or getattr(report, "scope", None) != "full_model"):
+        raise MeshError("strict certification requires a current source audit")
+    certifiable = bool(getattr(report, "certifiable", False))
     for name in ("ok", "passed", "valid"):
         value = getattr(report, name, None)
         if value is not None and not bool(value):
@@ -3188,6 +3316,30 @@ def _validate_linear_boundary_beam_ownership(
             segment = frozenset(map(int, axis[position:position + 2]))
             if len(segment) != 2 or any(segment not in boundaries[face] for face in faces):
                 raise MeshError(f"edge {edge} beam segment is not an incident shell boundary")
+
+
+def _rebuild_member_groups(geometry, mesh):
+    # The merged beam IDs/nodes have a new namespace. Rebuild member groups
+    # from authoritative source edge uses, not the pre-merge numeric IDs.
+    for member_id, member in geometry.members.items():
+        member_elements: list[int] = []
+        member_nodes: list[int] = []
+        for use_id in member.edge_use_ids:
+            use = geometry.member_edge_uses[use_id]
+            edge_id = int(use.edge_id)
+            elements = list(mesh.elements_of_edge.get(edge_id, ()))
+            nodes = list(mesh.offset_nodes_of_edge.get(edge_id)
+                         or mesh.nodes_of_edge.get(edge_id, ()))
+            if not elements:
+                continue
+            if int(use.orientation) < 0:
+                elements.reverse()
+                nodes.reverse()
+            member_elements.extend(elements)
+            member_nodes.extend(nodes)
+        if member_elements:
+            mesh.elements_of_member[int(member_id)] = list(dict.fromkeys(member_elements))
+            mesh.nodes_of_member[int(member_id)] = list(dict.fromkeys(member_nodes))
 
 
 def _merge_quad_first_and_legacy(
@@ -3482,27 +3634,7 @@ def _merge_quad_first_and_legacy(
             geometry, merged_mesh, quad_faces, cancellation_check
         )
 
-    # The merged beam IDs/nodes have a new namespace. Rebuild member groups
-    # from authoritative source edge uses, not the pre-merge numeric IDs.
-    for member_id, member in geometry.members.items():
-        member_elements: list[int] = []
-        member_nodes: list[int] = []
-        for use_id in member.edge_use_ids:
-            use = geometry.member_edge_uses[use_id]
-            edge_id = int(use.edge_id)
-            elements = list(merged_mesh.elements_of_edge.get(edge_id, ()))
-            nodes = list(merged_mesh.offset_nodes_of_edge.get(edge_id)
-                         or merged_mesh.nodes_of_edge.get(edge_id, ()))
-            if not elements:
-                continue
-            if int(use.orientation) < 0:
-                elements.reverse()
-                nodes.reverse()
-            member_elements.extend(elements)
-            member_nodes.extend(nodes)
-        if member_elements:
-            merged_mesh.elements_of_member[int(member_id)] = list(dict.fromkeys(member_elements))
-            merged_mesh.nodes_of_member[int(member_id)] = list(dict.fromkeys(member_nodes))
+    _rebuild_member_groups(geometry, merged_mesh)
 
     merged_mesh.thickness_of_face = {
         int(face_id): float(value)
@@ -3826,6 +3958,9 @@ def _promote_quad_first_quadratic(
     domains_by_face: Mapping[int, Any] | None = None,
     cancellation_check: Callable[[str], None] | None = None,
     protected_interior_nodes: Iterable[int] = (),
+    strip_faces: frozenset[int] = frozenset(),
+    boundary_parameters: Mapping[int, Mapping[int, float]] | None = None,
+    projected_rims=None,
 ) -> None:
     """Promote final quad-first Q4/T3 cells to strict-valid canonical Q8/T6.
 
@@ -3887,7 +4022,9 @@ def _promote_quad_first_quadratic(
                 key = (min(first, second), max(first, second))
                 owner_faces_by_edge.setdefault(key, set()).add(int(face_id))
 
-    # Exact owner midsides for every current source-edge interval.
+    # Reuse the same validated source intervals as the quality pass, including
+    # regularized intersection curves where angular and curve fractions differ.
+    source_midpoints = _quality_boundary_midpoints(working, geometry, boundary_parameters)
     boundary_data: dict[tuple[int, int], tuple[int, np.ndarray]] = {}
     for edge_id, sequence in working.nodes_of_edge.items():
         chain = [int(node) for node in sequence]
@@ -3897,19 +4034,7 @@ def _promote_quad_first_quadratic(
                 raise MeshError(
                     f"quadratic promotion boundary segment {key} is not a final-cell edge"
                 )
-            _point0, parameter0, _distance0 = geometry.closest_edge_point(
-                int(edge_id), working.nodes[first]
-            )
-            _point1, parameter1, _distance1 = geometry.closest_edge_point(
-                int(edge_id), working.nodes[second]
-            )
-            parameter = 0.5 * (float(parameter0) + float(parameter1))
-            midpoint = np.asarray(
-                geometry.sample_edge(
-                    int(edge_id), np.asarray([parameter], dtype=float)
-                )[0],
-                dtype=float,
-            )
+            midpoint = source_midpoints[key]
             if midpoint.shape != (3,) or not np.all(np.isfinite(midpoint)):
                 raise MeshError(
                     f"quadratic promotion produced an invalid source-edge midside on edge {edge_id}"
@@ -3934,6 +4059,70 @@ def _promote_quad_first_quadratic(
         raise MeshError("quadratic promotion has an unknown protected interior node")
     protected_nodes.update(interior_anchors)
 
+    # Reuse bounded corner projections only inside this detached promotion.
+    # A node can belong to different charts at a seam. A trial repair can
+    # also move it and then roll it back, so compare literal XYZ on reuse.
+    projected_corners = dict(projected_rims or {})
+    if strip_faces:
+        from .quad._strip_grid import material_positions
+        for face in sorted(strip_faces):
+            # Only registered rim rows have source incidence. Interior
+            # corners and midsides need independent bounded projections.
+            domain = face_domains[face]
+            nodes = sorted({n for loop in (domain.edge_uses, *domain.hole_edge_uses)
+                            for edge, _ in loop for n in working.nodes_of_edge[edge]})
+            points = [working.nodes[n] for n in nodes]
+            rows = material_positions(face_domains[face], points, cancellation_check)
+            for n, p, row in zip(nodes, points, rows, strict=True):
+                projected_corners[face, n] = tuple(p), row
+
+    # Bound owner work between cancellation polls. Only the two built-in
+    # domains whose scalar projector delegates to project_many opt in.
+    batch_domains = (CylindricalQuadDomain, ConicalQuadDomain)
+
+    def _projection_batches(domain, keys, position_of, stage):
+        for start in range(0, len(keys), 32):
+            _check_cancellation(cancellation_check, stage)
+            domain.assert_current(geometry)
+            group = keys[start:start + 32]
+            points = [position_of(key) for key in group]
+            rows = domain.project_many(points)
+            domain.assert_current(geometry)
+            yield from zip(group, points, rows, strict=True)
+
+    pending: dict[int, set[int]] = {}
+    for edge, owners in owner_faces_by_edge.items():
+        if edge in boundary_data or len(owners) != 1:
+            continue
+        face = next(iter(owners))
+        if type(face_domains.get(face)) in batch_domains:
+            pending.setdefault(face, set()).update(edge)
+    for face, nodes in sorted(pending.items()):
+        missing = sorted(
+            node for node in nodes
+            if (face, node) not in projected_corners
+            or projected_corners[face, node][0] != tuple(working.nodes[node])
+        )
+        for node, point, row in _projection_batches(
+            face_domains[face], missing, working.nodes.__getitem__,
+            "quad-first:quadratic-corner-projection",
+        ):
+            projected_corners[face, node] = tuple(point), row
+
+    def _corner_chart(domain, node):
+        position = working.nodes[node]
+        if not isinstance(domain, (CylindricalQuadDomain, ConicalQuadDomain)):
+            return domain.project(position)
+        key = (domain.face_id, node)
+        xyz = tuple(position)
+        previous = projected_corners.get(key)
+        if previous is not None and previous[0] == xyz:
+            domain.assert_current(geometry)
+            return previous[1]
+        chart_point = domain.project(position)
+        projected_corners[key] = xyz, chart_point
+        return chart_point
+
     def _candidate_midpoint(first: int, second: int) -> np.ndarray:
         key = (min(int(first), int(second)), max(int(first), int(second)))
         owned = boundary_data.get(key)
@@ -3951,8 +4140,8 @@ def _promote_quad_first_quadratic(
                     f"non-boundary curved shell edge {key} has conflicting face ownership"
                 )
             domain = chart_owned[0]
-            first_chart = domain.project(working.nodes[first])
-            second_chart = domain.project(working.nodes[second])
+            first_chart = _corner_chart(domain, first)
+            second_chart = _corner_chart(domain, second)
             midpoint_chart = (
                 0.5 * (float(first_chart[0]) + float(second_chart[0])),
                 0.5 * (float(first_chart[1]) + float(second_chart[1])),
@@ -4220,10 +4409,21 @@ def _promote_quad_first_quadratic(
         boundary_records = tuple(sorted(boundary_records_by_face.get(int(face_id), ()), key=lambda item: repr(item.canonical_edge)))
         residuals = [float(item.residual) for item in boundary_records]
         interior_edges = sorted(face_edges.difference(boundary_data))
-        for shell_edge in interior_edges:
-            midpoint = np.asarray(new_nodes[midside_of_edge[shell_edge]], dtype=float)
-            projected = np.asarray(domain.lift(domain.project(midpoint)), dtype=float)
-            residuals.append(float(np.linalg.norm(projected - midpoint)))
+        def _midpoint_of(shell_edge):
+            return np.asarray(new_nodes[midside_of_edge[shell_edge]], dtype=float)
+
+        if type(domain) in batch_domains:
+            for _, midpoint, row in _projection_batches(
+                domain, interior_edges, _midpoint_of,
+                "quad-first:quadratic-midside-projection",
+            ):
+                projected = np.asarray(domain.lift(row), dtype=float)
+                residuals.append(float(np.linalg.norm(projected - midpoint)))
+        else:
+            for shell_edge in interior_edges:
+                midpoint = _midpoint_of(shell_edge)
+                projected = np.asarray(domain.lift(domain.project(midpoint)), dtype=float)
+                residuals.append(float(np.linalg.norm(projected - midpoint)))
         max_residual = max(residuals, default=0.0)
         all_residuals.extend(residuals)
         cylindrical = isinstance(domain, CylindricalQuadDomain)
@@ -4326,7 +4526,7 @@ def _quality_boundary_midpoints(mesh, geometry, boundary_parameters=None):
     boundary_midpoints = {}
     for edge_id, chain in mesh.nodes_of_edge.items():
         known = dict((boundary_parameters or {}).get(edge_id, {}))
-        if any(node not in chain for node in known):
+        if known and not known.keys() <= set(chain):
             raise MeshError("quality repair station parameter is not on its declared edge chain")
         tagged = [(index, known[node]) for index, node in enumerate(chain) if node in known]
         if any(not np.isfinite(value) or not 0. <= value <= 1. for _, value in tagged):
@@ -4381,6 +4581,7 @@ def _repair_quad_first_quality(
     t3_minimum_angle=15.0,
     boundary_parameters=None,
     _batch_initial_normals=True,
+    projected_rims=None,
 ):
     """Replace a low-quality Q4 by its best certified T3 diagonal.
 
@@ -4410,6 +4611,9 @@ def _repair_quad_first_quality(
     # candidate moves.  A chart projection rebuilds the face trim, so cache it
     # by node and position; a tentative move automatically invalidates its row.
     chart_positions: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+    for key, (position, chart) in (projected_rims or {}).items():
+        chart_positions[key] = np.asarray(position), np.asarray(chart)
 
     def node_chart(face_id: int, node_id: int) -> np.ndarray:
         key = (int(face_id), int(node_id))
@@ -5349,6 +5553,9 @@ def _quad_first_execute(geometry: GeometryModel, /, **options: Any) -> "HybridMe
                     and (str(geometry.model_id), int(geometry.revision)) == owner):
                 fallback = str(error)
                 continue
+            from .quad.front import FrontNoCandidate, FrontRejected
+            if isinstance(error, (FrontNoCandidate, FrontRejected, QuadQualityRejected)):
+                error.quad_generation_failure = not context.owns(error) and not _is_stage_cancellation(error)
             _annotate_quad_face_refusal(error, context)
             raise
         if fallback is not None:
@@ -5377,6 +5584,10 @@ def _quad_first_execute_faces(
     context_faces: "Sequence[int] | None" = None,
     _refusal_context: _QuadFaceRefusalContext | None = None,
     _ring_stations: bool = True,
+    _all_quad_faces: frozenset[int] = frozenset(),
+    _chart_triangles: frozenset[int] = frozenset(),
+    _prefer_cylindrical_grid: bool = False,
+    _annular_growth_limit: float = 1.5,
 ) -> "HybridMeshResult":
     """Execute the genuine PQ-M1 target-size planar quad route.
 
@@ -5500,9 +5711,15 @@ def _quad_first_execute_faces(
         _canonical_stations=_canonical_stations,
         _independent_refined_counts=not quad_size_field.is_uniform,
         _adaptive_independent_counts=layout_policy == "adaptive",
+        _all_quad_faces=_all_quad_faces,
+        _prefer_cylindrical_grid=(_prefer_cylindrical_grid or bool(_chart_triangles)),
+        _annular_growth_limit=_annular_growth_limit,
         _ring_stations=_ring_stations and smart_mapped is None,
         _cancellation_check=cancellation_check,
     )
+    if _chart_triangles and not set(quad_face_ids) <= registry.graded_faces | registry.strip_faces:
+        from .quad._graded_grid import SharedGridUnavailable
+        raise SharedGridUnavailable
     if _refusal_context is not None:
         _refusal_context.ringed = bool(registry.ring_edges)
     if smart_mapped is not None:
@@ -5577,11 +5794,14 @@ def _quad_first_execute_faces(
     elements_of_face: dict[int, list[int]] = {}
     face_driver: dict[int, dict[str, Any]] = {}
     face_validation: dict[int, dict[str, Any]] = {}
+    published_cells: dict[int, dict[int, int]] = {}
+    source_boundaries = {}
     face_q4: dict[int, dict[str, Any]] = {}
     face_q5: dict[int, dict[str, Any]] = {}
     transition_original_xyz: dict[int, np.ndarray] = {}
     transition_face_states: dict[int, Any] = {}
     boundary_parameters: dict[int, dict[int, float]] = {}
+    projected_rims = {}
     # One mesh invocation sees many identical, geometry-derived integer MCF
     # instances. Reuse only validated successful answers from earlier faces.
     q4_solution_cache: dict[tuple[Any, Any], Any] = {}
@@ -5602,6 +5822,12 @@ def _quad_first_execute_faces(
             smart_mapped is None and layout_policy == "adaptive"
             and isinstance(domain, PlanarQuadDomain)
         ) else {}
+        if (smart_mapped is None and (domain.face_id in _all_quad_faces
+                or domain.face_id in registry.graded_faces or domain.face_id in registry.strip_faces)):
+            seed_extra["all_quad"] = True
+        rim_rows = {}
+        if smart_mapped is None and type(domain) in (CylindricalQuadDomain, ConicalQuadDomain):
+            seed_extra["_rim_projections"] = station_objects, rim_rows
         face_h = quad_size_field.face_target(domain.face_id)
         face_field = quad_size_field.face_view(domain.face_id)
         # The registry (and its shared canonical chains) is one for the call;
@@ -5628,6 +5854,10 @@ def _quad_first_execute_faces(
             "interior_points": len(seed.state.nodes) - len(seed.station_to_node),
             "tensor_cells": len(seed.state.cells),
         } if getattr(seed, "edge_aligned", False) else None)
+        complete_pairs = 0
+        if domain.face_id in _all_quad_faces:
+            from .quad.mcf_seed import pair_complete_seed
+            complete_pairs = pair_complete_seed(seed.state, cancellation_check)
         q4_report = timed_quad_call("optimization", optimize_q4_seed_mcf,
             seed.state,
             target_size=face_h,
@@ -5637,6 +5867,8 @@ def _quad_first_execute_faces(
             validated_solution_cache=q4_solution_cache,
         )
         face_q4[domain.face_id] = q4_report.to_dict()
+        if domain.face_id in _all_quad_faces:
+            face_q4[domain.face_id]["complete_seed_pairs"] = complete_pairs
         if smart_mapped is not None:
             # Optimization-only pins: seed rectangle nodes are protected for the
             # front and Q5 only; released before the unchanged validator below.
@@ -5676,6 +5908,9 @@ def _quad_first_execute_faces(
             # The validator requires protected nodes to be exactly the geometry
             # stations: release only the recorded extras (verified unchanged).
             smart_mapped.release_optimization_pins(domain.face_id, state)
+        if domain.face_id in _chart_triangles:
+            from .quad._graded_grid import triangulate_grid
+            state = triangulate_grid(state, cancellation_check)
         validation = timed_quad_call("front_validation", validate_planar_quad_result,
             state, face=domain.face_id, reference_area=seed.discrete_area, seed=seed,
             t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
@@ -5721,6 +5956,14 @@ def _quad_first_execute_faces(
                     raise MeshError(
                         f"shared boundary station {key!r} has inconsistent lifted coordinates"
                     )
+                # Only reuse a literal bounded owner projection, after the
+                # source lift check above. Scope by face even on shared seams.
+                # Both consumers compare XYZ on reuse. Interior corners and
+                # every new midside still require independent verification.
+                receipt = rim_rows.get(key)
+                if (receipt is not None and receipt[0] == tuple(existing)
+                        and receipt[1] == tuple(state.position(local_node))):
+                    projected_rims[domain.face_id, global_id] = receipt
                 local_to_global[local_node] = global_id
             else:
                 global_id = next_node_id
@@ -5728,7 +5971,8 @@ def _quad_first_execute_faces(
                 global_nodes[global_id] = lifted
                 local_to_global[local_node] = global_id
 
-        for edge_id, _ in domain.edge_uses:
+        for edge_id, _ in (use for loop in (domain.edge_uses, *domain.hole_edge_uses)
+                           for use in loop):
             parameters = boundary_parameters.setdefault(edge_id, {})
             for station in face_registry.chain(edge_id, True):
                 local = seed.station_to_node.get(station.key)
@@ -5756,6 +6000,7 @@ def _quad_first_execute_faces(
 
         face_elements: list[int] = []
         element_of_local_cell: dict[int, int] = {}
+        published_cells[domain.face_id] = element_of_local_cell
         for local_cell in sorted(int(cid) for cid in state.cells):
             body = tuple(
                 local_to_global[int(node)] for node in state.cell(local_cell)
@@ -5773,6 +6018,10 @@ def _quad_first_execute_faces(
                     f"quad-first final cell {local_cell} has kind {kind!r}"
                 )
             face_elements.append(element_id)
+        source_boundaries[domain.face_id] = {
+            tuple(sorted((local_to_global[a], local_to_global[b])))
+            for a, b in seed.triangulation.boundary_segments
+        }
         elements_of_face[domain.face_id] = face_elements
         if smart_mapped is not None:
             smart_mapped.bind_face(
@@ -5830,6 +6079,11 @@ def _quad_first_execute_faces(
         for face_id in transition_face_states:
             face_q5[face_id]["transition_quality"]["assembled_shell"] = dict(transition_audit)
         transition_face_states.clear()
+    for face_id, validation_record in face_validation.items():
+        validation_record["t3_angle_warning_cells"] = [
+            published_cells[face_id][cell]
+            for cell in validation_record["t3_angle_warning_cells"]
+        ]
     protected_interior_nodes = ()
     if options.quality_model == "shape_jacobian":
         if point_attachment_face_id is not None:
@@ -5854,6 +6108,7 @@ def _quad_first_execute_faces(
                 protected_interior_nodes=protected_interior_nodes,
                 allow_corner_relocation=layout_policy == "adaptive",
                 boundary_parameters=boundary_parameters,
+                projected_rims=projected_rims,
             )
         else:
             smart_mapped.audit_mesh("before_repair", mesh)
@@ -5894,6 +6149,9 @@ def _quad_first_execute_faces(
             domains_by_face={domain.face_id: domain for domain in domains},
             cancellation_check=cancellation_check,
             protected_interior_nodes=protected_interior_nodes,
+            strip_faces=registry.strip_faces,
+            boundary_parameters=boundary_parameters,
+            projected_rims=projected_rims,
         )
         if adaptive_corners is not None and any(
             not np.array_equal(mesh.nodes[node], position)
@@ -5904,6 +6162,33 @@ def _quad_first_execute_faces(
             )
     if smart_mapped is not None:
         smart_mapped.audit_mesh("final", mesh)
+    repair = mesh.hybrid_diagnostics.get("quad_quality_repair", {})
+    changed = any(repair.get(key) for key in (
+        "split_quads", "normal_splits", "relocated_for_split", "relocated_quads",
+        "moved_nodes", "precert_moved", "aspect_moves",
+    )) or repair.get("regular_footprint_guard", {}).get("cavity_repairs")
+    if (changed or mesh.hybrid_diagnostics.get("quadratic_promotion", {}).get("repair_count")
+            or certification_mode is CertificationMode.STRICT):
+        from .quad.state import QuadMeshState
+        from collections import Counter
+
+        for domain in domains:
+            _check_cancellation(cancellation_check, "quad-first:final-quality")
+            face = domain.face_id
+            cells = {e: mesh.corners_of(e) for e in mesh.elements_of_face[face]}
+            incidence = Counter(tuple(sorted((body[i-1], node)))
+                                for body in cells.values() for i, node in enumerate(body))
+            if {side for side, count in incidence.items() if count == 1} != source_boundaries[face]:
+                raise MeshError(f"final boundary changed on face {face}")
+            nodes = {n for body in cells.values() for n in body}
+            positions = {n: domain.project(mesh.nodes[n]) for n in sorted(nodes)}
+            final = QuadMeshState(nodes=positions, cells=cells)
+            refusal.domain = domain
+            face_validation[face] = validate_planar_quad_result(
+                final, face=face, reference_area=face_validation[face]["reference_area"],
+                t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
+            ).to_dict()
+            refusal.domain = None
     q4_reports = tuple(face_q4.values())
     q4_statuses = tuple(str(item["status"]) for item in q4_reports)
     if any(status == "APPLIED" for status in q4_statuses):
@@ -6033,10 +6318,11 @@ def _quad_first_execute_faces(
 
     face_strategy_label = "quad_first" if smart_mapped is None else "smart_mapped"
     strategy_by_face = {
-        face_id: face_strategy_label for face_id in quad_face_ids
+        face_id: ("chart_triangles" if face_id in _chart_triangles else face_strategy_label)
+        for face_id in quad_face_ids
     }
     triangulation_backend_by_face = {
-        face_id: {"backend": face_strategy_label, "q4": face_q4[face_id]["status"]}
+        face_id: {"backend": strategy_by_face[face_id], "q4": face_q4[face_id]["status"]}
         for face_id in quad_face_ids
     }
     if capabilities is None:
@@ -6065,8 +6351,9 @@ def _quad_first_execute_faces(
             raise MeshError(
                 "quad-first provisional result is not a HybridMeshResult"
             )
-        if not candidate.mesh.quads:
-            raise MeshError("quad-first result exposed no quad elements")
+        if not candidate.mesh.quads and not (
+                _chart_triangles == frozenset(quad_face_ids) and candidate.mesh.tris):
+            raise QuadQualityRejected("quad-first result exposed no quad elements")
         coords = np.asarray(list(candidate.mesh.nodes.values()), dtype=float)
         if coords.size == 0 or not np.all(np.isfinite(coords)):
             raise MeshError(
@@ -6272,21 +6559,35 @@ def _finalize_hybrid_candidate(
         for element_id in mesh.elements_of_face.get(face_id, ())
     }
     if candidate.preparation_report is not None:
+        # These generated joint identities belong to the working model. Check
+        # its final shell incidence before associations are remapped to source IDs.
+        from ._joint_coverage import require_joint_coverage
+        prepared_joints = candidate.preparation_report.declared_face_connection_edges
+        if prepared_joints:
+            from ._joint_coverage import JointCoverageError
+            joint_edges = set()
+            for original in prepared_joints:
+                mapped = candidate.prepared_to_final_edges.get(original)
+                if not mapped:
+                    raise JointCoverageError(f"prepared joint edge {original} lost its mapping")
+                joint_edges.update(mapped)
+            active_faces = {face for original in candidate.source_faces
+                            for face in candidate.source_to_final_faces[original]}
+            require_joint_coverage(geometry, mesh, sorted(joint_edges), active_faces,
+                                   region_owners=candidate.region_owners,
+                                   region_interior=candidate.region_interior)
+        if candidate.region_owners and mesh.is_quadratic:
+            for family, elements in (("T6", mesh.tris), ("Q8", mesh.quads)):
+                _check_cancellation(cancellation_check, f"planar imprint {family} validity")
+                _validate_promoted_element_family(mesh.nodes, elements, family)
+            candidate.extra_diagnostics["planar_imprint"]["positive_mappings"] = (
+                len(mesh.tris) + len(mesh.quads))
         mesh.declared_plate_junction_edges = _prepared_plate_junction_edges(
             mesh,
             candidate.preparation_report,
             candidate.prepared_to_final_edges,
         )
-    if clone_curvilinear:
-        from .material_source_transfer import _publish_identity_source_transfer
-        mesh.boundary_registry = candidate.boundary_registry
-        boundary_registry = _publish_identity_source_transfer(
-            source_geometry, geometry, mesh, candidate.boundary_registry)
-        if qualified_s3_record is not None:
-            from .material_source_transfer import _qualify_identity_source_s3
-            qualified_s3_record = _qualify_identity_source_s3(source_geometry, geometry, mesh)
-        triangulation_backend_by_face = candidate.triangulation_backend_by_face
-    elif not identity_curvilinear and (
+    if not clone_curvilinear and not identity_curvilinear and (
         candidate.preparation_report is not None
         or candidate.structured_report is not None
     ):
@@ -6316,6 +6617,15 @@ def _finalize_hybrid_candidate(
             | set(_topology_plate_junction_edges(mesh, source_geometry))
         )
     )
+    # Freeze the source associations only after adding shared plate junctions.
+    if clone_curvilinear:
+        from .material_source_transfer import _publish_identity_source_transfer
+        mesh.boundary_registry = candidate.boundary_registry
+        boundary_registry = _publish_identity_source_transfer(
+            source_geometry, geometry, mesh, candidate.boundary_registry)
+        if qualified_s3_record is not None:
+            from .material_source_transfer import _qualify_identity_source_s3
+            qualified_s3_record = _qualify_identity_source_s3(source_geometry, geometry, mesh)
     if candidate.preparation_report is not None:
         mesh.automatic_intersections = (
             candidate.preparation_report.face_connections
@@ -6548,17 +6858,59 @@ def _requested_quality(quality_options, quad_options, structured_options):
     return quality_options
 
 
+def _admit_quad_result(source, revision, result, options):
+    """Apply final admission to direct, merged and policy-selected meshes."""
+    mesh = result.mesh
+    if options.get("qualified_s3"):
+        record = mesh.structural_preparation.get("qualified_s3")
+        if not record or _candidate_s3_record_is_stale(record, mesh, source):
+            raise MeshError("qualified S3 admission does not cover the final triangle set")
+    mode = result.certification_mode
+    if mode is CertificationMode.NONE:
+        return result
+    report, certified = _audit_geometry(
+        source, mode, change_set=options.get("change_set"), policy=options.get("audit_policy"))
+    if source.revision != revision or (certified and (
+        mesh.geometry_revision != revision or mesh.geometry_model_id != source.model_id
+    )):
+        raise MeshError("quad-first certification requires a current source audit")
+    if certified:
+        from .quality import verify_mesh_quality
+        final_quality = verify_mesh_quality(mesh)
+        if not final_quality.ok:
+            raise MeshError(f"strict final shell quality failed: {final_quality.warnings}")
+        mesh.hybrid_diagnostics["strict_shell_quality"] = final_quality.as_dict()
+    mesh.hybrid_diagnostics["certifiable"] = certified
+    return replace(result, audit_report=report, certifiable=certified)
+
+
 def _admit_requested_quality(function):
     """Admit a complete result without selecting a different grid or route."""
     from functools import wraps
     @wraps(function)
     def admitted(*args, quality_options=None, **kwargs):
+        if kwargs.get("element_policy") is not None or kwargs.get("face_element_policies") is not None:
+            from .element_policy import generate_with_policy
+            return generate_with_policy(generate_hybrid_mesh_result, *args,
+                                        quality_options=quality_options, **kwargs)
         requested = _requested_quality(
             quality_options, kwargs.get("quad_options"), kwargs.get("structured_options"))
         options = None if requested is None else StructuredMeshingOptions.create(requested)
+        from ._joint_coverage import guard_selected_owners, require_joint_coverage
+        source = args[0] if args else kwargs["geometry"]
+        if kwargs.get("face_ids") is not None:
+            kwargs["face_ids"] = tuple(kwargs["face_ids"])
+        selected = kwargs.get("face_ids")
+        interior = guard_selected_owners(source, selected, kwargs)
+        revision = source.revision
         result = function(*args, **kwargs)
+        if interior:
+            require_joint_coverage(source, result.mesh, interior, selected)
+        if kwargs.get("quad_options") is not None:
+            require_joint_coverage(source, result.mesh,
+                                   _geometry_plate_junction_edge_ids(source), selected)
+            result = _admit_quad_result(source, revision, result, kwargs)
         if options is not None:
-            source = args[0] if args else kwargs.get("geometry")
             validate_mesh_quality(source, result.mesh, quality_options=options,
                                   cancellation_check=kwargs.get("cancellation_check"))
         return result
@@ -6589,6 +6941,8 @@ def generate_hybrid_mesh_result(
     geometry_approximation_resolution=None,
     geometry_approximation_source=None,
     structured_options: StructuredMeshingOptions | Mapping[str, Any] | None = None,
+    # Sizing preference for annular layouts, independent of final admission.
+    ring_growth_target: float = 1.5,
     # Final admission only: this request never changes layout or route selection.
     quality_options: StructuredMeshingOptions | Mapping[str, Any] | None = None,
     structural_preparation: (
@@ -6600,6 +6954,13 @@ def generate_hybrid_mesh_result(
     quad_t3_angle_action: str = "error",
     layout_policy: str | None = None,
     quad_face_ids: Iterable[int] | None = None,
+    element_policy: str | None = None,
+    face_element_policies: Mapping[int, str] | None = None,
+    _connected_extrusions: tuple[int, ...] = (),
+    _all_quad_faces: frozenset[int] = frozenset(),
+    _policy_front: str | None = None,
+    _triangle_faces: frozenset[int] = frozenset(),
+    _shared_quadratic_edges: frozenset[int] = frozenset(),
     overlap_policy: OverlapPolicy | str = OverlapPolicy.CONNECT_DECLARED,
     mutation_policy: GeometryMutationPolicy | str = GeometryMutationPolicy.READ_ONLY,
     certification_mode: CertificationMode | str = CertificationMode.NONE,
@@ -6626,6 +6987,10 @@ def generate_hybrid_mesh_result(
 
     # The caller request exactly as given; the NURBS tensor allowlist (``_tensor_contract``) judges this snapshot.
     _tensor_request = {name: value for name, value in locals().items() if name != 'geometry'}
+    from ._tensor_contract import valid_ring_growth_target
+    if not valid_ring_growth_target(ring_growth_target):
+        raise MeshError("ring_growth_target must be a number between 1 and 1.5")
+    _annular_growth_limit = float(ring_growth_target)
     from ._material_region_binding import checked_geometry_approximation_error
     geometry_approximation_error = checked_geometry_approximation_error(geometry_approximation_error)
     phase_seconds: dict[str, float] = {}
@@ -6751,14 +7116,34 @@ def generate_hybrid_mesh_result(
     source_faces = _face_ids(source_geometry, requested_face_ids)
     from ._material_region_binding import face_requires_curvilinear, generation_curvilinear_faces
     _nurbs_tensor_refusal = None
-    nurbs_selected = bool(generation_curvilinear_faces(source_geometry, source_faces))
+    spatial_cut_grid = False
+    triangle_grid_request = (_policy_front == "prepared" and _nurbs_tensor == "allowed"
+                             and not recombine and bool(source_faces)
+                             and set(source_faces) == set(_triangle_faces))
+    from ._material_region_binding import direct_quad_chart
+    direct = (quad_options is not None and geometry_approximation_error is None
+              and direct_quad_chart(source_geometry, source_faces))
+    nurbs_selected = (not direct and not _connected_extrusions
+                      and bool(generation_curvilinear_faces(source_geometry, source_faces)))
     if nurbs_selected:
         if geometry_approximation_error is None:
             raise MeshError('curvilinear approximation resolution did not supply an error limit')
         if _nurbs_tensor not in (None, 'allowed', 'required'):
             raise MeshError('_nurbs_tensor must be None, "allowed" or "required"')
         from ._tensor_contract import request_refusal
-        contract_problem = request_refusal(_tensor_request, native_options, _quad_normalized)
+        # The tensor contract applies to the corner mesh only. Promotion
+        # and the final literal-cell proof run after every face is assembled.
+        corner_request = _tensor_request
+        if order == "quadratic":
+            from ._quadratic_material import require_quadratic_owner
+            require_quadratic_owner()
+            corner_request = dict(_tensor_request, order="linear")
+        contract_problem = request_refusal(corner_request, native_options, _quad_normalized)
+        if (contract_problem and _policy_front == "prepared" and _nurbs_tensor == "allowed"
+                and requested_refinements and not requested_member_ids and not requested_beam_edges):
+            spatial_cut_grid = request_refusal(
+                corner_request, native_options, _quad_normalized, spatial_cut_grid=True,
+                triangle_grid=triangle_grid_request) is None
         if contract_problem is None and _member_edges(source_view, requested_beam_edges, requested_member_ids):
             contract_problem = 'structural members or beam edges are present; member selection is not honoured'
         _nurbs_tensor_refusal = contract_problem
@@ -6770,7 +7155,7 @@ def generate_hybrid_mesh_result(
             if strategy is MeshingStrategy.SMART_MAPPED or smart_mapped_run is not None:
                 problem = 'smart-mapped request'
             for face in source_faces:
-                admission = (nurbs_tensor_admission(source_geometry, face)
+                admission = (nurbs_tensor_admission(source_geometry, face, allow_trim=True)
                              if face_requires_curvilinear(source_geometry, face)
                              else None)
                 if admission is None:
@@ -6810,7 +7195,7 @@ def generate_hybrid_mesh_result(
         if default_native_controls:
             native_options = replace(native_options, point_placement='frontal_delaunay',
                                      metric_mode='isotropic_spatial')
-        if order != 'linear' or native_options.point_placement != 'frontal_delaunay':
+        if native_options.point_placement != 'frontal_delaunay':
             raise MeshError('NURBS approximation requires linear frontal material regions')
         if structured_options is not None:
             raise MeshError('NURBS reference cells require native topology without structured layout planning')
@@ -6835,6 +7220,175 @@ def generate_hybrid_mesh_result(
             "structured layout planning does not support mixed per-entity mesh "
             "sizes; use one size for the selection or drop structured_options"
         )
+    # Policy selection may compare descendants to their authored faces or
+    # retry a subset. Keep that source intact even on a disposable input.
+    reuse_prepared_working_copy = (
+        mutation_policy is GeometryMutationPolicy.WORKING_COPY and _policy_front is None
+    )
+
+    def prepare_selection():
+        source_sheets, source_members = _active_structural_owners(
+            source_view, source_faces, source_beams
+        )
+        source_pipeline = StructuralMeshingPipeline(
+            source_view,
+            overlap_policy=overlap_policy,
+            mutation_policy=mutation_policy,
+            active_sheet_ids=source_sheets,
+            active_member_ids=source_members,
+        )
+        source_preflight = tuple(source_pipeline.preflight())
+        blocked = _blocked_preflight(source_preflight)
+        if blocked:
+            detail = "; ".join(str(item) for item in blocked[:5])
+            raise MeshError(f"structural meshing preflight blocked generation: {detail}")
+
+        preparation_started = perf_counter()
+
+        def checked_preparation(stage):
+            _check_cancellation(cancellation_check, stage)
+            # Check before the authorized restore_topology can replace changes
+            # made by a callback on the working copy.
+            source_view.assert_current()
+
+        with geometry_runtime_diagnostics() as geometry_counts:
+            with operation_counts_scope(operation_counts):
+                geometry, preparation_report = prepare_structural_closure(
+                    source_geometry,
+                    face_ids=source_faces,
+                    beam_edges=source_beams,
+                    options=structural_preparation,
+                    cancellation_check=(checked_preparation if reuse_prepared_working_copy
+                                        and cancellation_check is not None else cancellation_check),
+                    reuse_working_copy=reuse_prepared_working_copy,
+                )
+        merge_operation_counts(operation_counts, geometry_counts, prefix="geometry.")
+        phase_seconds["structural_preparation"] = perf_counter() - preparation_started
+        if reuse_prepared_working_copy:
+            if (geometry is not source_geometry or preparation_report is None
+                    or preparation_report.model_id != str(source_view.model_id)
+                    or geometry.model_id != source_view.model_id
+                    or preparation_report.source_revision != source_view.revision
+                    or preparation_report.working_revision != geometry.revision
+                    or geometry.tolerance != source_view.tolerance):
+                raise MeshError("working-copy preparation does not match the source and working revisions")
+        else:
+            source_view.assert_current()
+        return geometry, preparation_report
+
+    boundary_job = False
+    boundary_field = None
+    if (_policy_front == "auto" and order in ("linear", "quadratic") and not nurbs_selected
+            and source_beams and seeding is None
+            and (not _remaining_overrides or _independent_beams)
+            and not _defer_finalization):
+        from ._boundary_b3 import all_boundary_beams
+        boundary_job = all_boundary_beams(source_geometry, source_beams, source_faces,
+                                          quadratic=order == "quadratic")
+        if boundary_job and _remaining_overrides:
+            from ._independent_beams import CHORD_CURVES
+
+            boundary_field = SizeField(source_geometry, target_size, requested_refinements,
+                                       active_faces=source_faces)
+            # Independent spacing needs a supported source parameter map.
+            boundary_job = all(
+                isinstance(source_geometry.edges[e].curve, (Straight, *CHORD_CURVES))
+                or (e not in boundary_field.edge_sizes and e not in boundary_field.beam_sizes)
+                for e in source_beams
+            )
+
+    # A front can partition the selection only after ruling out connections
+    # across its parts. Reuse the detached closure when topology changes.
+    closure = None
+    if (boundary_job or (_policy_front in ("auto", "explicit") and _quad_normalized is not None)) and (
+            structural_preparation is not False
+            and (len(source_faces) > 1 or source_beams)):
+        closure = prepare_selection()
+        report = closure[1]
+
+        def boundary(model, face_id):
+            face = model.faces[face_id]
+            return tuple(tuple(use.edge for use in loop) for loop in (face.loop, *face.holes))
+
+        if report is not None and (
+            (not boundary_job and (report.member_connections or report.member_sheet_connections))
+            # The provider also reports existing shared boundary edges as
+            # applications. These already have a common front registry.
+            or any(e not in source_geometry.edges or len(source_geometry.faces_using_edge(e)) < 2
+                   for e in report.declared_face_connection_edges)
+            or any(report.source_to_working_faces[f] != (f,)
+                   or face_interior_edges(closure[0], f)
+                   or boundary(closure[0], f) != boundary(source_geometry, f) for f in source_faces)
+            or any(report.source_to_working_edges[e] != (e,) for e in source_beams)
+        ):
+            if _policy_front == "explicit":
+                raise MeshError("structural connections require automatic element policy layout")
+            boundary_job = False
+            if _quad_normalized is not None:
+                _quad_normalized = None
+                quad_face_ids = None
+                strategy = MeshingStrategy.AUTO
+                recombine = True
+        elif not boundary_job:
+            closure = None
+
+    # A prepared assembly can acquire attachments and junctions while
+    # retaining identical boundary topology. Apply those connections to
+    # the completed shell, including any triangle-only owners.
+    if boundary_job:
+        from ._boundary_b3 import build_boundary_beams
+        from ._joint_coverage import require_boundary_beam_coverage
+        shell_options = dict(
+            _tensor_request, beam_edges=(), beam_offsets=None, member_ids=(),
+            face_ids=source_faces, target_size=target_size, refinements=requested_refinements,
+            qualified_s3=False, _policy_front="boundary-shell",
+        )
+        # The nested selection must obtain its own owner plan. The private
+        # result of the outer classification is never a public request option.
+        shell_options.pop("_connected_extrusions", None)
+        shell = generate_hybrid_mesh_result(source_geometry, **shell_options)
+        source_view.assert_current()
+        build_boundary_beams(source_geometry, shell.mesh, source_beams,
+                             dict(beam_offsets or {}), cancellation_check)
+        independent_stations = {}
+        prepared, report = closure or (source_geometry, None)
+        if boundary_field is not None or (_independent_beams and (prepared.attachments or prepared.junctions)):
+            from ._independent_beams import apply_independent_beams
+
+            apply_independent_beams(
+                source_geometry, shell.mesh, source_beams, boundary_field, beam_offsets,
+                shell.mesh.nodes_of_edge, cancellation_check, station_plans=independent_stations,
+                station_owner=prepared,
+            )
+        _rebuild_member_groups(source_geometry, shell.mesh)
+        if qualified_s3:
+            shell = _quad_first_apply_qualified_s3(shell, source_geometry, cancellation_check)
+        working_view = GeometryMeshingView(prepared)
+        sheets, members = _active_structural_owners(working_view, source_faces, source_beams)
+        pipeline = StructuralMeshingPipeline(
+            working_view, overlap_policy=overlap_policy, mutation_policy=mutation_policy,
+            active_sheet_ids=sheets, active_member_ids=members)
+        for table in (shell.mesh.quads, shell.mesh.tris, shell.mesh.beams):
+            for element in table:
+                shell.mesh.activity.setdefault(element, 1.)
+        connectivity = pipeline.apply_connectivity(shell.mesh)
+        if connectivity.issues:
+            raise MeshError(f"boundary beam connectivity is incomplete: {connectivity.issues[0]}")
+        require_boundary_beam_coverage(
+            source_geometry, shell.mesh, source_beams, source_faces, cancellation_check,
+            quadratic=order == "quadratic", independent_stations=independent_stations,
+            beam_offsets=beam_offsets)
+        _check_cancellation(cancellation_check, "quad-first:before-publication")
+        source_view.assert_current()
+        if report is not None:
+            shell.mesh.structural_preparation.update(_preparation_payload(
+                report, shell.structured_layout, report.source_to_working_faces,
+                report.source_to_working_edges, source_model_id=str(source_geometry.model_id)))
+            shell.mesh.automatic_intersections = report.face_connections
+            shell.mesh.automatic_beam_connections = len(connectivity.actions)
+        return replace(shell, connectivity=connectivity, preflight=tuple(connectivity.states),
+                       structural_preparation=report)
+
     _quad_face_selector = _quad_first_normalize_face_ids(quad_face_ids)
     if _quad_normalized is not None and _quad_face_selector is not None:
         _selected_face_set = {int(face_id) for face_id in source_faces}
@@ -6974,9 +7528,9 @@ def generate_hybrid_mesh_result(
         _legacy_selected = sorted(_selected_face_set - _quad_selected)
         _check_cancellation(cancellation_check, "quad-mixed:dispatch")
         # Plates meshed by separate calls share boundary stations only through
-        # pinned counts; computed only when entity sizes are present.
+        # pinned counts, even with a uniform target size.
         _mixed_pins: dict[int, int] = {}
-        if _remaining_overrides:
+        if _legacy_selected:
             _mixed_pins = _entity_edge_pins(
                 source_geometry,
                 target_size,
@@ -6991,6 +7545,8 @@ def generate_hybrid_mesh_result(
             geometry,
             face_ids=tuple(sorted(_quad_selected)),
             context_faces=source_faces,
+            _all_quad_faces=_all_quad_faces,
+            _annular_growth_limit=_annular_growth_limit,
             target_size=target_size,
             certification_mode=certification_mode,
             options=_quad_normalized,
@@ -7001,13 +7557,21 @@ def generate_hybrid_mesh_result(
             layout_policy=layout_policy,
             t3_minimum_angle=quad_t3_minimum_angle,
             t3_angle_action=quad_t3_angle_action,
-            first_node_id=1 if source_beams else 0,
+            first_node_id=1 if source_beams or _policy_front == "boundary-shell" else 0,
             cancellation_check=cancellation_check,
             allow_rings=False,
         )
         _check_cancellation(cancellation_check, "quad-mixed:legacy")
+        shared_quadratic_edges = frozenset()
+        if order == "quadratic" and requested_refinements:
+            shared_quadratic_edges = frozenset(
+                use.edge for f in _legacy_selected
+                for loop in (source_geometry.faces[f].loop, *source_geometry.faces[f].holes)
+                for use in loop if use.edge in quad_result.mesh.nodes_of_edge
+            )
         legacy_result = generate_hybrid_mesh_result(
             source_geometry,
+            _shared_quadratic_edges=shared_quadratic_edges,
             _release_planar_on_infeasible=may_release,
             geometry_approximation_error=geometry_approximation_error,
             target_size=target_size,
@@ -7025,7 +7589,9 @@ def generate_hybrid_mesh_result(
             native_options=native_options,
             structured_options=structured_options,
             structural_preparation=structural_preparation,
-            qualified_s3=qualified_s3,
+            # Admission belongs to the assembled triangle set, including
+            # residuals on the quad side and all final element IDs.
+            qualified_s3=False,
             overlap_policy=overlap_policy,
             mutation_policy=mutation_policy,
             certification_mode=certification_mode,
@@ -7044,6 +7610,9 @@ def generate_hybrid_mesh_result(
             legacy_result=legacy_result,
             cancellation_check=cancellation_check,
         )
+
+        if qualified_s3:
+            merged = _quad_first_apply_qualified_s3(merged, source_geometry, cancellation_check)
 
         def _validate_merged(candidate: HybridMeshResult) -> None:
             if not candidate.mesh.quads:
@@ -7076,6 +7645,10 @@ def generate_hybrid_mesh_result(
             geometry,
             face_ids=source_faces,
             context_faces=source_faces,
+            _all_quad_faces=_all_quad_faces,
+            _annular_growth_limit=_annular_growth_limit,
+            _chart_triangles=_triangle_faces,
+            _prefer_cylindrical_grid=_policy_front in ("auto", "boundary-shell"),
             target_size=target_size,
             certification_mode=certification_mode,
             options=_quad_normalized,
@@ -7086,7 +7659,7 @@ def generate_hybrid_mesh_result(
             layout_policy=layout_policy,
             t3_minimum_angle=quad_t3_minimum_angle,
             t3_angle_action=quad_t3_angle_action,
-            first_node_id=1 if source_beams else 0,
+            first_node_id=1 if source_beams or _policy_front == "boundary-shell" else 0,
             cancellation_check=cancellation_check,
             smart_mapped=smart_mapped_run,
             allow_rings=not source_beams,
@@ -7098,13 +7671,13 @@ def generate_hybrid_mesh_result(
                 )
             return quad_result
 
-        # Scoped planar-boundary curved beams (straight-sided B3 chord
+        # Scoped boundary curved beams (straight-sided B3 chord
         # segments, shell midsides stay on the arc) are admitted explicitly;
         # every other curved beam keeps the generic solver-contract refusal.
         scoped_curved_beams: tuple[int, ...] = ()
         if order == "quadratic":
             scoped_curved_beams = _scoped_planar_boundary_beam_edges(
-                source_geometry, source_beams, quad_result, requested_refinements
+                source_geometry, source_beams, quad_result, requested_refinements,
             )
             _refuse_curved_beams(
                 source_geometry,
@@ -7172,7 +7745,9 @@ def generate_hybrid_mesh_result(
             curved_beam_edges=frozenset(scoped_curved_beams),
             cancellation_check=cancellation_check,
         )
-        if _remaining_overrides and _independent_beams:
+        if _independent_beams and (
+            _remaining_overrides or source_geometry.attachments or source_geometry.junctions
+        ):
             from ._independent_beams import apply_independent_beams
 
             apply_independent_beams(
@@ -7243,38 +7818,9 @@ def generate_hybrid_mesh_result(
             publish=lambda published: published,
         )
 
-    source_sheets, source_members = _active_structural_owners(
-        source_view, source_faces, source_beams
-    )
-    source_pipeline = StructuralMeshingPipeline(
-        source_view,
-        overlap_policy=overlap_policy,
-        mutation_policy=mutation_policy,
-        active_sheet_ids=source_sheets,
-        active_member_ids=source_members,
-    )
-    source_preflight = tuple(source_pipeline.preflight())
-    blocked = _blocked_preflight(source_preflight)
-    if blocked:
-        detail = "; ".join(str(item) for item in blocked[:5])
-        raise MeshError(f"structural meshing preflight blocked generation: {detail}")
-
-    preparation_started = perf_counter()
-    reuse_prepared_working_copy = (
-        mutation_policy is GeometryMutationPolicy.WORKING_COPY
-    )
-    with geometry_runtime_diagnostics() as geometry_counts:
-        with operation_counts_scope(operation_counts):
-            geometry, preparation_report = prepare_structural_closure(
-                source_geometry,
-                face_ids=source_faces,
-                beam_edges=source_beams,
-                options=structural_preparation,
-                cancellation_check=cancellation_check,
-                reuse_working_copy=reuse_prepared_working_copy,
-            )
-    merge_operation_counts(operation_counts, geometry_counts, prefix="geometry.")
-    phase_seconds["structural_preparation"] = perf_counter() - preparation_started
+    if closure is None:
+        closure = prepare_selection()
+    geometry, preparation_report = closure
     if preparation_report is None:
         source_to_prepared_faces = {
             face_id: (face_id,) for face_id in source_geometry.faces
@@ -7368,6 +7914,16 @@ def generate_hybrid_mesh_result(
             perf_counter() - structured_started
         )
 
+    def triangle_descendants(mapping):
+        if not _triangle_faces:
+            return frozenset()
+        native = frozenset(child for f in _triangle_faces for child in mapping[f])
+        if any(child in native for f in source_faces if f not in _triangle_faces
+               for child in mapping[f]):
+            raise MeshError("structural preparation merged faces with incompatible element policies")
+        return native
+
+    prepared_triangles = triangle_descendants(source_to_prepared_faces)
     if structured_report is None:
         prepared_face_strategies = {
             face_id: (
@@ -7375,6 +7931,7 @@ def generate_hybrid_mesh_result(
                 if strategy is MeshingStrategy.MAPPED
                 or (
                     strategy is MeshingStrategy.AUTO
+                    and face_id not in prepared_triangles
                     and _mappable(geometry, face_id)
                 )
                 else "native"
@@ -7410,6 +7967,7 @@ def generate_hybrid_mesh_result(
         source_to_prepared_faces,
         prepared_to_final_faces,
     )
+    _triangle_faces = triangle_descendants(source_to_final_faces)
     source_to_final_edges = _compose_descendants(
         source_to_prepared_edges,
         prepared_to_final_edges,
@@ -7503,6 +8061,13 @@ def generate_hybrid_mesh_result(
             if not any(registry_owner is owner for owner in owners):
                 raise MeshError('NURBS final registry has another geometry owner')
             boundary_registry.view.assert_current(registry_owner)
+        if material_beams:
+            from ._joint_coverage import require_boundary_beam_coverage
+            require_boundary_beam_coverage(
+                source_geometry, mesh, source_beams, source_faces, cancellation_check,
+                quadratic=order == "quadratic", independent_stations=material_beam_stations,
+                beam_offsets=final_beam_offsets,
+            )
         _check_cancellation(cancellation_check, stage)
         if curvilinear and (_mesh_digest(mesh) != entry_mesh
                 or boundary_registry_pin(boundary_registry) != entry_registry
@@ -7541,6 +8106,7 @@ def generate_hybrid_mesh_result(
 
     seeding_started = perf_counter()
     seeding_release = None
+    imprint_sizing = None
     supplied_seeding = seeding is not None
     size_field = (
         seeding.size_field
@@ -7548,6 +8114,37 @@ def generate_hybrid_mesh_result(
         else SizeField(geometry, target_size, refinements, active_faces=faces)
     )
     edges = _active_edges(geometry, faces, beams)
+    plate_regions, plate_owners = {}, {}
+    plate_minima = {}
+    web_regions = {}
+    if (_policy_front == "auto" and strategy is MeshingStrategy.AUTO
+            and preparation_report is not None and preparation_report.face_connections
+            and structured_report is None and _native_surface_options is None
+            and seeding is None and not final_overrides and not size_field.has_entity_sizes
+            and not qualified_s3 and native_options.point_placement == "legacy_lattice"
+            and geometry_approximation_error is None and not nurbs_selected):
+        from ._planar_imprint import planar_regions, free_edge_minima
+
+        plate_regions, seams = planar_regions(
+            source_geometry, geometry, source_faces, source_to_final_faces,
+            source_to_final_edges, set(preparation_report.declared_face_connection_edges),
+            beams, cancellation_check)
+        if plate_regions:
+            from ._planar_imprint import release_crossed_webs
+            web_regions = release_crossed_webs(
+                geometry, plate_regions, source_faces, source_to_final_faces,
+                set(preparation_report.declared_face_connection_edges), target_size)
+            plate_regions.update(web_regions)
+        plate_owners = {f: rep for rep, region in plate_regions.items() for f in region.faces}
+        if plate_owners:
+            plate_minima = free_edge_minima(geometry, plate_regions, beams, target_size)
+            mapped_faces = tuple(f for f in mapped_faces if f not in plate_owners)
+            native_faces = tuple(
+                sorted(set(native_faces).union(plate_owners)))
+            edges = tuple(e for e in edges if e not in seams)
+            for f in source_faces:
+                if source_to_final_faces[f][0] in plate_owners:
+                    source_strategies[f] = "native"
     if seeding is None:
         effective_overrides = dict(final_overrides or {})
         if structured_report is not None:
@@ -7565,12 +8162,13 @@ def generate_hybrid_mesh_result(
             order == "linear" and native_options.point_placement == "frontal_delaunay"
             else (tuple(face_id for face_id in native_faces
                         if _native_planar_support(geometry, face_id) is not None)
-                  if not size_field.zones else ()))
+                  if not size_field.zones else tuple(plate_owners)))
         solve = partial(
             solve_seeding,
             geometry,
             size_field=size_field,
             overrides=effective_overrides,
+            **({"minimum_divisions": plate_minima} if plate_minima else {}),
             edge_ids=edges,
             maximum_adjacent_growth=(None if structured_report is not None else
                 (_native_surface_options.max_element_growth
@@ -7593,10 +8191,60 @@ def generate_hybrid_mesh_result(
             except SeedingConflict as retry_error:
                 raise refusal from retry_error
             seeding_release = {"released_faces": list(planar), "reason": str(refusal)}
+        if (_policy_front == "auto" and mapped_faces and strategy is MeshingStrategy.AUTO
+                and preparation_report is not None and preparation_report.face_connections
+                and any(len(children) > 1 for children in source_to_final_faces.values())
+                and structured_report is None and seeding_release is None
+                and _native_surface_options is None and size_field.is_uniform
+                and geometry_approximation_error is None and not nurbs_selected):
+            from ._imprint_seeding import localize_imprint_seeds
+
+            seeding, imprint_sizing = localize_imprint_seeds(
+                geometry, mapped_faces, seeding, solve, released=released,
+                protected=set(effective_overrides).union(beams),
+                cancellation_check=cancellation_check)
+    hard_plates = {plate_owners[f] for source in _all_quad_faces
+                   for f in source_to_final_faces.get(source, ()) if f in plate_owners}
+    joint_parameters = {}
+    if web_regions and size_field.is_uniform:
+        from ._planar_imprint import grade_joint_ports
+        seeding, joint_parameters = grade_joint_ports(
+            geometry, plate_regions, seeding, beams, cancellation_check,
+            solve, released, plate_minima)
+    if hard_plates:
+        from ._planar_imprint import refine_component
+        seeding = refine_component(
+            geometry, mapped_faces, seeding, [plate_regions[f] for f in sorted(hard_plates)],
+            cancellation_check)
     phase_seconds["seeding"] = perf_counter() - seeding_started
     _check_cancellation(cancellation_check, "hybrid seeding complete")
 
-    if mapped_faces or beams:
+    # A material edge gets its canonical stations from the owner. Building a
+    # second beam chain first would freeze the shell at the mapped seed count.
+    material_beams = False
+    material_beam_stations = {}
+    # A face target also populates derived edge sizes. Only the explicit
+    # controls distinguish that case from a separate edge-size request.
+    material_beam_sizes = {
+        item.ref.id for item in _remaining_overrides
+        if item.ref.kind == "edge" and _independent_beams
+    }
+    if material_beam_sizes:
+        material_beam_sizes.intersection_update(source_beams)
+    material_sizes = bool(_remaining_overrides) and all(
+        item.ref.kind == "face" or (item.ref.kind == "edge" and item.ref.id in material_beam_sizes)
+        for item in _remaining_overrides
+    )
+    if (beams and nurbs_selected and _policy_front == "prepared" and not mapped_faces
+            and (not _remaining_overrides or material_sizes)
+            and not supplied_seeding and not _defer_finalization
+            and all(source_to_final_edges[e] == (e,) for e in source_beams)
+            and all(source_to_final_faces[f] == (f,) for f in source_faces)
+            and set(generation_curvilinear_faces(geometry, native_faces)) == set(native_faces)
+            and not any(face_interior_edges(geometry, f) for f in native_faces)):
+        from ._boundary_b3 import all_boundary_beams
+        material_beams = all_boundary_beams(geometry, beams, native_faces, quadratic=False)
+    if mapped_faces or (beams and not material_beams):
         mapped_started = perf_counter()
         _check_cancellation(cancellation_check, "mapped generation start")
         mesh = generate_mapped_mesh(
@@ -7624,11 +8272,21 @@ def generate_hybrid_mesh_result(
         )
 
     from ._material_region_binding import prepare_material_regions
+    quadratic_material = order == "quadratic" and nurbs_selected
     material_region_bindings = prepare_material_regions(
-        geometry, native_faces, source_to_final_faces, order=order,
+        geometry, native_faces, source_to_final_faces, order="linear" if quadratic_material else order,
         native_options=native_options, supplied_seeding=supplied_seeding,
         edge_overrides=final_overrides or {}, cancellation_check=cancellation_check,
         geometry_approximation_error=geometry_approximation_error)
+    for source in _connected_extrusions:
+        children = set(source_to_final_faces[source])
+        if (not preparation_report or not preparation_report.face_connections
+                or not children or not children.issubset(material_region_bindings)
+                or any(not material_region_bindings[f].face_ids.issubset(children)
+                       for f in children)
+                or not any(material_region_bindings[f].region.interior_constraints
+                           for f in children)):
+            raise MeshError("connected extrusion requires a complete prepared material region")
     cancelled_region_edges = {handle.id for binding in material_region_bindings.values()
                               for handle in binding.region.cancelled_seams}
     boundary_registry = GlobalEdgeBoundaryRegistry(view)
@@ -7646,18 +8304,99 @@ def generate_hybrid_mesh_result(
     curvilinear_bindings = tuple(binding for binding in
         {id(item): item for item in material_region_bindings.values()}.values()
         if binding.requires_curvilinear)
+    if quadratic_material and (not curvilinear_bindings or mapped_faces
+            or set(native_faces) != {b.representative for b in curvilinear_bindings}
+            or any(b.region.interior_constraints for b in curvilinear_bindings)):
+        raise MeshError("Quadratic material cells require complete source regions without internal traces")
     # Source parameters are identities, not a grading hint. Refine the actual
     # FE stations through the owner, then authenticate their shared-edge union
     # on every incident material region before allocating any mesh nodes.
     from ._material_region_binding import _prepare_curvilinear_station_union
+    material_gradation = (
+        (native_options.metric_field.maximum_gradation if native_options.metric_field is not None else 1.5)
+        if curvilinear_bindings and native_options.point_placement == 'frontal_delaunay'
+        and native_options.metric_mode == 'isotropic_spatial'
+        and native_options.experimental_metric_provider is None else None)
+    material_seed = seeding
+    policy_material = (_policy_front == "prepared" and not mapped_faces
+                       and set(native_faces) == {b.representative for b in curvilinear_bindings}
+                       and not any(b.region.interior_constraints for b in curvilinear_bindings))
+    if material_beams:
+        if (set(native_faces) != {b.representative for b in curvilinear_bindings}
+                or any(b.region.interior_constraints for b in curvilinear_bindings)
+                or not set(beams).issubset({
+                    p.source_edge for b in curvilinear_bindings
+                    for loop in b.region.boundaries for p in loop})):
+            raise MeshError("boundary beam requires a complete owner material chain")
+        # These options are consumed by final boundary assembly. All other
+        # controls still have to pass the tensor request contract.
+        shell_request = dict(corner_request, beam_edges=(), member_ids=(), beam_offsets=None)
+        if material_beam_sizes:
+            # Independent beam targets are consumed after shell promotion.
+            # Keep every face target and spatial control in the shell gate.
+            shell_request["refinements"] = tuple(
+                item for item in requested_refinements
+                if not (item.mode == "override" and item.ref.kind == "edge"
+                        and item.ref.id in material_beam_sizes)
+            )
+        _nurbs_tensor_refusal = request_refusal(shell_request, native_options, _quad_normalized)
+        spatial_cut_grid = bool(_nurbs_tensor_refusal and requested_refinements
+            and request_refusal(shell_request, native_options, _quad_normalized,
+                                spatial_cut_grid=True, triangle_grid=triangle_grid_request) is None)
+    cut_stations = {}
+    triangle_grids = set()
+    ring_plans = {}
+    free_material = ((quadratic_material or policy_material) and _nurbs_tensor
+                     and material_gradation is not None and not supplied_seeding
+                     and not final_overrides and (not beams or material_beams)
+                     and (recombine or (triangle_grid_request and spatial_cut_grid)))
+    if (free_material and (not _nurbs_tensor_refusal or spatial_cut_grid)
+            and (not size_field.edge_sizes or material_sizes)):
+        from ._material_cut_grid import coordinate_grids, cut_parameters, extend_cut_charts, share_triangle_rims
+        from ._material_region_binding import straight_material_plane
+        cut_charts, ring_frames = {}, {}
+        for binding in curvilinear_bindings:
+            face = binding.representative
+            if spatial_cut_grid or (face not in _triangle_faces and (
+                    len(binding.region.boundaries) > 1 or straight_material_plane(geometry, face))):
+                layout = cut_parameters(binding, size_field, cancellation_check, material_gradation,
+                                        charts=cut_charts)
+                if layout:
+                    cut_stations[face] = layout
+                elif len(binding.region.boundaries) > 1 and _nurbs_tensor == "allowed":
+                    from ._material_rings import ring_frame
+                    quality = (_native_surface_options if _native_surface_options is not None
+                               else structured_report.plan.options if structured_report is not None else None)
+                    if _annular_growth_limit < 1.5:
+                        quality = quality or StructuredMeshingOptions()
+                        quality = replace(quality, max_element_growth=min(
+                            quality.max_element_growth, _annular_growth_limit))
+                    frame = ring_frame(binding, size_field, cancellation_check, material_gradation,
+                                       cut_charts, quality)
+                    if frame is not None:
+                        ring_frames[face] = frame
+        if _nurbs_tensor == "allowed" and not spatial_cut_grid:
+            # Extend from trimmed owners to otherwise unplanned neighbors.
+            extend_cut_charts(curvilinear_bindings, cut_charts, size_field,
+                              cancellation_check, material_gradation)
+        coordinate_grids(geometry, cut_charts, cut_stations, cancellation_check, material_gradation,
+                         rings=ring_frames, plans=ring_plans)
+        if spatial_cut_grid and _nurbs_tensor == "allowed":
+            triangle_grids = cut_stations.keys() & _triangle_faces
+        del cut_charts, ring_frames
+        share_triangle_rims(curvilinear_bindings, cut_stations, _triangle_faces)
+    if free_material and not _nurbs_tensor_refusal and size_field.is_uniform:
+        from ._material_tensor_sizing import tensor_divisions
+        proposal = tensor_divisions(geometry, curvilinear_bindings, seeding,
+                                    material_gradation, cancellation_check)
+        if proposal:
+            material_seed = {**seeding.divisions, **proposal}
     owner_stations = _prepare_curvilinear_station_union(
-        geometry,curvilinear_bindings,seeding,size_field,cancellation_check,
-        maximum_gradation=(
-            (native_options.metric_field.maximum_gradation
-             if native_options.metric_field is not None else 1.5)
-            if curvilinear_bindings and native_options.point_placement == 'frontal_delaunay'
-            and native_options.metric_mode == 'isotropic_spatial'
-            and native_options.experimental_metric_provider is None else None))
+        geometry, curvilinear_bindings, material_seed, size_field, cancellation_check,
+        maximum_gradation=material_gradation, cut_stations=cut_stations,
+        quadratic_free=quadratic_material and not supplied_seeding and not final_overrides)
+    grid_faces = (cut_stations.keys() - _triangle_faces) | triangle_grids
+    del cut_stations
     _ensure_edge_registry(
         geometry,
         view,
@@ -7667,7 +8406,11 @@ def generate_hybrid_mesh_result(
         seeding,
         size_field,
         order,
-        owner_stations=owner_stations,
+        owner_stations=owner_stations, joint_parameters=joint_parameters,
+        shared_quadratic_edges=frozenset(
+            edge for edge in _shared_quadratic_edges if order == "quadratic"
+            and tuple(source_to_final_edges.get(edge, ())) == (edge,)
+        ),
     )
     for binding in {id(item): item for item in material_region_bindings.values()}.values():
         binding.prepare_curvilinear_chords(mesh, boundary_registry, cancellation_check)
@@ -7768,6 +8511,8 @@ def generate_hybrid_mesh_result(
             'edges': edge_terms,
         }
     for face_id in native_faces:
+        if plate_owners.get(face_id, face_id) != face_id:
+            continue
         material_region_binding = material_region_bindings.get(face_id)
         if material_region_binding is not None and face_id != material_region_binding.representative:
             continue
@@ -7776,8 +8521,8 @@ def generate_hybrid_mesh_result(
             geometry,
             mesh,
             face_id,
-            order=order,
-            recombine=False if quadratic_cylinder else bool(recombine),
+            order="linear" if quadratic_material else order,
+            recombine=bool(recombine) and not quadratic_cylinder and face_id not in _triangle_faces,
             native_backend=native_backend,
             native_options=NativeMeshingOptions() if quadratic_cylinder else native_options,
             # Each plate is meshed at its own target; with no entity sizes this
@@ -7806,17 +8551,33 @@ def generate_hybrid_mesh_result(
             ),
             cancellation_check=cancellation_check,
             _cylindrical_binding=None if quadratic_cylinder else cylindrical_bindings.get(face_id),
+            _plate_loops=plate_regions[face_id].loops if face_id in plate_regions else (),
+            _plate_all_quad=face_id in hard_plates,
             _material_region_binding=material_region_binding,
             _material_input_eligibility=material_input_eligibility,
+            _quadratic_material_count=len(curvilinear_bindings) if quadratic_material else 0,
             _respect_growth_limit=_respect_native_growth_limit,
-            _nurbs_tensor=_nurbs_tensor,
-            _nurbs_tensor_refusal=_nurbs_tensor_refusal,
+            _nurbs_tensor=None if face_id in _triangle_faces and face_id not in triangle_grids else _nurbs_tensor,
+            _triangle_grid=face_id in triangle_grids,
+            _nurbs_tensor_refusal=(None if spatial_cut_grid and face_id in grid_faces
+                                   else _nurbs_tensor_refusal),
+            _graded_cut=face_id in grid_faces and (
+                spatial_cut_grid or not geometry.faces[face_id].holes or straight_material_plane(geometry, face_id)),
+            _ring_plan=ring_plans.get(face_id),
         )
         triangulation_backend_by_face[int(face_id)] = face_diagnostics
+        if face_id in plate_regions:
+            # One record and one elapsed time per generated component.
+            face_diagnostics["plate_region_faces"] = list(plate_regions[face_id].faces)
         if material_region_binding is not None:
             for consumed in material_region_binding.face_ids:
                 triangulation_backend_by_face[consumed] = face_diagnostics
         _check_cancellation(cancellation_check, f"native face {face_id} complete")
+
+    if quadratic_material and len(curvilinear_bindings) > 1:
+        from ._quadratic_material import promote_material
+        promote_material(mesh, boundary_registry, curvilinear_bindings,
+                         set(component_seed_registry.assigned_node_ids), cancellation_check)
 
     final_cylindrical_repairs = {}
     if order == "linear" and native_faces and cylindrical_bindings:
@@ -7839,7 +8600,7 @@ def generate_hybrid_mesh_result(
             native_options=native_options, size_field=size_field,
             quality_options=(_native_surface_options if _native_surface_options is not None
                              else None if structured_report is None else structured_report.plan.options),
-            recombine=recombine, backend=native_backend,
+            recombine=recombine, backend=native_backend, triangle_faces=_triangle_faces,
             pinned_edges=final_overrides or (), beam_edges=beams,
             declared_junction_edges=final_declared_junction_edges,
             supplied_seeding=supplied_seeding,
@@ -7855,7 +8616,12 @@ def generate_hybrid_mesh_result(
         triangulation_backend_by_face[representative]['material_region_final_physical_quality'] = (
             binding.certify_published(mesh, boundary_registry, settings, cancellation_check))
 
-    if _independent_beams and beams and getattr(size_field, "has_entity_sizes", False):
+    if material_beams:
+        from ._boundary_b3 import build_boundary_beams
+        build_boundary_beams(geometry, mesh, beams, final_beam_offsets or {},
+                             cancellation_check, material=True)
+        _rebuild_member_groups(geometry, mesh)
+    if _independent_beams and beams:
         from ._independent_beams import apply_independent_beams
 
         apply_independent_beams(
@@ -7871,6 +8637,7 @@ def generate_hybrid_mesh_result(
                 for use in loop
             },
             cancellation_check=cancellation_check,
+            station_plans=material_beam_stations if material_beams else None,
         )
         _check_cancellation(cancellation_check, "independent beams complete")
 
@@ -7990,6 +8757,26 @@ def generate_hybrid_mesh_result(
     )
     if geometry_approximation_error is not None:
         candidate.extra_diagnostics['geometry_approximation_error'] = geometry_approximation_error
+    if material_beams:
+        for key in ("boundary_beam_edges", "curved_beam_b3"):
+            if key in mesh.hybrid_diagnostics:
+                candidate.extra_diagnostics[key] = mesh.hybrid_diagnostics[key]
+    candidate.region_owners = dict(plate_owners)
+    candidate.region_owners.update({
+        f: binding.representative for f, binding in material_region_bindings.items()
+        if len(binding.face_ids) > 1})
+    candidate.region_interior = frozenset(
+        (binding.representative, path.source_edge)
+        for binding in material_region_bindings.values()
+        for path in binding.region.interior_constraints)
+    candidate.pipeline._region_owners = candidate.region_owners
+    if plate_owners:
+        candidate.extra_diagnostics["planar_imprint"] = {
+            "regions": len(plate_regions) - len(web_regions), "web_faces": len(web_regions),
+            "prepared_faces": len(plate_owners), "graded_chains": len(joint_parameters),
+            "cancelled_seams": len(seams), "subdivided_regions": len(hard_plates)}
+    if imprint_sizing is not None:
+        candidate.extra_diagnostics["imprint_sizing"] = imprint_sizing
     if seeding_release is not None:
         candidate.extra_diagnostics['seeding_release'] = seeding_release
     if _defer_finalization:

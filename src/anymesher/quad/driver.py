@@ -283,7 +283,11 @@ def run_planar_quad_driver(
         recovery_attempts += 1
         node_before = state.next_node_id
         try:
-            recovered = recover_then_front_step(state, edge, options=options)
+            # A neighboring advance alone can leave both children queued,
+            # repeatedly refining an already conforming interface.
+            recovered = recover_then_front_step(
+                state, edge, options=options, allow_adjacent_retile=False,
+            )
         except (RecoveryExhausted, RecoveryRejected, FrontNoCandidate, FrontRejected):
             continue
         recovery_accepts += 1

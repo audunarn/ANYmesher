@@ -1,0 +1,663 @@
+{
+  "schema": "anygeometry",
+  "version": 9,
+  "model_id": "4ebdf4ac-9b28-4a3f-a515-a244901cf145",
+  "revision": 9,
+  "coordinates": {
+    "units": "m",
+    "local_origin": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "coordinate_transform": null,
+    "crs": {}
+  },
+  "tolerance": {
+    "length": 1e-09,
+    "merge_length": 1e-07,
+    "coincidence": 1e-09,
+    "healing": 1e-07,
+    "angular": 1e-10,
+    "parameter": 1e-10,
+    "area": 1e-18,
+    "surface_residual": 1e-08,
+    "curve_fit_residual": 1e-08,
+    "aabb_padding": 1e-09,
+    "relative_length": 1e-12,
+    "relative_area": 1e-14
+  },
+  "id_state": {
+    "vertex": 13,
+    "edge": 10,
+    "face": 3,
+    "part": 3,
+    "sheet": 3,
+    "face_use": 3,
+    "coedge": 9,
+    "member": 1,
+    "member_edge_use": 1,
+    "attachment": 3,
+    "junction": 2
+  },
+  "vertices": [
+    {
+      "id": 1,
+      "position": [
+        5.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 2,
+      "position": [
+        4.0,
+        3.0,
+        0.0
+      ]
+    },
+    {
+      "id": 3,
+      "position": [
+        0.0,
+        5.0,
+        0.0
+      ]
+    },
+    {
+      "id": 4,
+      "position": [
+        5.0,
+        0.0,
+        2.0
+      ]
+    },
+    {
+      "id": 5,
+      "position": [
+        4.0,
+        3.0,
+        2.0
+      ]
+    },
+    {
+      "id": 6,
+      "position": [
+        0.0,
+        5.0,
+        2.0
+      ]
+    },
+    {
+      "id": 7,
+      "position": [
+        -8.0,
+        -8.0,
+        1.0
+      ]
+    },
+    {
+      "id": 8,
+      "position": [
+        8.0,
+        -8.0,
+        1.0
+      ]
+    },
+    {
+      "id": 9,
+      "position": [
+        8.0,
+        8.0,
+        1.0
+      ]
+    },
+    {
+      "id": 10,
+      "position": [
+        -8.0,
+        8.0,
+        1.0
+      ]
+    },
+    {
+      "id": 11,
+      "position": [
+        5.0,
+        2.9103830456733497e-10,
+        1.0
+      ]
+    },
+    {
+      "id": 12,
+      "position": [
+        2.910386107290109e-10,
+        5.0,
+        1.0
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": 1,
+      "start": 1,
+      "end": 3,
+      "curve": {
+        "type": "arc",
+        "via_vertex": 2
+      }
+    },
+    {
+      "id": 2,
+      "start": 3,
+      "end": 6,
+      "curve": {
+        "type": "straight"
+      }
+    },
+    {
+      "id": 3,
+      "start": 4,
+      "end": 6,
+      "curve": {
+        "type": "arc",
+        "via_vertex": 5
+      }
+    },
+    {
+      "id": 4,
+      "start": 1,
+      "end": 4,
+      "curve": {
+        "type": "straight"
+      }
+    },
+    {
+      "id": 5,
+      "start": 7,
+      "end": 8,
+      "curve": {
+        "type": "straight"
+      }
+    },
+    {
+      "id": 6,
+      "start": 8,
+      "end": 9,
+      "curve": {
+        "type": "straight"
+      }
+    },
+    {
+      "id": 7,
+      "start": 9,
+      "end": 10,
+      "curve": {
+        "type": "straight"
+      }
+    },
+    {
+      "id": 8,
+      "start": 10,
+      "end": 7,
+      "curve": {
+        "type": "straight"
+      }
+    },
+    {
+      "id": 9,
+      "start": 11,
+      "end": 12,
+      "curve": {
+        "type": "elliptic_arc",
+        "center": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "u_vector": [
+          5.0,
+          0.0,
+          0.0
+        ],
+        "v_vector": [
+          0.0,
+          5.0,
+          0.0
+        ],
+        "start_angle": 5.820766091346741e-11,
+        "sweep_angle": 1.5707963266784812
+      }
+    }
+  ],
+  "faces": [
+    {
+      "id": 1,
+      "loop": [
+        [
+          1,
+          true
+        ],
+        [
+          2,
+          true
+        ],
+        [
+          3,
+          false
+        ],
+        [
+          4,
+          false
+        ]
+      ],
+      "corners": [],
+      "holes": [],
+      "surface": {
+        "type": "cylinder",
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "radial_direction": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "radius": 5.0,
+        "height": 2.0,
+        "start_angle": 5.820766091346741e-11,
+        "sweep_angle": 1.5707963266784812
+      },
+      "parameterization": null,
+      "metadata": {}
+    },
+    {
+      "id": 2,
+      "loop": [
+        [
+          5,
+          true
+        ],
+        [
+          6,
+          true
+        ],
+        [
+          7,
+          true
+        ],
+        [
+          8,
+          true
+        ]
+      ],
+      "corners": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "holes": [],
+      "surface": {
+        "type": "plane",
+        "origin": [
+          -8.0,
+          -8.0,
+          1.0
+        ],
+        "u_vector": [
+          16.0,
+          0.0,
+          0.0
+        ],
+        "v_vector": [
+          0.0,
+          16.0,
+          0.0
+        ]
+      },
+      "parameterization": null,
+      "metadata": {}
+    }
+  ],
+  "structural": {
+    "parts": [
+      {
+        "id": 1,
+        "sheet_ids": [
+          1
+        ],
+        "member_ids": [],
+        "name": "",
+        "metadata": {}
+      },
+      {
+        "id": 2,
+        "sheet_ids": [
+          2
+        ],
+        "member_ids": [],
+        "name": "",
+        "metadata": {}
+      }
+    ],
+    "sheets": [
+      {
+        "id": 1,
+        "part_id": 1,
+        "face_use_ids": [
+          1
+        ],
+        "policy": {
+          "boundary": "allow",
+          "non_manifold": "reject",
+          "connectivity": "require_connected"
+        },
+        "declared_non_manifold_edges": [],
+        "name": "intersection owner for face 1",
+        "metadata": {}
+      },
+      {
+        "id": 2,
+        "part_id": 2,
+        "face_use_ids": [
+          2
+        ],
+        "policy": {
+          "boundary": "allow",
+          "non_manifold": "reject",
+          "connectivity": "require_connected"
+        },
+        "declared_non_manifold_edges": [],
+        "name": "intersection owner for face 2",
+        "metadata": {}
+      }
+    ],
+    "face_uses": [
+      {
+        "id": 1,
+        "sheet_id": 1,
+        "face_id": 1,
+        "loops": [
+          [
+            1,
+            2,
+            3,
+            4
+          ]
+        ],
+        "orientation": "forward",
+        "metadata": {}
+      },
+      {
+        "id": 2,
+        "sheet_id": 2,
+        "face_id": 2,
+        "loops": [
+          [
+            5,
+            6,
+            7,
+            8
+          ]
+        ],
+        "orientation": "forward",
+        "metadata": {}
+      }
+    ],
+    "coedges": [
+      {
+        "id": 1,
+        "face_use_id": 1,
+        "edge_id": 1,
+        "orientation": "forward",
+        "metadata": {}
+      },
+      {
+        "id": 2,
+        "face_use_id": 1,
+        "edge_id": 2,
+        "orientation": "forward",
+        "metadata": {}
+      },
+      {
+        "id": 3,
+        "face_use_id": 1,
+        "edge_id": 3,
+        "orientation": "reversed",
+        "metadata": {}
+      },
+      {
+        "id": 4,
+        "face_use_id": 1,
+        "edge_id": 4,
+        "orientation": "reversed",
+        "metadata": {}
+      },
+      {
+        "id": 5,
+        "face_use_id": 2,
+        "edge_id": 5,
+        "orientation": "forward",
+        "metadata": {}
+      },
+      {
+        "id": 6,
+        "face_use_id": 2,
+        "edge_id": 6,
+        "orientation": "forward",
+        "metadata": {}
+      },
+      {
+        "id": 7,
+        "face_use_id": 2,
+        "edge_id": 7,
+        "orientation": "forward",
+        "metadata": {}
+      },
+      {
+        "id": 8,
+        "face_use_id": 2,
+        "edge_id": 8,
+        "orientation": "forward",
+        "metadata": {}
+      }
+    ],
+    "members": [],
+    "member_edge_uses": [],
+    "attachments": [
+      {
+        "id": 1,
+        "member_id": null,
+        "kind": "sheet_on_joint",
+        "target_kind": "edge",
+        "target_id": 9,
+        "member_range": [
+          0.0,
+          1.0
+        ],
+        "target_parameters": [
+          [
+            0.0,
+            1.0
+          ]
+        ],
+        "metadata": {},
+        "connection_intent": "connect",
+        "evidence": "exact",
+        "max_residual": 0.0,
+        "tolerance_used": 1e-09,
+        "part_id": null,
+        "sheet_id": null,
+        "provenance": {
+          "contract": "ANYGEOMETRY_ANALYTIC_JOINT_EDGE_V1"
+        },
+        "lineage": [],
+        "source_kind": "sheet",
+        "source_id": 1
+      },
+      {
+        "id": 2,
+        "member_id": null,
+        "kind": "sheet_on_joint",
+        "target_kind": "edge",
+        "target_id": 9,
+        "member_range": [
+          0.0,
+          1.0
+        ],
+        "target_parameters": [
+          [
+            0.0,
+            1.0
+          ]
+        ],
+        "metadata": {},
+        "connection_intent": "connect",
+        "evidence": "exact",
+        "max_residual": 0.0,
+        "tolerance_used": 1e-09,
+        "part_id": null,
+        "sheet_id": null,
+        "provenance": {
+          "contract": "ANYGEOMETRY_ANALYTIC_JOINT_EDGE_V1"
+        },
+        "lineage": [],
+        "source_kind": "sheet",
+        "source_id": 2
+      }
+    ],
+    "junctions": [
+      {
+        "id": 1,
+        "kind": "sheet_joint",
+        "member_uses": [],
+        "sheet_ids": [
+          1,
+          2
+        ],
+        "attachment_ids": [
+          1,
+          2
+        ],
+        "metadata": {},
+        "connection_intent": "connect",
+        "provenance": {
+          "contract": "ANYGEOMETRY_ANALYTIC_JOINT_EDGE_V1"
+        }
+      }
+    ]
+  },
+  "groups": {},
+  "tags": [],
+  "replacement_history": [],
+  "structural_replacement_history": [],
+  "construction_vertices": [],
+  "extensions": {},
+  "features": {
+    "version": 1,
+    "next_id": 1,
+    "baseline": null,
+    "records": []
+  },
+  "interior_edges": [
+    {
+      "edge_id": 9,
+      "face_ids": [
+        1,
+        2
+      ],
+      "vertex_ids": [
+        11,
+        12
+      ],
+      "vertex_points": [
+        [
+          "5",
+          "703687441776635/2417851639229258349412352",
+          "1"
+        ],
+        [
+          "703688182030145/2417851639229258349412352",
+          "5",
+          "1"
+        ]
+      ],
+      "owner_bindings": [
+        "a55376eeac805f699096315b2340d16b225570b5198def7dbbab35457f97ba7c",
+        "7560cc163befba14098fb79a3fdc1b2edd5b76ab6910d32a87b88611ea18263d"
+      ],
+      "curve_binding": "7345b63f802f2e4d225f25afd7b277d477aa4ac695f1e8c259926c62f598d7fb",
+      "provenance": {
+        "cylinder_face_id": 1,
+        "plane_face_id": 2,
+        "cylinder": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0,
+            0.0
+          ],
+          5.0,
+          2.0,
+          5.820766091346741e-11,
+          1.5707963266784812
+        ],
+        "plane": [
+          [
+            -8.0,
+            -8.0,
+            1.0
+          ],
+          [
+            16.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            16.0,
+            0.0
+          ]
+        ],
+        "tolerance": "4835703278458517/4835703278458516698824704",
+        "level": 0,
+        "endpoints": [
+          {
+            "native_parameter": "0",
+            "ray": null,
+            "authored_point": null,
+            "ruling": null
+          },
+          {
+            "native_parameter": "1",
+            "ray": null,
+            "authored_point": null,
+            "ruling": null
+          }
+        ]
+      }
+    }
+  ],
+  "checksum": {
+    "algorithm": "sha256",
+    "value": "d299565c198ee2e9076aa287a34832b6c5d52d1f592ed62ab84300d85bd39ef6"
+  }
+}

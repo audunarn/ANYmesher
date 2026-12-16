@@ -333,7 +333,13 @@ class CylindricalQuadDomain:
         edge_uses = tuple((int(item.edge), bool(item.forward)) for item in source_loop)
         vertices = cls._vertices_from_uses(geometry, edge_uses)
         positions = [geometry.vertex_position(vertex) for vertex in vertices]
-        outer_chart = cls._project_positions(chart, positions)
+        from ._strip_grid import source_positions
+
+        def positions_in_chart(rows):
+            return source_positions(binding, face_id, chart, rows, None,
+                                    lambda xyz: cls._project_positions(chart, xyz))
+
+        outer_chart = positions_in_chart(positions)
         scale = max(float(chart.circumferential_length), float(chart.axial_length), 1.0)
         tol = 1.0e-10 * scale
         signed = _signed_chart_area(outer_chart)
@@ -343,7 +349,7 @@ class CylindricalQuadDomain:
             edge_uses = tuple((edge_id, not forward) for edge_id, forward in reversed(edge_uses))
             vertices = cls._vertices_from_uses(geometry, edge_uses)
             positions = [geometry.vertex_position(vertex) for vertex in vertices]
-            outer_chart = cls._project_positions(chart, positions)
+            outer_chart = positions_in_chart(positions)
             signed = _signed_chart_area(outer_chart)
         if signed <= tol * tol:
             raise MeshError("cylindrical quad outer chart is not positively oriented")
@@ -355,7 +361,7 @@ class CylindricalQuadDomain:
             uses = tuple((int(item.edge), bool(item.forward)) for item in tuple(hole))
             hole_vertices = cls._vertices_from_uses(geometry, uses)
             hole_positions = [geometry.vertex_position(vertex) for vertex in hole_vertices]
-            hole_chart = cls._project_positions(chart, hole_positions)
+            hole_chart = positions_in_chart(hole_positions)
             hole_area = abs(_signed_chart_area(hole_chart))
             if hole_area <= tol * tol:
                 raise MeshError(f"cylindrical hole {index} has zero chart area")
@@ -384,13 +390,18 @@ class CylindricalQuadDomain:
         self.chart._current()
 
     def project(self, point):
+        return self.project_many([point])[0]
+
+    def project_many(self, points):
         self.chart._current()
-        projection = _cylinder_chart_projector(self.chart)(np.asarray([tuple(map(float, point))], dtype=float))
+        projection = _cylinder_chart_projector(self.chart)(np.asarray(points, dtype=float))
         scale = max(float(self.chart.circumferential_length), float(self.chart.axial_length), 1.0)
-        if float(projection.distances[0]) > 1.0e-9 * scale:
+        if np.any(projection.distances > 1.0e-9 * scale):
             raise MeshError("point is not on the owner cylindrical face")
         physical = np.asarray(self.chart.to_chart(projection.uv), dtype=float)
-        return (float(physical[0, 0]), float(physical[0, 1]))
+        if physical.shape != (len(points), 2) or not np.isfinite(physical).all():
+            raise MeshError("invalid chart projection batch")
+        return tuple((float(x), float(y)) for x, y in physical)
 
     def lift(self, point):
         self.chart._current()
@@ -509,9 +520,12 @@ class ConicalQuadDomain:
         self.chart._current()
 
     def project(self, point):
+        return self.project_many([point])[0]
+
+    def project_many(self, points):
         self.chart._current()
         projection = self.chart.face_chart.project(
-            np.asarray([tuple(map(float, point))], dtype=float)
+            np.asarray(points, dtype=float)
         )
         scale = max(
             abs(float(self.chart.radius_start)),
@@ -519,10 +533,12 @@ class ConicalQuadDomain:
             abs(float(self.chart.height)),
             1.0,
         )
-        if float(projection.distances[0]) > 1.0e-9 * scale:
+        if np.any(projection.distances > 1.0e-9 * scale):
             raise MeshError("point is not on the owner conical face")
         physical = np.asarray(self.chart.to_chart(projection.uv), dtype=float)
-        return (float(physical[0, 0]), float(physical[0, 1]))
+        if physical.shape != (len(points), 2) or not np.isfinite(physical).all():
+            raise MeshError("invalid chart projection batch")
+        return tuple((float(x), float(y)) for x, y in physical)
 
     def lift(self, point):
         self.chart._current()

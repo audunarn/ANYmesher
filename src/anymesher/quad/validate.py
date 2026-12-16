@@ -10,7 +10,7 @@ from ..errors import MeshError
 from ..triangulation import orient2d
 from .front import edge_key
 from .quality_gate import (RELATIVE_EPS, QUAD_FIRST_T3_MIN_ANGLE, corner_metrics,
-                           policy_record, quad_violation, triangle_violation,
+                           policy_record, quad_metrics_violation, triangle_metrics_violation,
                            validate_triangle_angle_rule)
 from .seed import PlanarQuadSeed
 
@@ -88,10 +88,11 @@ def _position(state, node: int) -> tuple[float, float]:
 
 
 def _signed_area(points: Sequence[Tuple[float, float]]) -> float:
+    ox, oy = points[0]
     return 0.5 * sum(
-        points[i][0] * points[(i + 1) % len(points)][1]
-        - points[(i + 1) % len(points)][0] * points[i][1]
-        for i in range(len(points))
+        (points[i][0] - ox) * (points[i+1][1] - oy)
+        - (points[i+1][0] - ox) * (points[i][1] - oy)
+        for i in range(1, len(points)-1)
     )
 
 
@@ -169,10 +170,11 @@ def validate_planar_quad_result(
         if kind == "Q4":
             if not _strict_ccw_quad(points):
                 raise _cell_refusal(MeshError(f"Q4 cell {cid} is not a simple strictly-positive quad"), points)
-            reason = quad_violation(points)
+            metrics = corner_metrics(points)
+            reason = quad_metrics_violation(metrics)
             if reason is not None:
                 raise _cell_refusal(QuadQualityRejected(f"Q4 cell {cid} {body!r}: {reason}"), points)
-            _min_angle, max_angle, jacobian, _aspect = corner_metrics(points)
+            _min_angle, max_angle, jacobian, _aspect = metrics
             worst_jacobian = jacobian if worst_jacobian is None else min(worst_jacobian, jacobian)
             worst_angle = max_angle if worst_angle is None else max(worst_angle, max_angle)
             quad_count += 1
@@ -180,11 +182,12 @@ def validate_planar_quad_result(
         else:
             if not _positive_area(points):
                 raise _cell_refusal(MeshError(f"T3 cell {cid} is not positively oriented"), points)
-            reason = triangle_violation(points, t3_minimum_angle)
+            metrics = corner_metrics(points)
+            reason = triangle_metrics_violation(metrics, t3_minimum_angle)
             if reason is not None and (t3_angle_action == "error" or
                                        reason == "triangle is not positively oriented"):
                 raise _cell_refusal(QuadQualityRejected(f"T3 cell {cid} {body!r}: {reason}"), points)
-            min_angle = corner_metrics(points)[0]
+            min_angle = metrics[0]
             thinnest = min_angle if thinnest is None else min(thinnest, min_angle)
             if reason is not None:
                 angle_warning_count += 1
@@ -238,7 +241,7 @@ def validate_planar_quad_result(
     else:
         reference = float(reference_area)
         ratio = total / reference
-        tol = max(1.0e-10, 5.0e-10 * max(1.0, reference))
+        tol = 5.0e-10 * reference
         if abs(total - reference) > tol:
             raise MeshError(
                 f"cell area sum {total:g} does not match reference area {reference:g}"

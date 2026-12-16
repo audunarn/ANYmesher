@@ -36,7 +36,6 @@ from typing import Any, Mapping, Sequence
 
 from ..errors import MeshError
 from .front import (
-    EPS,
     FrontRejected,
     _is_residual_front,
     _stage_front_step,
@@ -186,7 +185,10 @@ def _ccw_tri(view: Any, raw: Sequence[int]) -> tuple[int, int, int]:
     if len(body) != 3 or len(set(body)) != 3:
         raise RecoveryRejected(f"triangle body {body!r} must have three distinct nodes")
     signed = area2(view, body)
-    if abs(signed) <= EPS:
+    from math import dist
+    from .quality_gate import RELATIVE_EPS
+    scale = max(dist(view.position(body[i-1]), view.position(body[i])) for i in range(3))
+    if abs(signed) <= RELATIVE_EPS * scale ** 2:
         raise RecoveryRejected(f"triangle body {body!r} is degenerate")
     body = body if signed > 0.0 else (body[0], body[2], body[1])
     # A recovery that leaves a sliver behind trades one missing Q4 for an
@@ -360,13 +362,17 @@ def recover_then_front_step(
     edge: Sequence[int],
     ratios: Sequence[float] = DEFAULT_RECOVERY_RATIOS,
     options: QuadMeshingOptions | Mapping[str, Any] | None = None,
+    *,
+    allow_adjacent_retile: bool = True,
 ) -> AdvanceReport:
     """Enable a Q4 through bounded recovery without creating a hanging interface.
 
     Pure-T3 recovery keeps the original one-sided split contract.  When the
     active front separates a residual T3 from an accepted Q4, the accepted Q4
     is re-tiled in the same transaction as one Q4 plus one T3 using the same
-    midpoint, so the committed mesh remains conforming.
+    midpoint, so the committed mesh remains conforming. A standalone repair
+    can advance a neighboring midpoint edge. The queued driver requires
+    progress on a direct child of the edge being serviced.
     """
     _validate_options(options)
     if ratios is None:
@@ -408,7 +414,8 @@ def recover_then_front_step(
                             tx, state, source, fe, third, pm, accepted_q4, int(variant)
                         )
                     view = tx.view
-                    extra = (k for k in touched if m_id in k) if accepted_q4 is not None else ()
+                    extra = ((k for k in touched if m_id in k)
+                             if allow_adjacent_retile and accepted_q4 is not None else ())
                     enabled, detail = _dry_run_enables(view, a, b, m_id, additional_edges=extra)
                     if enabled is not None:
                         new_id, body = _stage_front_step(tx, enabled, options)

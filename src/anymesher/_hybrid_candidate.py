@@ -68,6 +68,8 @@ class _HybridCandidateContext:
     qualified_s3_record: dict | None
     defer_qualified_s3: bool
     reuse_prepared_working_copy: bool
+    region_owners: dict = field(default_factory=dict)
+    region_interior: frozenset = frozenset()
     phase_seconds: dict = field(default_factory=dict)
     extra_diagnostics: dict = field(default_factory=dict)
     runtime: dict = field(default_factory=new_candidate_runtime)

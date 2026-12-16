@@ -175,10 +175,63 @@ def validate_geometry_approximation_binding(geometry, resolution, *, cancellatio
     elif resolution.mode != 'not_applicable' or resolution.effective_error is not None or resolution.connect_intent is not False:
         raise MeshError('invalid geometry approximation resolution mode')
 
+def _connected_native_extrusions(geometry, selected, options):
+    """Distinguish interior cuts from disconnected polynomial tensor patches."""
+    from anygeometry import CoonsSurface, ExtrudedSurface, plan_intersections
+    from anygeometry.curves import Spline, Straight
+    from ._material_region_binding import straight_source_plane
+    from .preparation import StructuralPreparationOptions
+    from ._stage_cancellation import check_stage
+
+    controls = options.get("native_options")
+    placement = (controls.get("point_placement") if isinstance(controls, dict)
+                 else getattr(controls, "point_placement", None))
+    if (len(selected) < 2 or options.get("order", "linear") != "linear"
+            or options.get("strategy", "auto") not in ("auto", "native")
+            or options.get("seeding") is not None or options.get("overrides")
+            or placement != "frontal_delaunay" or options.get("quad_options") is not None
+            or options.get("element_policy") is not None or options.get("face_element_policies")):
+        return ()
+    planes = {f for f in selected if straight_source_plane(geometry, f)}
+    curves = set(selected) - planes
+    if not planes or not curves:
+        return ()
+    for f in curves:
+        face = geometry.faces[f]
+        # Raw polynomial sweeps can carry a topology-backed Coons marker.
+        # Only the later prepared extrusion binding can establish the support.
+        if face.parameterization is not None or face.holes:
+            return ()
+        if type(face.surface) is ExtrudedSurface:
+            continue
+        if (type(face.surface) is not CoonsSurface or face.surface.has_boundaries
+                or tuple(type(geometry.edges[u.edge].curve) for u in face.loop) not in (
+                    (Spline, Straight, Spline, Straight), (Straight, Spline, Straight, Spline))):
+            return ()
+    prep = StructuralPreparationOptions.create(options.get("structural_preparation"))
+    if not prep.automatic_face_connections or any(
+            getattr(prep, key) is not None for key in prep.to_dict() if key.startswith("maximum_")):
+        return ()
+    check = options.get("cancellation_check")
+    revision = geometry.revision
+    check_stage(check, "native extrusion contact classification")
+    if geometry.revision != revision:
+        raise MeshError("source changed during native extrusion contact classification")
+    plan = plan_intersections(geometry, selected, policy="connect")
+    check_stage(check, "native extrusion contact classification complete")
+    if geometry.revision != plan.revision or geometry.model_id != plan.model_id:
+        raise MeshError("source changed during native extrusion contact classification")
+    connected = {owner for arrangement in plan.arrangements for path in arrangement.paths
+                 if planes.intersection(path.owners) for owner in path.owners}
+    return tuple(sorted(curves)) if curves <= connected else ()
+
+
 def _resolve_public_approximation(function):
     """Bind automatic resolution across every return and user callback."""
     @wraps(function)
     def wrapped(geometry, **options):
+        if "_connected_extrusions" in options:
+            raise MeshError("connected extrusion selection requires an owner intersection plan")
         policy = options.pop('geometry_approximation_policy', None)
         supplied=options.pop('geometry_approximation_resolution',None)
         original=options.pop('geometry_approximation_source',None)
@@ -209,6 +262,10 @@ def _resolve_public_approximation(function):
         from .hybrid import _face_ids
         from ._material_region_binding import generation_curvilinear_faces
         selected = _face_ids(geometry, faces)
+        from ._material_region_binding import direct_quad_chart
+        if (policy is None and options.get("quad_options") is not None
+                and direct_quad_chart(geometry, selected)):
+            return function(geometry, **options)
         if not generation_curvilinear_faces(geometry, selected):
             if policy is not None:
                 if type(policy) is dict:
@@ -216,6 +273,10 @@ def _resolve_public_approximation(function):
                 elif type(policy) is not GeometryApproximationPolicy:
                     raise MeshError('policy must be GeometryApproximationPolicy or its settings dictionary')
             return function(geometry, **options)
+        if policy is None:
+            connected = _connected_native_extrusions(geometry, selected, options)
+            if connected:
+                return function(geometry, _connected_extrusions=connected, **options)
         callback = options.get('cancellation_check')
         resolution = resolve_geometry_approximation(geometry, faces, policy=policy,
                                                     cancellation_check=callback)

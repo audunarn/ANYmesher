@@ -464,8 +464,9 @@ The input mesh must still use the prepared model's association namespace.
             if (element in mesh.tris) == (element in mesh.quads):
                 raise MeshError('source transfer mesh cell kind is ambiguous')
             nodes = tuple(mesh.tris[element] if element in mesh.tris else mesh.quads[element])
-            if len(nodes) != (3 if element in mesh.tris else 4):
-                raise MeshError('source transfer requires linear shell cells')
+            width = 3 if element in mesh.tris else 4
+            if mesh.order not in ("linear", "quadratic") or len(nodes) != width * (2 if mesh.order == "quadratic" else 1):
+                raise MeshError("source transfer shell connectivity disagrees with mesh order")
             key = (face, nodes)
             if key in actual:
                 raise MeshError('source transfer repeats a literal mesh cell')

@@ -11,6 +11,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from ._angle_policy import DEFAULT_MINIMUM_ANGLE, PREFERRED_MINIMUM_ANGLE
+
 from . import native_cpp as _native_cpp
 from .core import MeshCore, corner_edges
 from ._stage_cancellation import (check_stage as _check_cancellation,
@@ -35,13 +37,19 @@ __all__ = [
 
 @dataclass(frozen=True)
 class SurfaceMeshOptions:
+    @classmethod
+    def for_admission(cls, **overrides):
+        """Apply the general angle floor when no explicit minimum is set."""
+        overrides.setdefault("min_angle", DEFAULT_MINIMUM_ANGLE)
+        return cls(**overrides)
+
     recombine: bool = True
     order: str | int = "linear"
     target_size: float | None = None
     backend: str | NativeBoundary | None = "auto"
     min_scaled_jacobian: float = 0.20
     max_aspect_ratio: float = 4.0
-    min_angle: float = 30.0
+    min_angle: float = PREFERRED_MINIMUM_ANGLE
     max_angle: float = 150.0
     max_warpage: float = 0.10
     max_element_growth: float = 1.5
@@ -3402,6 +3410,8 @@ def mesh_planar_surface(
     _component_seed_registry: Any | None = None,
     _supplemental_metric_field: MetricFieldSpec | None = None,
     _preserve_spatial_refinement: bool = False,
+    _grade_imprint: bool = False,
+    _imprint_field=None,
     _boundary_is_seeded: bool = False,
     _polish_quality_candidates: bool = False,
     _protected_node_ids: Mapping[int, int] | None = None,
@@ -3538,6 +3548,13 @@ def mesh_planar_surface(
                 cancellation_check=cancellation_check,
                 statistics=lattice_statistics,
             )
+        if _grade_imprint:
+            from ._planar_imprint import grade_lattice
+            generated = grade_lattice(planar_outer, planar_holes, generated,
+                                      settings.target_size, settings.max_lattice_points,
+                                      cancellation_check, field=_imprint_field,
+                                      lift=_metric_to_physical)
+            lattice_statistics["imprint_interior_seeds"] = len(generated)
         if _protect_generated_seed_disks:
             if not _boundary_is_seeded or _protected_node_ids is None:
                 raise MeshError('protected free-seed clearance requires authoritative input rows')

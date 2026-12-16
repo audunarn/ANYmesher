@@ -7,7 +7,7 @@ import numpy as np
 
 from ..errors import MeshError
 from .domain import PlanarQuadDomain
-from .quality_gate import corner_metrics, quad_violation, triangle_violation
+from .quality_gate import corner_metrics, quad_metrics_violation, triangle_metrics_violation
 from .state import QuadMeshState
 from .validate import validate_planar_quad_result
 
@@ -220,11 +220,12 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
     def metrics(cid, changed=None):
         points = [changed[1] if changed is not None and node == changed[0] else positions[node]
                   for node in cells[cid]]
-        minimum, maximum, jacobian, aspect = corner_metrics(points)
+        values = corner_metrics(points)
+        minimum, maximum, jacobian, aspect = values
         if len(points) == 4:
-            reason = quad_violation(points)
+            reason = quad_metrics_violation(values)
         else:
-            reason = triangle_violation(points, t3_minimum_angle if t3_angle_action == "error" else 0.)
+            reason = triangle_metrics_violation(values, t3_minimum_angle if t3_angle_action == "error" else 0.)
         if reason is not None:
             return None
         lengths = [hypot(b[0]-a[0], b[1]-a[1])

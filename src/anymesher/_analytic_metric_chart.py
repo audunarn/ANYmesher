@@ -254,8 +254,10 @@ class AnalyticMetricChart:
             self.check('analytic physical quality complete')
         perimeters = []
         incidence = {}
-        for rows in (core.triangle_connectivity[core.triangle_active],
-                     core.quad_connectivity[core.quad_active]):
+        # Use the same corner lengths as the element quality evaluator.
+        # Compare neighbours on actual shared sides in either order.
+        for rows in (core.triangle_connectivity[core.triangle_active, :3],
+                     core.quad_connectivity[core.quad_active, :4]):
             for index, cell in enumerate(rows):
                 if self.check is not None and index % 256 == 0:
                     self.check('analytic physical growth incidence')

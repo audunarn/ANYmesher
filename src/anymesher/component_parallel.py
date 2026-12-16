@@ -515,6 +515,11 @@ def generate_hybrid_mesh_result_parallel(
     # executor refusal included — must see the same None vs explicit-empty
     # faces/members and the canonical beamNone->() semantics.
     options = _normalize_selections(dict(options, target_size=target_size))
+    from ._joint_coverage import guard_selected_owners
+    if guard_selected_owners(geometry, options.get("face_ids"), options):
+        return _serial(geometry, options, "persistent joints require a common station registry")
+    if options.get("element_policy") is not None or options.get("face_element_policies") is not None:
+        return _serial(geometry, options, "element policies require whole-selection admission")
     # Owner-issued field/transport receipts cannot cross a process boundary.
     resolution=options.get('geometry_approximation_resolution')
     active_local=getattr(resolution,'_field',None) is not None
