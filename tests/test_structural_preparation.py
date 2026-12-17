@@ -264,10 +264,7 @@ def test_preparation_can_be_explicitly_disabled() -> None:
     assert working.validate_topology() == ()
 
 
-@pytest.mark.parametrize("surface", ["ruled", "coons", "extruded"])
-def test_single_owned_tensor_preserves_source_partition(surface):
-    import anygeometry as owner
-    from anygeometry.local_field_transport import query_local_field_transport
+def _tensor_face(surface):
     from test_curved_native_qualification import _model_face
     from test_joint_triangle_owner_batches import analytic_chart
 
@@ -276,6 +273,15 @@ def test_single_owned_tensor_preserves_source_partition(surface):
         face = chart.face_id
     else:
         geometry, face, _ = _model_face(surface)
+    return geometry, face
+
+
+@pytest.mark.parametrize("surface", ["ruled", "coons", "extruded"])
+def test_single_owned_tensor_preserves_source_partition(surface):
+    import anygeometry as owner
+    from anygeometry.local_field_transport import query_local_field_transport
+
+    geometry, face = _tensor_face(surface)
     sheet = geometry.add_sheet([face])
     before = to_dict(geometry)
     working, report = prepare_structural_closure(geometry, face_ids=[face])
@@ -330,4 +336,27 @@ def test_temporary_tensor_sheet_propagates_owner_refusal(monkeypatch):
     monkeypatch.setattr(owner, "declare_prepared_sheet", refuse, raising=False)
     with pytest.raises(owner.GeometryError, match="prepared sheet refused"):
         prepare_structural_closure(geometry, face_ids=[face])
+    assert to_dict(geometry) == before
+
+
+@pytest.mark.parametrize("surface", ["ruled", "coons", "extruded"])
+def test_temporary_tensor_sheet_requires_current_source_partition(surface):
+    import anygeometry as owner
+    from anygeometry.local_field_transport import query_local_field_transport
+
+    geometry, face = _tensor_face(surface)
+    before = to_dict(geometry)
+    working, report = prepare_structural_closure(geometry, face_ids=[face])
+    assert working is not geometry and to_dict(geometry) == before
+    assert len(working.sheets) == 1 and report.temporary_sheet_ids == tuple(working.sheets)
+    regions = owner.query_material_surface_regions(
+        working, [face], expected_revision=working.revision, source_tensors=True
+    )
+    if hasattr(owner, "declare_prepared_sheet"):
+        assert len(query_local_field_transport(geometry, working, regions).footprints) == 1
+        working.add_point(9., 9., 9.)
+    # A legacy declaration has no source proof. A later edit invalidates
+    # the proof issued by a provider that supports prepared declarations.
+    with pytest.raises(owner.GeometryError):
+        query_local_field_transport(geometry, working, regions)
     assert to_dict(geometry) == before

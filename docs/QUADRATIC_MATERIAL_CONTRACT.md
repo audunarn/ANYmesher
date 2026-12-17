@@ -24,8 +24,8 @@ authenticate the original proof.
 | --- | --- |
 | Straight UV sides | [Direct and transferred Q8/T6](../tests/test_quadratic_material.py) and [plate assemblies](../tests/test_material_plate_assembly.py) passed, including the rotated and skewed fold fixtures. |
 | Partial loops | Ordinary cap and opening checks passed. Strict bounds for `EllipticArc` and `CylinderIntersectionCurve` remain unavailable on affected fixtures. |
-| Seam and web | The [circular seam](../tests/test_material_plate_rings.py) remains an expected refusal. Sector endpoint incidence is experimental and off by default. |
-| Preparation and transfer | Adding temporary sheets can invalidate source lineage. An incident planar Bézier trim can prevent local clearance certification. Identity maps alone confer no authority. |
+| Seam and web | The [circular seam](../tests/test_material_plate_rings.py) remains an expected refusal on `f2393043`. Both linear seam controls passed on candidate `aa536e6`. Quadratic seam support remains unverified. Sector endpoint incidence is experimental and off by default. |
+| Preparation and transfer | The [exact clone route](ARCHITECTURE.md) needs provider support to retain lineage across temporary sheet declarations. Shared trim clearance alone does not certify spatial contact between incident faces. Identity maps alone confer no authority. |
 | Split and reversed curves | The provider now handles retired split-arc controls and tracks authored reversal in memory. Reversal provenance is lost on document round-trip. |
 
 ## Owner contract
@@ -217,7 +217,7 @@ after index rebuild. Keep the current strict refusal until the source
 passes. This dependency applies to linear meshes too.
 
 For the separate saddle case, the exact upper rim intersects the unit
-cylinder with yÂ² + (z âˆ’ 2)Â² = 2.25 on the positive branch. At one third
+cylinder with y² + (z − 2)² = 2.25 on the positive branch. At one third
 of the first sector, ff37b48 bounded projection returned a distance of
 9.89e-10 despite a zero residual through Cylinder.local_uv and evaluate.
 A source-station projection that preserves exact incidence and the bounded
