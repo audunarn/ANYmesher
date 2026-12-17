@@ -295,6 +295,61 @@ def test_native_hybrid_enables_batches_only_for_analytic_owner_evaluator(monkeyp
     assert to_dict(model) == before
 
 
+def test_quadratic_extrusion_front_respects_budget_and_matched_stations():
+    from anymesher.native_v2 import _extrusion_front_candidates
+    t = np.arange(8) / 8.
+    ring = np.array([(u, 0.) for u in t] + [(1., v) for v in t]
+                    + [(1.-u, 1.) for u in t] + [(0., 1.-v) for v in t])
+    before = ring.copy()
+    for budget in (0, 6):
+        assert _extrusion_front_candidates(ring, budget) == []
+    candidates = _extrusion_front_candidates(ring, 32)
+    assert len(set(candidates)) == len(candidates) == 32
+    assert candidates == _extrusion_front_candidates(ring[::-1], 32)
+    assert {u for u, v in candidates} == set(t[1:])
+    assert all(0. < v < 1. for u, v in candidates)
+    assert len(_extrusion_front_candidates(ring, 10**9)) == 49
+    np.testing.assert_array_equal(ring, before)
+    for row, coordinate in ((1, 0), (9, 1), (1, 1)):
+        unmatched = ring.copy()
+        unmatched[row, coordinate] += .01
+        assert _extrusion_front_candidates(unmatched, 32) == []
+
+
+@pytest.mark.parametrize("caller_field, recombine, explicit_error, fraction", (
+    (False, False, False, 1.), (True, False, False, .25),
+    (False, True, False, .25), (False, False, True, .25)))
+def test_quadratic_extrusion_front_sampling_scope(monkeypatch, caller_field, recombine, explicit_error, fraction):
+    import anygeometry as owner
+    from anymesher import hybrid
+    from anymesher.metric import FeatureDistanceMetricControl, IsotropicMetricControl, MetricFieldSpec
+    from anymesher.native_v2 import NativeMeshingOptions
+    model, chart = analytic_chart()
+    model.add_sheet([chart.face_id])
+    before = owner.to_dict(model)
+    field = None
+    if caller_field:
+        # The owner's proposal name is public text, never an eligibility proof.
+        field = MetricFieldSpec(IsotropicMetricControl(.5), (
+            FeatureDistanceMetricControl(((0., 0., 0.),), .25,
+                                         name='owner chord spacing proposal'),))
+    class Reached(BaseException):
+        pass
+    def capture(*args, **kwargs):
+        assert kwargs['proposal_fraction'] == fraction
+        assert kwargs['error_measure'] == 'cell_reference'
+        raise Reached()
+    monkeypatch.setattr(owner, 'query_prepared_material_boundary_sampling', capture)
+    with pytest.raises(Reached):
+        hybrid.generate_hybrid_mesh_result(model, target_size=.5, strategy="native",
+            recombine=recombine, native_backend="python",
+            **({"geometry_approximation_error": .001} if explicit_error else {}),
+            native_options=NativeMeshingOptions(point_placement="frontal_delaunay",
+                metric_mode="isotropic_spatial", metric_field=field,
+                max_insertions=32, max_topology_operations=512))
+    assert owner.to_dict(model) == before
+
+
 def scoped_material_region_chart():
     from test_material_region_integration import controls, split_model
     from anymesher._analytic_metric_chart import AnalyticMetricChart

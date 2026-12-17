@@ -742,6 +742,20 @@ class MaterialRegionBinding:
         self.validate(cancellation_check)
         return proposed
 
+    def _quadratic_extrusion_front(self):
+        """One curved direction, with no trimmed seams or interior constraints."""
+        from anygeometry import BezierDirectrix, ExtrudedSurface
+        from anygeometry.nurbs import NurbsSurface
+        surface = self.geometry.faces[self.representative].surface
+        support = self.region.support
+        return (type(surface) is ExtrudedSurface
+                and type(surface.directrix) is BezierDirectrix
+                and len(surface.directrix.controls) == 3
+                and type(support) is NurbsSurface
+                and support.degree_u == 2 and support.degree_v == 1
+                and len(self.region.boundaries) == 1 and len(self.region.boundaries[0]) == 4
+                and not self.region.interior_constraints and not self.exact_stations)
+
     def prepare_curvilinear_seed(self, parameters_by_edge, cancellation_check=None, *, refine=True):
         """Get owner literal targets before allocating any new boundary nodes."""
         if not self.requires_curvilinear:
@@ -762,7 +776,11 @@ class MaterialRegionBinding:
                     parameters_by_edge[edge])) for edge in sorted(edges)),
                 expected_revision=self.geometry.revision, chord_error=error,
                 cancellation_check=cancellation_check,local_approximation=self._local_allocation(),
-                error_measure="cell_reference", proposal_fraction=.25)
+                # A quadratic extrusion has no curvature along its rulings.
+                # Propose the full chord allowance only for that family. The
+                # owner still certifies each actual chord and whole cell.
+                error_measure="cell_reference",
+                proposal_fraction=1. if self._curvilinear_state.get('extrusion_front') is True else .25)
             validate_prepared_material_boundary_sampling_binding(
                 self.geometry, self.collection, sampling, expected_revision=self.geometry.revision,
                 cancellation_check=cancellation_check)
@@ -872,6 +890,44 @@ class MaterialRegionBinding:
         if len(anchors) != 1:
             raise MeshError('NURBS metric chart lacks one certified regular anchor')
         return tuple(anchors[0])
+
+    def bilinear_seed_size(self, requested, cancellation_check=None):
+        """Propose a common boundary and interior spacing before stations freeze."""
+        import math
+        from anygeometry import CoonsSurface, RuledSurface
+        from anygeometry.nurbs import NurbsSurface
+
+        self._require_construction()
+        surface = self.geometry.faces[self.representative].surface
+        support = self.region.support
+        if (type(surface) not in (RuledSurface, CoonsSurface)
+                or type(support) is not NurbsSurface or support.weights is not None
+                or support.degree_u != 1 or support.degree_v != 1
+                or len(support.controls) != 2 or len(support.controls[0]) != 2
+                or self.region.interior_constraints or self._local_allocation() is None):
+            return requested
+        self.validate(cancellation_check)
+        (p00, p01), (p10, p11) = support.controls
+        # A planar trapezoid can have a nonzero mixed derivative too. Leave
+        # its existing sizing alone, testing coplanarity on the stored data.
+        a, b, c = (tuple(Fraction(x) - Fraction(y) for x, y in zip(point, p00))
+                   for point in (p10, p01, p11))
+        if not sum(a[i] * (b[i-2]*c[i-1] - b[i-1]*c[i-2]) for i in range(3)):
+            return requested
+        u = min(math.dist(p00, p10), math.dist(p01, p11))
+        v = min(math.dist(p00, p01), math.dist(p10, p11))
+        twist = math.hypot(*(z - x - y for x, y, z in zip(a, b, c)))
+        if not (u > 0 and v > 0 and twist > 0):
+            return requested
+        # Along a straight UV segment the midpoint discrepancy is exactly
+        # |S_uv| |du dv| / 4. Estimate the two parameter steps from the
+        # shorter sides. This is only a proposal for the unstructured fill.
+        # The owner still checks each literal cell against its own allowance.
+        error = self._local_error(self.geometry_approximation_error)
+        size = 2 * math.sqrt(error * u * v / twist)
+        self.validate(cancellation_check)
+        # Limit initial scale reduction to the native three-halving range.
+        return min(requested, max(requested / 8, size))
 
     def initial_curvature_size_zones(self, requested, cancellation_check=None):
         """Refine-only proposals; explicit scalar and all final proofs unchanged."""

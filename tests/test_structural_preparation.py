@@ -262,3 +262,72 @@ def test_preparation_can_be_explicitly_disabled() -> None:
     assert tuple(working.edges) == tuple(geometry.edges)
     assert tuple(working.faces) == tuple(geometry.faces)
     assert working.validate_topology() == ()
+
+
+@pytest.mark.parametrize("surface", ["ruled", "coons", "extruded"])
+def test_single_owned_tensor_preserves_source_partition(surface):
+    import anygeometry as owner
+    from anygeometry.local_field_transport import query_local_field_transport
+    from test_curved_native_qualification import _model_face
+    from test_joint_triangle_owner_batches import analytic_chart
+
+    if surface == "extruded":
+        geometry, chart = analytic_chart()
+        face = chart.face_id
+    else:
+        geometry, face, _ = _model_face(surface)
+    sheet = geometry.add_sheet([face])
+    before = to_dict(geometry)
+    working, report = prepare_structural_closure(geometry, face_ids=[face])
+    assert working is not geometry and to_dict(geometry) == before
+    assert report.temporary_sheet_ids == () and set(working.sheets) == {sheet}
+    regions = owner.query_material_surface_regions(
+        working, [face], expected_revision=working.revision, source_tensors=True
+    )
+    transport = query_local_field_transport(geometry, working, regions)
+    assert len(transport.footprints) == 1
+    working.add_point(9., 9., 9.)
+    with pytest.raises(owner.GeometryError):
+        query_local_field_transport(geometry, working, regions)
+    assert to_dict(geometry) == before
+
+
+@pytest.mark.parametrize("preowned", [False, True])
+def test_tensor_sheet_declaration_stays_on_detached_working_copy(preowned):
+    from test_curved_native_qualification import _model_face
+
+    geometry, face, _ = _model_face("ruled")
+    if preowned:
+        geometry.add_sheet([face])
+    before = to_dict(geometry)
+
+    def cancel(phase):
+        if phase == "structural preparation exact lineage":
+            raise RuntimeError("cancel tensor preparation")
+
+    with pytest.raises(RuntimeError, match="cancel tensor preparation"):
+        prepare_structural_closure(geometry, face_ids=[face], cancellation_check=cancel)
+    assert to_dict(geometry) == before
+    working, report = prepare_structural_closure(geometry, face_ids=[face])
+    assert len(working.sheets) == 1
+    assert report.temporary_sheet_ids == (() if preowned else tuple(working.sheets))
+    assert to_dict(geometry) == before
+
+
+def test_temporary_tensor_sheet_propagates_owner_refusal(monkeypatch):
+    import anygeometry as owner
+    from test_curved_native_qualification import _model_face
+
+    geometry, face, _ = _model_face("coons")
+    before = to_dict(geometry)
+
+    def refuse(working, faces, *, source, name):
+        assert source is geometry and working is not geometry
+        assert tuple(faces) == (face,) and not working.sheets
+        assert name == f"mesh closure for source face {face}"
+        raise owner.GeometryError("prepared sheet refused")
+
+    monkeypatch.setattr(owner, "declare_prepared_sheet", refuse, raising=False)
+    with pytest.raises(owner.GeometryError, match="prepared sheet refused"):
+        prepare_structural_closure(geometry, face_ids=[face])
+    assert to_dict(geometry) == before
