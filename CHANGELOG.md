@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The [Python API](docs/API.md) now exposes `GeometryMutationPolicy`,
+  `OverlapPolicy` and `QuadQualityRejected` from the package root. These are
+  the existing classes. Regional exports appear in `dir(anymesher)` and
+  still load on demand.
+- Quadratic material generation requests exact provider stations for both
+  corners and midsides. Switching station modes refreshes the chord receipt.
+  Linear sampling keeps its ordinary station contract.
+- Parameterized cylinder projections use the native support on a detached
+  evaluator. Ownership and orientation remain with the original model.
+- Qualification builds handle exited compiler processes during supervision.
+  Linux controller tests run in dedicated child interpreters.
+
 - Planar native faces: the parameter-chart fallback is skipped when it would subdivide the boundary, which could end
   in "mutable T3 topology lost splittable edges" (typically Plane vectors shorter than one), and its result is
   rejected if a boundary node is not a registered station; the physical-chart mesh is kept. Such requests can still

@@ -269,12 +269,32 @@ def test_shared_selector_preserves_explicit_controls_and_legacy_coons(explicit):
     model, _, _ = patch_model()
     if not explicit:
         model = GeometryModel()
-        p = model.add_points(((0,0,0),(.5,.1,0),(1,0,0)))
-        model.extrude((model.add_spline(p[0], p[1:-1], p[-1]),), (0,0,1))
+        # Straight implicit Coons sides stay on the legacy route.
+        from anygeometry.entities import OrientedEdge
+        points = model.add_points(((0,0,0),(1,0,0),(1,1,.125),(0,1,0)))
+        loop = tuple(OrientedEdge(model.add_line(points[i], points[(i+1)%4]), True)
+                     for i in range(4))
+        model.add_face_from_loop(loop, (0,1,2,3), surface=owner.CoonsSurface())
     policy, record = select_curvilinear_recovery_policy(model,
         requested_strategy='quad_first', order='linear', certification_mode='interactive',
         geometry_approximation_error=.01, explicit_controls=explicit)
     assert policy is None and record is None
+
+
+def test_shared_selector_recognizes_owner_tensor_on_implicit_spline_extrusion():
+    from anymesher.recovery import select_curvilinear_recovery_policy
+    model = GeometryModel()
+    p = model.add_points(((0,0,0),(.5,.1,0),(1,0,0)))
+    model.extrude((model.add_spline(p[0], p[1:-1], p[-1]),), (0,0,1))
+    face, = model.faces
+    before = to_dict(model)
+    assert owner.source_tensor_chart(model, face) is not None
+    policy, record = select_curvilinear_recovery_policy(model,
+        requested_strategy='quad_first', order='linear', certification_mode='interactive',
+        geometry_approximation_error=.01, explicit_controls=False)
+    assert policy is not None and not policy.allow_inspection
+    assert record['source_faces'] == record['nurbs_tensor_faces'] == [face]
+    assert to_dict(model) == before
 
 
 def test_existing_native_recipe_carries_exact_quality_policy_and_budgets():
@@ -357,6 +377,25 @@ def seeded_actual_nurbs_binding(*, flat=False):
                           'linear',owner_stations=targets)
     binding.prepare_curvilinear_chords(mesh,registry)
     return model, face, edges, binding, mesh, registry
+
+
+def test_station_mode_cannot_reuse_other_mode_chords(monkeypatch):
+    _, _, _, linear, mesh, registry = seeded_actual_nurbs_binding()
+    ordinary = linear._curvilinear_state['chords']
+    quadratic = replace(linear, exact_stations=True)
+    original = owner.query_prepared_material_boundary_chords
+    modes = []
+
+    def query(*args, **kwargs):
+        modes.append(kwargs.get('exact_stations', False))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, 'query_prepared_material_boundary_chords', query)
+    exact = quadratic.prepare_curvilinear_chords(mesh, registry)
+    assert exact is not ordinary
+    assert quadratic.prepare_curvilinear_chords(mesh, registry) is exact
+    assert linear.prepare_curvilinear_chords(mesh, registry) is not exact
+    assert modes == [True, False]
 
 
 def test_actual_owner_seed_allocates_literal_targets_and_canonical_uv():
@@ -515,13 +554,15 @@ def test_publication_candidate_map_cannot_launder_cells_outside_receipt(attack):
         binding.validate_curvilinear_publication(mesh)
 
 
-@pytest.mark.parametrize('attack', ['bound', 'owner', 'parent'])
+@pytest.mark.parametrize('attack', ['bound', 'owner', 'parent', 'stations'])
 def test_construction_authority_cannot_be_replaced_before_proof(attack):
     model, _face, _edges, binding, _mesh, _registry = seeded_actual_nurbs_binding()
     if attack == 'bound':
         object.__setattr__(binding, 'geometry_approximation_error', 1.)
     elif attack == 'owner':
         object.__setattr__(binding, 'geometry', model.clone(preserve_identity=True))
+    elif attack == 'stations':
+        object.__setattr__(binding, 'exact_stations', True)
     else:
         object.__setattr__(binding, 'authored_face', 900)
     with pytest.raises(MeshError, match='construction authority'):

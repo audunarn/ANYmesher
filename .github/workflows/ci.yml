@@ -39,7 +39,7 @@ jobs:
           repository: audunarn/ANYgeometry
           # Current consumer tests/builds require this owner API revision.
           # Numerical evidence corpus and its acceptance checks stay unchanged.
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - run: python -m pip install --no-deps -e .ecosystem/ANYgeometry
@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - run: python -m pip install --upgrade pip
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -131,6 +131,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          ANYMESHER_REQUIRE_NATIVE: "1"
           # Inherited by every S0 descendant; the report step kills what carries it.
           ANYMESHER_S0_OWNER: s0-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
         run: |
@@ -188,7 +189,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -220,7 +221,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -260,7 +261,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: pypa/cibuildwheel@v4.1.1
@@ -319,7 +320,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -346,6 +347,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          ANYMESHER_REQUIRE_NATIVE: "1"
           # Inherited by every S0 descendant; the report step kills what carries it.
           ANYMESHER_S0_OWNER: s0-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
         run: |
@@ -412,7 +414,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 33dfbaad89a76dd9e925fd6c628602213ce8c2b8
+          ref: f2393043b002828585429eee1c3fd61e081297e6
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: actions/setup-python@v5

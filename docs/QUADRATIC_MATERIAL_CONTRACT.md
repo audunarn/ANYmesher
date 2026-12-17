@@ -1,8 +1,84 @@
-# Quadratic material cell requirements
+# Quadratic material cells
 
-## R4 handoff for the geometry owner, 15 December 2026
+Use the [Python API](API.md) with `order="quadratic"` and the appropriate
+[surface policy](GENERAL_SURFACE_POLICIES.md). This contract covers the
+material-cell route. It does not certify every quadratic surface or beam.
 
-### Current request and interface decision
+## Provider integration as of 17 December 2026
+
+The [qualification run on fff8df0](https://github.com/audunarn/ANYmesher/actions/runs/49996215162)
+used ANYgeometry `f2393043`. The delivered owner API accepts
+`query_prepared_material_boundary_chords(..., exact_stations=True)`.
+ANYmesher requests it before allocating quadratic corners and again at
+promotion. Sampling determines the parameters. The exact chord query
+provides the once-rounded UV and XYZ rows. A cached receipt from a different
+station mode must be refreshed. Linear requests retain ordinary sampling.
+
+Each quadratic boundary side k has two ordered half-side references,
+`2*k` and `2*k+1`, with a common midside. Preserve the owner's
+`station_correspondence` in the issued proof. An empty correspondence
+is valid when the stations are representable. Source transfer must
+authenticate the original proof.
+
+| Area | Evidence and remaining limits |
+| --- | --- |
+| Straight UV sides | [Direct and transferred Q8/T6](../tests/test_quadratic_material.py) and [plate assemblies](../tests/test_material_plate_assembly.py) passed, including the rotated and skewed fold fixtures. |
+| Partial loops | Ordinary cap and opening checks passed. Strict bounds for `EllipticArc` and `CylinderIntersectionCurve` remain unavailable on affected fixtures. |
+| Seam and web | The [circular seam](../tests/test_material_plate_rings.py) remains an expected refusal. Sector endpoint incidence is experimental and off by default. |
+| Preparation and transfer | Adding temporary sheets can invalidate source lineage. An incident planar Bézier trim can prevent local clearance certification. Identity maps alone confer no authority. |
+| Split and reversed curves | The provider now handles retired split-arc controls and tracks authored reversal in memory. Reversal provenance is lost on document round-trip. |
+
+## Owner contract
+
+1. Distinguish T6 and Q8 from T3 and Q4. Require canonical corner-first ordering with one distinct shared midside per side. Inversion of a neighbor's orientation must reverse the endpoint order and preserve the midside ID.
+2. Report source parameters for boundary midsides. Bind a quadratic side to the complete ordered source interval including its midpoint station and incident owners. Keep trim-loop orientation, periodic branch and material-region identity. Include both half intervals when checking boundary coverage.
+3. Certify the actual quadratic reference map and physical approximation over the whole element. Account for the cross terms in serendipity Q8 and the quadratic triangle basis. Preserve the local approximation field, source binding and existing error ceiling. Point sampling and chord-only triangle decompositions are insufficient.
+4. Reject folded maps, missing or repeated stations, inconsistent shared node rows, stale or mutated certificates and ambiguous periodic representatives. Retain cancellation and owner evidence through publication and two-model transport.
+
+## ANYmesher integration status
+
+The native and tensor generators supply corner topology and source UV.
+The owner samples each half of every boundary side and the registry
+shares its midpoint across incident faces. Interior midsides are evaluated
+on the owner surface at the mean of the two corner UVs. For a straight
+diagonal UV trim, unconstrained seed fractions are rounded to a binary
+grid before owner sampling to reduce independent rounding of the two UV
+coordinates. User divisions and owner-issued rows are never rounded by
+this step. Exact collinearity and monotone side checks remain with the owner.
+
+The mesher validates the physical mapping, then submits the complete
+corner-first cells with interleaved boundary references. A single face
+is promoted after its read-only corner evaluation and inside the retry
+snapshot. A recognized resolution request can restore the registry and
+rebuild the face. Multiple regions complete their common corner registry
+before promotion. Whole-component retry on a late multi-region refusal
+remains open. The preliminary corner mesh no longer needs a linear
+approximation proof. The final owner proof is mandatory.
+
+The final quality core keeps one row per element. Angle, aspect, warp
+and neighbor growth use the corner polygon. The physical mapping test,
+owner proof and publication checks use all six or eight nodes. The new
+source-transfer code follows the interleaved half-side index when
+checking station identities. Tests cover direct and cloned geometry,
+post-publication tampering, cancellation and mixed policies on separate
+regions. The original transfer failure in the historical section below concerns an earlier candidate.
+
+The provider currently signals support by shipping its quadratic evaluator
+module. This enables an attempt only. Older providers refuse quadratic
+material requests. A public capability flag would remove the packaging
+dependency. This route requires straight sides in UV. Curved
+trim certificates, arbitrary connected material traces and full
+multi-chart qualification remain open.
+
+## Historical evidence
+
+The dated requests and reproducers below describe earlier provider revisions.
+Use the current integration section above for the active behavior. The old
+requests, failures and proposed priorities are retained for traceability.
+
+### R4 handoff for the geometry owner, 15 December 2026
+
+### Original request and interface decision
 
 **Please take only item 1 as the next new design task.** Continue the existing review and suite gates separately. Items 2–7 are in priority order for later planning.
 
@@ -94,55 +170,13 @@ opposite edge uses, both polynomial orders and distinct source and
 prepared models. Check for consistent station identities at each
 endpoint and midside, and preserve refusal of conflicting IDs.
 
-## Integration boundary
+### Earlier integration boundary
 
 ANYgeometry ff37b48 and bdfb23b both require three or four literal node IDs per material cell in `src/anygeometry/source_cell_complex.py`, function `certify_source_cells`. This is a restriction on finite element connectivity. A quadratic NURBS support can already have linear elements. A linear geometry receipt does not cover six-node or eight-node connectivity.
 
 ANYmesher passes full UV, XYZ, node IDs and boundary intervals to the owner from `MaterialRegionBinding.certify_curvilinear_published` in `src/anymesher/_material_region_binding.py`. Publication requires a fresh owner check on those literal rows. Serialization, a geometry clone and a higher-order promotion cannot inherit an old binding.
 
-## Owner contract
-
-1. Distinguish T6 and Q8 from T3 and Q4. Require canonical corner-first ordering with one distinct shared midside per side. Inversion of a neighbor's orientation must reverse the endpoint order and preserve the midside ID.
-2. Report source parameters for boundary midsides. Bind a quadratic side to the complete ordered source interval including its midpoint station and incident owners. Keep trim-loop orientation, periodic branch and material-region identity. Include both half intervals when checking boundary coverage.
-3. Certify the actual quadratic reference map and physical approximation over the whole element. Account for the cross terms in serendipity Q8 and the quadratic triangle basis. Preserve the local approximation field, source binding and existing error ceiling. Point sampling and chord-only triangle decompositions are insufficient.
-4. Reject folded maps, missing or repeated stations, inconsistent shared node rows, stale or mutated certificates and ambiguous periodic representatives. Retain cancellation and owner evidence through publication and two-model transport.
-
-## ANYmesher integration status
-
-The native and tensor generators supply corner topology and source UV.
-The owner samples each half of every boundary side and the registry
-shares its midpoint across incident faces. Interior midsides are evaluated
-on the owner surface at the mean of the two corner UVs. For a straight
-diagonal UV trim, unconstrained seed fractions are rounded to a binary
-grid before owner sampling to reduce independent rounding of the two UV
-coordinates. User divisions and owner-issued rows are never rounded by
-this step. Exact collinearity and monotone side checks remain with the owner.
-
-The mesher validates the physical mapping, then submits the complete
-corner-first cells with interleaved boundary references. A single face
-is promoted after its read-only corner evaluation and inside the retry
-snapshot. A recognized resolution request can restore the registry and
-rebuild the face. Multiple regions complete their common corner registry
-before promotion. Whole-component retry on a late multi-region refusal
-remains open. The preliminary corner mesh no longer needs a linear
-approximation proof. The final owner proof is mandatory.
-
-The final quality core keeps one row per element. Angle, aspect, warp
-and neighbor growth use the corner polygon. The physical mapping test,
-owner proof and publication checks use all six or eight nodes. The new
-source-transfer code follows the interleaved half-side index when
-checking station identities. Tests cover direct and cloned geometry,
-post-publication tampering, cancellation and mixed policies on separate
-regions. The first transfer failure above describes the earlier candidate.
-
-The provider currently signals support by shipping its quadratic evaluator
-module. This enables an attempt only. Older providers refuse quadratic
-material requests. A public capability flag would remove the packaging
-dependency. The candidate still requires straight sides in UV. Curved
-trim certificates, arbitrary connected material traces and full
-multi-chart qualification remain open.
-
-## Separate R4 dependency for webs on sector boundaries
+### Separate R4 dependency for webs on sector boundaries
 
 The centered-web case in `tests/test_planar_imprint.py` places a radius-one
 eight-sector cylinder along Z, an X = 0 web, and a square plate at Z = 0
@@ -167,7 +201,7 @@ shared web stations and no quality warnings. A refusal check provides no
 evidence of mesh generation on that provider.
 
 
-## Exact cut edges and strict spatial bounds
+### Exact cut edges and strict spatial bounds
 
 The independently authored cylinder in `tests/test_oblique_strip.py`
 has eight sectors of radius one along Z. The lower plane is z = 0.25y
@@ -200,7 +234,7 @@ this partial material loop with a complete source certificate. Interior
 corners and final interior midsides in ANYmesher use the owner's bounded
 face projections. Support evaluation alone cannot certify material.
 
-### Connected saddle reproduction
+#### Connected saddle reproduction
 
 Use `_oblique_shell(saddle=True)` from `tests/test_oblique_strip.py`. Apply
 `plan_intersections(m, tuple(m.faces), policy="connect")` to the eight
@@ -215,7 +249,7 @@ every shared endpoint and midside on both incident owners. The single
 sector works on both providers. Its success does not certify the closed
 assembly.
 
-## R4 material membership for an interior pipe cutout
+### R4 material membership for an interior pipe cutout
 
 Use _pierced() from tests/test_nonplanar_openings.py. Its hole has four
 CylinderIntersectionCurve intervals, with left_square and right_square
@@ -242,7 +276,7 @@ ordered upper and lower branches in the owner regression. Single-sector
 generation succeeds on this model. The mixed-family, two-owner beam
 expectations are in tests/test_nonplanar_mixed.py.
 
-## Rounded axial slots with straight flanks
+### Rounded axial slots with straight flanks
 
 In tests/test_graded_slots.py, use _slots(LONG) and _slots(PAIR). Each
 slot joins straight generators to two CylinderIntersectionCurve caps
@@ -255,7 +289,7 @@ paired slots and the reversed edge intervals in the membership proof.
 Linear shells with boundary beams already mesh on both revisions.
 Quadratic shell generation for these slots succeeds locally on ff37b48.
 
-## Strict audit after splitting an arc
+### Strict audit after splitting an arc
 
 Use `_split_joint("trimmed")` in `tests/test_split_surface_joint.py`.
 The original high rim is split at source parameter 0.55. In the fixture

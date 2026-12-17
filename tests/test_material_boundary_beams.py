@@ -121,7 +121,8 @@ def test_midpoint_alone_does_not_prove_a_straight_beam():
     assert not _affine_source(edge, None)
 
 
-def test_member_preparation_respects_owner_audit():
+@pytest.mark.parametrize("preparation", [None, False], ids=["automatic", "disabled"])
+def test_member_preparation_respects_owner_audit(preparation):
     from anygeometry import OrientedEdge
     from anymesher.hybrid import prepare_structural_closure
 
@@ -129,16 +130,27 @@ def test_member_preparation_respects_owner_audit():
     edge = m.faces[face].loop[0].edge
     member = m.add_member((OrientedEdge(edge, False),), part_id=next(iter(m.parts)))
     before = to_dict(m)
-    prepared, _ = prepare_structural_closure(m, face_ids=[face], beam_edges=[edge], options=None)
-    issues = prepared.strict_audit().issues
+    prepared, _ = prepare_structural_closure(
+        m, face_ids=[face], beam_edges=[edge], options=preparation)
+    audit = prepared.strict_audit()
+    issues = audit.issues
     options = dict(target_size=.3, native_backend="python", geometry_approximation_error=.04,
                    order="linear", member_ids=[member], element_policy="all-quad",
-                   certification_mode="strict")
+                   certification_mode="strict", structural_preparation=preparation)
     if issues:
-        assert all(issue.code.value == "unclassified_candidate" for issue in issues)
-        with pytest.raises(MeshError, match=f"strict geometry certification found {len(issues)} issue"):
+        with pytest.raises(MeshError) as caught:
             generate_hybrid_mesh_result(m, **options)
+        assert str(caught.value) == f"strict geometry certification found {len(issues)} issue(s)"
+        assert preparation is None
+        for issue in issues:
+            if issue.code.value == "attachment_inconsistent":
+                assert issue.classification == "boundary"
+                assert {("member", member), ("face", face), ("edge", edge)} <= {
+                    (entity.kind, entity.id) for entity in issue.entities}
+            else:
+                assert issue.code.value == "unclassified_candidate"
     else:
+        assert audit.certifiable
         assert generate_hybrid_mesh_result(m, **options).certifiable
     assert before == to_dict(m)
 

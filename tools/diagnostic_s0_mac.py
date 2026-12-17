@@ -6,6 +6,7 @@ Only the declared Mac wheel extension/libraries augment exact Git source copies.
 from __future__ import annotations
 import argparse
 import ast
+from contextlib import contextmanager
 import hashlib
 import importlib
 import json
@@ -134,25 +135,49 @@ def supervise(command,cwd,env,out,*,work_seconds=100.,total_seconds=110.):
     if not 0<work_seconds<total_seconds<=110:raise ValueError('invalid deadline')
     out=Path(out);out.mkdir();start=time.monotonic();identities={};actions=[];errors=[];reason='launch_error';child=None
     group_check=dict(state='not_launched')
+    @contextmanager
+    def inspect_pid(pid,created):
+        try:
+            yield
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied as error:
+            # Darwin may deny inspection during exit. Require independent
+            # confirmation for this PID; live or unknown state is a failure.
+            if error.pid!=pid:raise
+            try:
+                current=psutil.Process(pid)
+                if current.create_time()!=created:raise RuntimeError('owned PID reused')
+                if current.status()==psutil.STATUS_ZOMBIE:return
+            except psutil.NoSuchProcess:
+                return
+            raise
     def discover():
         if child is None:return
         # Only retained root/descendant lineage. Never enumerate system PIDs,
         # even to filter by session or executable name.
         for pid,(created,argv) in list(identities.items()):
-            try:
+            descendants=()
+            with inspect_pid(pid,created):
                 proc=psutil.Process(pid)
                 if proc.create_time()!=created:raise RuntimeError('owned PID reused')
-                for descendant in proc.children(recursive=True):
-                    identities.setdefault(descendant.pid,(descendant.create_time(),descendant.cmdline()))
-            except psutil.NoSuchProcess:pass
+                descendants=proc.children(recursive=True)
+            # An exiting sibling must not truncate discovery of this batch.
+            for descendant in descendants:
+                try:birth=descendant.create_time()
+                except psutil.NoSuchProcess:continue
+                if descendant.pid in identities:
+                    if identities[descendant.pid][0]!=birth:raise RuntimeError('owned PID reused')
+                    continue
+                with inspect_pid(descendant.pid,birth):
+                    identities[descendant.pid]=(birth,descendant.cmdline())
     def live():
         result=[]
         for pid,(created,argv) in identities.items():
-            try:
+            with inspect_pid(pid,created):
                 proc=psutil.Process(pid)
                 if proc.create_time()!=created:raise RuntimeError('owned PID reused')
                 if proc.is_running() and proc.status()!=psutil.STATUS_ZOMBIE:result.append(proc)
-            except psutil.NoSuchProcess:pass
         return result
     with (out/'stdout.txt').open('wb') as stdout,(out/'stderr.txt').open('wb') as stderr:
         try:

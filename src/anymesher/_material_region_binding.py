@@ -187,7 +187,7 @@ def material_read_scope(binding, options):
         return
     record = dict(state=state,binding=binding,binding_dict=object.__getattribute__(binding,'__dict__'),
         binding_identity=tuple((name,getattr(binding,name)) for name in
-            ('geometry','collection','region','authored_face','geometry_approximation_error')),
+            ('geometry','collection','region','authored_face','geometry_approximation_error','exact_stations')),
         construction=construction,curvilinear=binding.requires_curvilinear,face=binding.representative,
         support_type=type(binding.region.support),
         thread=get_ident(),runtime=runtime,view=None,charts={},validating=False)
@@ -595,6 +595,7 @@ class MaterialRegionBinding:
     authored_face: int
     geometry_approximation_error: float | None = None
     _curvilinear_state: dict = field(default_factory=dict, compare=False, repr=False)
+    exact_stations: bool = False
 
     def __post_init__(self):
         entry = _CURVILINEAR_BINDING_IDENTITIES.get(id(self))
@@ -613,7 +614,8 @@ class MaterialRegionBinding:
         _CURVILINEAR_BINDING_IDENTITIES[key] = (ref(self, cleanup), self.geometry,
             self.collection, self.region, (type(self.authored_face), self.authored_face),
             (type(self.geometry_approximation_error), self.geometry_approximation_error),
-            chart_definition_fingerprint(self.collection), chart_definition_fingerprint(self.region))
+            chart_definition_fingerprint(self.collection), chart_definition_fingerprint(self.region),
+            self.exact_stations)
 
     def _require_construction(self):
         """Candidate caches cannot replace the original owner or error limit."""
@@ -630,7 +632,8 @@ class MaterialRegionBinding:
                 or (type(self.authored_face), self.authored_face) != entry[4]
                 or (type(self.geometry_approximation_error), self.geometry_approximation_error) != entry[5]
                 or chart_definition_fingerprint(self.collection) != entry[6]
-                or chart_definition_fingerprint(self.region) != entry[7]):
+                or chart_definition_fingerprint(self.region) != entry[7]
+                or self.exact_stations is not entry[8]):
             raise MeshError('NURBS material binding changed from its construction authority')
 
     @property
@@ -668,16 +671,31 @@ class MaterialRegionBinding:
         result = self._curvilinear_state.get('chords')
         bound = (() if result is None else tuple(
             (int(item.edge.id), *item.parameter_range) for item in result.intervals))
-        if result is None or bound != intervals or result.chord_error != error or result.local_field_fingerprint != expected_field:
+        # The owner validates the literal receipt but does not encode the
+        # station mode. Sampling issues ordinary chords even for T6/Q8 seeds.
+        exact = result is not None and result is self._curvilinear_state.get('exact_chords')
+        if (result is None or exact != self.exact_stations or bound != intervals
+                or result.chord_error != error or result.local_field_fingerprint != expected_field):
+            # T6/Q8 certification compares the once-rounded rational stations.
+            # Keep the original call signature for linear-only providers.
+            station_options = {"exact_stations": True} if self.exact_stations else {}
             result = query_prepared_material_boundary_chords(
                 self.geometry, self.collection,
                 tuple((self.geometry.handle('edge', edge), lo, hi) for edge, lo, hi in intervals),
                 expected_revision=self.geometry.revision, chord_error=error,
-                cancellation_check=cancellation_check, local_approximation=self._local_allocation())
+                cancellation_check=cancellation_check, local_approximation=self._local_allocation(),
+                **station_options)
         validate_prepared_material_boundary_chords_binding(
             self.geometry, self.collection, result, expected_revision=self.geometry.revision,
             cancellation_check=cancellation_check)
         return result
+
+    def _cache_curvilinear_chords(self, result):
+        self._curvilinear_state['chords'] = result
+        if self.exact_stations:
+            self._curvilinear_state['exact_chords'] = result
+        else:
+            self._curvilinear_state.pop('exact_chords', None)
 
     def _uses_pair_boundary_sampling(self):
         """Exact-family proposal hint; owner queries still qualify every input."""
@@ -763,7 +781,7 @@ class MaterialRegionBinding:
                 previous = edge.setdefault(float(parameter), tuple(xyz))
                 if previous != tuple(xyz):
                     raise MeshError('owner source station has conflicting literal targets')
-        self._curvilinear_state['chords'] = result
+        self._cache_curvilinear_chords(result)
         return targets
 
     def prepare_curvilinear_chords(self, mesh, registry, cancellation_check=None):
@@ -787,7 +805,7 @@ class MaterialRegionBinding:
             intervals.extend((edge, a, b) for a, b in zip(parameters[:-1], parameters[1:]))
         intervals = tuple(intervals)
         result = self._query_curvilinear_chords(intervals, cancellation_check)
-        self._curvilinear_state['chords'] = result
+        self._cache_curvilinear_chords(result)
         receipts = self.boundary_intervals(mesh, registry, cancellation_check)
         actual_intervals = tuple(sorted({(row.source_edge, *sorted(row.parameters)) for row in receipts}))
         if actual_intervals != intervals:
@@ -1847,7 +1865,7 @@ class MaterialRegionBinding:
 def prepare_material_regions(geometry, native_faces, source_to_final_faces, *,
                              order, native_options, supplied_seeding=False,
                              edge_overrides=(), cancellation_check=None,
-                             geometry_approximation_error=None):
+                             geometry_approximation_error=None, quadratic_material=False):
     """Select unions only when publication has one exact authored owner."""
     geometry_approximation_error = checked_geometry_approximation_error(geometry_approximation_error)
     if order != "linear" or native_options.point_placement != "frontal_delaunay" or supplied_seeding:
@@ -1901,6 +1919,7 @@ def prepare_material_regions(geometry, native_faces, source_to_final_faces, *,
             raise MeshError("coalesced material region attachments require a qualified consumer")
         scoped = MaterialSurfaceRegions(replace(collection.source, charts=region.sources), (region,))
         binding = MaterialRegionBinding(geometry, scoped, region, next(iter(next(iter(owners)))),
+                                        exact_stations=quadratic_material,
                                         geometry_approximation_error=geometry_approximation_error if nurbs else None)
         if allocation is not None:
             key=id(binding)

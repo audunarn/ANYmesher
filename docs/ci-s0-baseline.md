@@ -4,10 +4,14 @@
 the same CI runtime. The first run uses a frozen old source: ANYgeometry and ANYmesh at the refs in
 `tests/_s0_baseline_contract.py::REFS`. The second run uses the current source. The tests in
 `tests/test_qf_nurbs_s0_characterisation.py` and `tests/test_worker_isolation.py` then compare the current
-bytes with that sealed baseline. Before it meshes anything, the script proves that the native build inputs
-(`BUILD_FILES` in `tools/diagnostic_s0_mac.py`) are byte-identical at the frozen mesher ref and at `HEAD`. It
-also checks that `pyproject.toml` differs only by the listed exceptions (including the move to
-Python 3.14 only: `requires-python` and the retired 3.11-3.13 classifiers).
+bytes with that sealed baseline. The cold run uses the original mesher
+`aa19c0fa6b796a0d7cb1793a87840f52899dfa24` and geometry `f645523`. When the candidate
+loads an extension, the producer compiles the original Git archive with that interpreter and
+the original setup.py, in a separate build directory. It verifies the archived inputs after
+compilation, hashes the resulting extension and checks the loaded binary in the cold child.
+Full CI requires the compiled candidate and original on every S0 leg. Local source-only candidates exercise the original source-only route. The producer verifies the
+candidate compiler inputs against its checkout and binds the installed candidate package,
+wheel loader and native payload to the warm comparison.
 
 ## Result handling (owner decision 2026-11-25)
 
@@ -26,6 +30,11 @@ leg:
 - With `UNAVAILABLE` set, the S0 byte comparisons are skipped with that reason and every other test runs. A
   partial binding, or a required but unavailable baseline, still fails.
 - The evidence upload has `continue-on-error`.
+
+The build supervisor requires exit zero, an empty owned process tree and no supervision errors.
+On Windows it can also accept its verified termination of the MSVC compiler's adjacent VCTIP
+telemetry helper after compiler exit. It verifies the registered PID, creation time and exact
+command for every such termination. The cold mesh child still requires normal completion.
 
 Containment is best effort against our own producer (owner decision 2026-11-25). The reporter finds S0
 processes by the inherited `ANYMESHER_S0_OWNER` token, by S0 markers on the command line and by descendants,
@@ -61,31 +70,8 @@ library code, such as this one, is compared with the local whole-suite run of `m
 The full matrix runs only on `workflow_dispatch`, the weekly schedule and release tags. Pull requests run the
 smoke jobs only. Dispatch the workflow on the PR branch to see the S0 result and the Linux/macOS legs.
 
-## Updating the frozen reference with a build-file change
+## Reference ownership
 
-A reviewed change to any file in `BUILD_FILES` (for example `setup.py`, `MANIFEST.in`, `_native.cpp`, the
-native headers, `native.py` or `native_cpp.py`) makes the compiler proof fail until the frozen reference moves.
-Move it in the same pull request:
-
-1. Commit the build-file change. Call that commit X. Later commits in the PR must not touch `BUILD_FILES`, or
-   X has to be moved again.
-2. In a following commit, set the frozen mesher ref of the full CI to X wherever it is pinned:
-   - `tests/_s0_baseline_contract.py`: `REFS['mesher']`
-   - `.github/workflows/ci.yml`: both `.s0-old-mesher` checkouts (`pytest` and `wheel-full-linux`)
-   - `tests/test_mesh_caller_ci_contract.py`: `OLD_MESHER_REF`
-3. Move the `pyproject.toml` proof together with the ref. `compiler_proof` in `tools/ci_s0_baseline.py`
-   hard-codes the old/new runtime dependencies and the two dev additions as differences between the frozen ref
-   and `HEAD`. Rewrite those assertions to the differences between X and `HEAD`, which are none when X is the
-   build-file commit itself. Update any test that pins them in the same commit.
-4. If the old ANYgeometry ref cannot run with X, move it the same way. That means `REFS['geometry']`, both
-   `.s0-old-geometry` checkouts in `ci.yml`, and `OLD_GEOMETRY_REF` in `tests/test_mesh_caller_ci_contract.py`.
-5. Do not move the manual Mac diagnostic as part of this. `.github/workflows/s0-mac-diagnostic.yml` and
-   `tools/diagnostic_s0_mac.py` (`REFS` `old_g` / `current_g` / `old_m` / `current_m`) pin a reviewed set of
-   old and current sources plus one wheel artifact run. Its four refs and the artifact provenance move only
-   together, when that diagnostic is rebased against matching source and wheel evidence.
-6. Dispatch the full workflow on the PR branch. State the S0 outcome of every leg in the PR before merging.
-   With a normal merge commit, X stays reachable from `main`.
-
-A build-file change merged without these steps leaves S0 reported as failing on every leg until a later PR
-moves the reference. Status at the time of writing: the frozen mesher ref `aa19c0f` predates the
-`native_cpp.py` changes up to `210e56a`, so S0 reports a compiler-proof failure on `main`.
+The six historical cases and frozen commits remain fixed across candidate compiler changes.
+The full CI retains the archive identity, build-process evidence, separate extension hashes,
+six raw face outputs and warm-runtime binding. The manual Mac diagnostic has its own refs.

@@ -1,18 +1,19 @@
 # ANYmesher
 
-Structured meshing for shell and beam finite-element models described by
-[ANYgeometry](https://github.com/audunarn/ANYgeometry): edge seeding and local
-refinement, a built-in mapped (transfinite Coons) mesher, mapped-face
-decomposition, optional Gmsh meshing, geometry-to-mesh associations, quality
-metrics, a tkinter mesher and a command-line interface.
+Generate shell and beam meshes for [ANYgeometry](https://github.com/audunarn/ANYgeometry)
+models. Choose automatic, mapped or native meshing, set face-level element
+policies and inspect quality and geometry associations before publication.
+
+[Python API and runnable example](docs/API.md) · [Surface policies](docs/GENERAL_SURFACE_POLICIES.md) ·
+[Quality targets](docs/QUALITY_TARGETS.md) · [Testing](docs/TESTING.md)
 
 This source tree requires Python 3.14 or later (earlier published releases keep
 their own requirements).
 Install the released package with `python -m pip install ANYmesher`. For local
 development, use the editable setup below.
 
-The repository is `ANYmesh`, but `anymesh` was already taken on PyPI, so the
-distribution is **`ANYmesher`** and the import package is **`anymesher`**.
+The repository and Python distribution are named **ANYmesher**. Import
+`anymesher` in Python. Use the distribution name when installing with pip.
 
 Candidate volume-mesh contracts and the headless
 [controlled Tet4 → ANYsolid P1/P2 example](examples/solid_volume_controlled.py)
@@ -48,6 +49,7 @@ Anything less regular goes through the shared geometry model:
 
 ```python
 import anygeometry as ag
+import anymesher as am
 
 model = ag.GeometryModel()
 points = model.add_points([(0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0)])
@@ -135,7 +137,7 @@ that field is left empty instead of filled with something plausible.
 Planar boundaries may contain ANYgeometry straight lines, circular arcs or
 Bezier splines; Gmsh receives each as its corresponding exact curve primitive.
 
-### Hybrid strategy: Automatic, Mapped, or Native
+### Hybrid strategies
 
 `generate_hybrid_mesh_result` is the production shell/beam route. The
 `strategy` argument is explicit and is independent of the lower-level
@@ -146,6 +148,7 @@ triangulator selector:
 | `"auto"` | Use mapped blocks where qualified; use native faces for the remainder. With `structured_options`, try the global structured plan first and use the recorded native fallback only when its actual mesh fails `quality_v2`. |
 | `"mapped"` | Require every selected face to become a qualified mapped block. Any unsupported partition or quality violation blocks the mesh. |
 | `"native"` | Require the unstructured face route. It cannot be combined with `structured_options`. |
+| `"smart_mapped"` | Request the uniform-size SmartMapped route. It rejects precomputed seeding, refinements, edge overrides, mixed quad face selection and structured options. |
 
 ```python
 result = am.generate_hybrid_mesh_result(
@@ -254,7 +257,7 @@ depends on this package — so the arrow cannot point back. The JSON in
 `anymesher.serialize` is the mesh container written out as itself, not an
 interchange format.
 
-## License
+## Additional surface controls
 
 ### Opt-in native-v2 planar meshing
 
@@ -279,12 +282,16 @@ mesh = generate_mesh(
 Metric specifications are strict serializable data. Runtime callbacks are
 explicitly experimental and cannot be serialized or passed through automation.
 
-### Experimental: quad-first meshing
+### Quad-first meshing
 
-An experimental, opt-in quad-first route builds quad-dominant shells on
-selected faces. It was added in 0.5.1; its output, options and diagnostics may
-still change. `quad_options=None` (the default) keeps every existing
-route byte-identical.
+For a model-wide policy or per-face overrides, start with
+[`element_policy="quad-first"`](docs/API.md#generate-and-inspect-a-surface).
+A face can fall back to triangles. Choose `"all-quad"` when triangles would
+invalidate the request. The [policy guide](docs/GENERAL_SURFACE_POLICIES.md)
+explains which options can be combined.
+
+For direct control of the experimental front, supply `QuadMeshingOptions`.
+This lower-level interface and its diagnostics may change.
 
 ```python
 from anymesher import QuadMeshingOptions, generate_hybrid_mesh_result
@@ -299,24 +306,24 @@ result = generate_hybrid_mesh_result(
 mesh = result.mesh  # Q4 plus qualified residual T3
 ```
 
-Supported faces are planar faces (including holes and concavity), owner-certified
-cylinders, analytic cones, and ruled/Coons surfaces, with linear or Q8/T6
-output and straight B3 members. Residual triangles are expected wherever
-the layout cannot pair them. By default, published elements must pass fixed
-shape gates (Q4 corners within 20-160 degrees, residual triangles no thinner
-than 15 degrees); a violation raises `QuadQualityRejected`. A quad-first
-caller can set `quad_t3_minimum_angle=15.0` and
-`quad_t3_angle_action="warning"` to publish positive-area thin residual
-triangles instead. Per-face validation reports the measured minimum angle,
-warning count and up to 20 cell IDs; `mesh.hybrid_diagnostics["t3_angle_rule"]`
-records the total. Such a mesh is marked non-certifiable when warnings occur,
-and strict certification refuses warning-only mode. The Q4 gates, topology,
-positive-area checks and qualified-S3 admission remain hard. Two optional
-helper executables (an integer
-min-cost-flow count planner and a TinyAD local optimizer) are not shipped in
-wheels; build them from a source checkout with
-`python tools/build_quad_workers.py`. Without them those stages report
-`UNAVAILABLE_SKIPPED` in `mesh.hybrid_diagnostics` and meshing continues.
+The route handles planar holes and concavities. Curved faces require a
+qualified chart and the applicable owner proofs. Passing ordinary quality
+checks alone does not establish strict certification. See the
+[material contract and open limits](docs/QUADRATIC_MATERIAL_CONTRACT.md).
+
+The default Q4 corner limits are 15–160 degrees, with independent scaled
+Jacobian and aspect checks. Residual triangles have a 15-degree floor.
+With `quad_t3_angle_action="warning"`, positive-area residual triangles
+below the requested floor can be reported in
+`mesh.hybrid_diagnostics["t3_angle_rule"]`. A miss makes the result
+non-certifiable. Strict mode rejects warning-only requests. See the
+[quality rules](docs/QUALITY_TARGETS.md) for the 30-degree improvement target.
+
+The optional min-cost-flow planner and TinyAD optimizer are built with
+`python tools/build_quad_workers.py` from source. Wheels omit the executables.
+Missing optional stages report `UNAVAILABLE_SKIPPED` in the diagnostics.
+
+## License
 
 Starting with version 0.4.0, ANYmesher source code is licensed under the
 Mozilla Public License 2.0. See `LICENSE` for the full terms and `NOTICE` for
@@ -337,7 +344,7 @@ converts at the widget.
 
 ```powershell
 python -m pip install --no-deps -e C:\Github\ANYgeometry
-python -m pip install -e "C:\Github\ANYmesh[dev,gmsh]"
+python -m pip install -e "C:\Github\ANYmesher[dev,gmsh]"
 python tools/run_dev_smoke.py
 ```
 

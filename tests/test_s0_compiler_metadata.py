@@ -1,6 +1,8 @@
-"""Pure compiler-proof contracts; no S0 fixture, mesh or native execution."""
+"""Regression checks for independent candidate and frozen build identities."""
+import importlib.machinery
 import importlib.util
 from pathlib import Path
+import sysconfig
 
 import pytest
 
@@ -11,115 +13,140 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 
-OLD = '''[build-system]
-requires = ["setuptools>=77", "wheel"]
-build-backend = "setuptools.build_meta"
-[project]
-name = "ANYmesher"
-version = "0.5.1"
-requires-python = ">=3.11"
-classifiers = [
-  "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
-  "Programming Language :: Python :: 3.14",
-]
-dependencies = ["numpy>=1.26", "ANYgeometry[planar]>=0.4.5,<0.5"]
-[project.optional-dependencies]
-dev = ["build>=1.2", "pytest>=8", "twine>=5"]
-'''
-CURRENT = OLD.replace('>=0.4.5,<0.5', '>=0.4.7,<0.5').replace(
-    '"build>=1.2",', '"build>=1.2", "setuptools>=77.0.3", "wheel",').replace(
-    'requires-python = ">=3.11"', 'requires-python = ">=3.14"')
-for minor in ('11', '12', '13'):
-    CURRENT = CURRENT.replace('  "Programming Language :: Python :: 3.' + minor + '",\n', '')
-
-
-def inputs(monkeypatch, tmp_path, *, current=CURRENT, historical=OLD,
-           git_change=False, working_change=False):
-    old = tmp_path / 'old'
-    current_repo = tmp_path / 'current'
-    blobs = {name: b'compiler bytes\n' for name in tool.BUILD_FILES}
-    blobs['setup.py'] = b'from pathlib import Path\nfrom setuptools import setup\n'
-    for name, body in blobs.items():
-        path = current_repo / name
+@pytest.mark.parametrize('changed', (*tool.BUILD_FILES, 'pyproject.toml'))
+def test_candidate_compiler_inputs_must_match_its_own_commit(monkeypatch, tmp_path, changed):
+    monkeypatch.setattr(tool, 'git_bytes', lambda repo, operation, ref: b'committed\n')
+    for name in (*tool.BUILD_FILES, 'pyproject.toml'):
+        path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(body.replace(b'\n', b'\r\n'))
-    (current_repo / 'pyproject.toml').write_text(current, encoding='utf-8')
-    changed = tool.BUILD_FILES[-1]
-    if working_change:
-        with (current_repo / changed).open('ab') as stream:
-            stream.write(b'working mutation')
-
-    def git_bytes(repo, operation, key):
-        assert operation == 'show'
-        ref, name = key.split(':', 1)
-        assert ref == (tool.contract.REFS['mesher'] if repo == old else 'HEAD')
-        if name == 'pyproject.toml':
-            assert repo == old
-            return historical.encode()
-        body = blobs[name]
-        return body + b'git mutation' if git_change and repo == current_repo and name == changed else body
-
-    monkeypatch.setattr(tool, 'git_bytes', git_bytes)
-    return old, current_repo
+        path.write_bytes(b'committed\r\n')
+    proof = tool.compiler_proof(tmp_path)
+    assert set(proof['candidate_inputs']) == {*tool.BUILD_FILES, 'pyproject.toml'}
+    (tmp_path / changed).write_bytes(b'changed')
+    with pytest.raises(AssertionError, match='working compiler input changed'):
+        tool.compiler_proof(tmp_path)
 
 
-def test_exact_adopted_metadata_and_crlf_working_inputs_are_allowed(monkeypatch, tmp_path):
-    proof = tool.compiler_proof(*inputs(monkeypatch, tmp_path))
-    assert proof['exceptions']['dev_addition'] == 'setuptools>=77.0.3'
-    assert proof['exceptions']['dev_wheel_addition'] == 'wheel'
-    assert proof['exceptions']['runtime_dependencies'] == [
-        ['numpy>=1.26', 'ANYgeometry[planar]>=0.4.5,<0.5'],
-        ['numpy>=1.26', 'ANYgeometry[planar]>=0.4.7,<0.5']]
-    assert set(proof['exact_git_blobs']) == set(tool.BUILD_FILES)
-    assert proof['remaining_parsed_build_version_config_equal'] is True
+@pytest.mark.parametrize('fault', ['unbuilt', 'input_changed', 'failed', 'preexisting', 'none'])
+def test_frozen_builder_requires_fresh_artifact_and_immutable_sources(tmp_path, monkeypatch, fault):
+    root = tmp_path / 'original'
+    package = root / 'src/anymesher'
+    package.mkdir(parents=True)
+    source = package / '_native.cpp'
+    source.write_bytes(b'original')
+    monkeypatch.setattr(tool.contract, 'FROZEN_INPUTS', {'src/anymesher/_native.cpp': tool.contract.file_hash(source)})
+    name = '_native' + sysconfig.get_config_var('EXT_SUFFIX')
+    if fault == 'preexisting':
+        (package / name).write_bytes(b'candidate binary')
+
+    def supervise(command, cwd, env, out):
+        assert cwd == root and command[1:5] == ['-I', '-B', 'setup.py', 'build_ext']
+        assert env['ANYMESHER_REQUIRE_NATIVE'] == '1'
+        directory = Path(command[-1]) / 'anymesher'
+        directory.mkdir(parents=True)
+        if fault != 'unbuilt':
+            (directory / name).write_bytes(b'compiled original')
+        if fault == 'input_changed':
+            source.write_bytes(b'changed')
+        return dict(status='completed', exit_code=int(fault == 'failed'), cleanup_verified=True,
+                    remaining_owned=[], errors=[])
+
+    monkeypatch.setattr(tool, 'supervise', supervise)
+    if fault == 'none':
+        result = tool.prepare_frozen_extension(root, tmp_path, True)
+        assert result['extension'] == {name: tool.contract.file_hash(package / name)}
+    else:
+        with pytest.raises(AssertionError):
+            tool.prepare_frozen_extension(root, tmp_path, True)
 
 
-@pytest.mark.parametrize('replacement', ['', '"wheel", "wheel",', '"wheel>=0.47",', '"Wheel",'])
-def test_missing_duplicate_versioned_or_case_changed_wheel_is_refused(monkeypatch, tmp_path, replacement):
-    current = CURRENT.replace('"setuptools>=77.0.3", "wheel",',
-                              '"setuptools>=77.0.3", ' + replacement)
-    with pytest.raises(AssertionError):
-        tool.compiler_proof(*inputs(monkeypatch, tmp_path, current=current))
+def test_source_only_mode_uses_pristine_original_without_build(tmp_path, monkeypatch):
+    root = tmp_path / 'original'
+    (root / 'src/anymesher').mkdir(parents=True)
+    monkeypatch.setattr(tool.contract, 'FROZEN_INPUTS', {})
+    assert tool.prepare_frozen_extension(root, tmp_path, False)['extension'] == {}
 
+@pytest.mark.parametrize('fault', ['clean', 'unrelated', 'other_directory', 'pid_reuse', 'argv_changed',
+                                   'errors', 'still_running', 'nonzero', 'empty_actions'])
+def test_only_contained_msvc_telemetry_is_a_successful_build(monkeypatch, tmp_path, fault):
+    monkeypatch.setattr(tool.sys, 'platform', 'win32')
+    compiler = tmp_path / 'msvc/cl.exe'
+    helper = compiler.parent / 'VCTIP.exe'
+    if fault == 'unrelated':
+        helper = helper.with_name('other.exe')
+    if fault == 'other_directory':
+        helper = tmp_path / 'elsewhere/VCTIP.exe'
+    argv = [str(helper)]
+    action = dict(actual=argv, expected=argv if fault != 'argv_changed' else ['other'],
+                  created=10, pid=9)
+    terminal = dict(status='descendants_after_root_exit', cleanup_verified=fault != 'still_running',
+                    remaining_owned=[], errors=['error'] if fault == 'errors' else [],
+                    exit_code=int(fault == 'nonzero'), termination_checks=[] if fault == 'empty_actions' else [action],
+                    identities={'3': dict(command=[str(compiler)], created=8),
+                                '9': dict(command=argv, created=11 if fault == 'pid_reuse' else 10)})
+    assert tool.contract.completed_build(terminal) == (fault == 'clean')
 
-@pytest.mark.parametrize('replacement', ['', '"setuptools>=77.0.3", "setuptools>=77.0.3",',
-                                          '"setuptools>=78",'])
-def test_original_exact_setuptools_exception_is_preserved(monkeypatch, tmp_path, replacement):
-    with pytest.raises(AssertionError):
-        tool.compiler_proof(*inputs(monkeypatch, tmp_path,
-            current=CURRENT.replace('"setuptools>=77.0.3",', replacement)))
-
-
-@pytest.mark.parametrize('current', [
-    CURRENT + '\n[tool.unknown]\nvalue = true\n',
-    CURRENT.replace('version = "0.5.1"', 'version = "0.5.2"'),
-    CURRENT.replace('requires = ["setuptools>=77", "wheel"]',
-                    'requires = ["setuptools>=78", "wheel"]'),
-    CURRENT.replace('"numpy>=1.26", "ANYgeometry', '"numpy>=1.26", "scipy>=1.13", "ANYgeometry'),
-    CURRENT.replace('ANYgeometry[planar]>=0.4.7,<0.5', 'ANYgeometry[planar]>=0.4.6,<0.5'),
-    CURRENT.replace('"build>=1.2",', '"build>=1.2", "ruff",'),
-    CURRENT.replace('requires-python = ">=3.14"', 'requires-python = ">=3.13"'),
-    CURRENT.replace('  "Programming Language :: Python :: 3.14",\n', ''),
+@pytest.mark.parametrize('race', [
+    'retained', 'children_zombie', 'children_live', 'argv_zombie', 'argv_gone',
+    'argv_live', 'argv_unknown', 'reused', 'changed_before_kill',
 ])
-def test_unknown_config_version_build_runtime_or_dev_changes_are_refused(monkeypatch, tmp_path, current):
-    with pytest.raises(AssertionError):
-        tool.compiler_proof(*inputs(monkeypatch, tmp_path, current=current))
+def test_supervisor_compiler_exit_races(monkeypatch, tmp_path, race):
+    from unittest.mock import Mock
+    import diagnostic_s0_mac as diagnostic
+    psutil = pytest.importorskip('psutil')
 
+    def process(pid):
+        proc = Mock(pid=pid)
+        proc.create_time.return_value = pid * 10
+        proc.cmdline.return_value = ['clang', str(pid)]
+        proc.children.return_value = []
+        proc.is_running.return_value = True
+        proc.status.return_value = psutil.STATUS_ZOMBIE
+        return proc
 
-def test_wheel_must_be_a_current_addition_not_a_changed_old_baseline(monkeypatch, tmp_path):
-    old = OLD.replace('"build>=1.2",', '"build>=1.2", "wheel",')
-    with pytest.raises(AssertionError):
-        tool.compiler_proof(*inputs(monkeypatch, tmp_path, historical=old))
+    root, compiler, sibling = map(process, (1, 2, 3))
+    processes = {p.pid: p for p in (root, compiler, sibling)}
+    root.children.return_value = [compiler, sibling]
+    root.is_running.return_value = False
+    denied = psutil.AccessDenied(compiler.pid)
+    if race.startswith('argv_'):
+        compiler.cmdline.side_effect = denied
+    if race.startswith('children_'):
+        compiler.children.side_effect = denied
+    if race.endswith('_live'):
+        compiler.status.return_value = psutil.STATUS_RUNNING
+    if race == 'argv_unknown':
+        compiler.status.side_effect = denied
+    if race == 'argv_gone':
+        compiler.status.side_effect = psutil.NoSuchProcess(compiler.pid)
+    if race == 'reused':
+        replacement = process(compiler.pid)
+        replacement.create_time.return_value += 1
+        root.children.side_effect = [[compiler, sibling], [replacement], [replacement]]
+    if race == 'changed_before_kill':
+        compiler.status.return_value = psutil.STATUS_RUNNING
+        compiler.cmdline.side_effect = [['clang'], ['other']]
 
-
-@pytest.mark.parametrize('git_change,working_change,message', [
-    (True, False, 'native compiler/adapter Git blob changed'),
-    (False, True, 'working compiler input changed'),
-])
-def test_compiler_git_and_working_mutations_still_refuse(monkeypatch, tmp_path, git_change, working_change, message):
-    with pytest.raises(AssertionError, match=message):
-        tool.compiler_proof(*inputs(monkeypatch, tmp_path,
-            git_change=git_change, working_change=working_change))
+    child = Mock(pid=root.pid, returncode=0)
+    child.poll.side_effect = [None, 0]
+    monkeypatch.setattr(psutil, 'Process', processes.__getitem__)
+    monkeypatch.setattr(diagnostic.subprocess, 'Popen', Mock(return_value=child))
+    group = Mock(return_value=dict(state='absent'))
+    monkeypatch.setattr(diagnostic, 'owned_group_state', group)
+    result = tool.supervise(['build'], tmp_path, {}, tmp_path / 'build-process')
+    compiler.kill.assert_not_called()
+    if race in ('argv_live', 'argv_unknown', 'children_live'):
+        assert any('AccessDenied' in error for error in result['errors'])
+    elif race == 'reused':
+        assert any('owned PID reused' in error for error in result['errors'])
+    elif race == 'changed_before_kill':
+        assert result['termination_checks'][0]['actual'] == ['other']
+        assert any('commandline changed' in error for error in result['errors'])
+    else:
+        assert result['errors'] == [] and result['status'] == 'completed'
+        assert result['cleanup_verified'] and '3' in result['identities']
+        assert ('2' in result['identities']) == (not race.startswith('argv_'))
+        group.assert_called_once_with(root.pid)
+        if race in ('retained', 'children_zombie'):
+            compiler.cmdline.assert_called_once_with()
+            compiler.children.assert_called()

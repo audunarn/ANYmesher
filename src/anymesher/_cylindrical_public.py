@@ -47,6 +47,7 @@ def prepare_bindings(geometry, native_faces, native_options, cancellation_check=
     if not activated:
         return {}
     bindings = {}
+    first_support_view = None
     while remaining:
         component = set()
         pending = [min(remaining)]
@@ -100,6 +101,13 @@ def prepare_bindings(geometry, native_faces, native_options, cancellation_check=
                 geometry, selected, cancellation_check=cancellation_check,
                 support_frame_parameterizations=support_frame_parameterizations,
             )
+            # Keep one projection copy across all admitted components.
+            for _, chart in binding.charts:
+                if chart.support_view is not None:
+                    if first_support_view is None:
+                        first_support_view = chart.support_view
+                    else:
+                        chart.support_view.share_projection_with(first_support_view)
         elif len(selected)==1:
             binding=prepare_cylindrical_patch(geometry,selected,cancellation_check=cancellation_check)
         else:
