@@ -1,6 +1,6 @@
 # Surface element policies
 
-Use the hybrid result API for a model default and optional source-face overrides.
+Use the [hybrid result API](API.md#generate-and-inspect-a-surface) for a model default and optional source-face overrides.
 Leaving both arguments unset preserves legacy route selection. Supplying only
 overrides selects `quad-first` as the default for the other selected faces.
 
@@ -134,7 +134,7 @@ still apply if a tensor was declined. Explicit quad worker options retain their
 existing method lock. Arbitrary multichart
 decomposition and all-quad construction for every feasible topology remain open.
 See [quadratic material integration requirements](QUADRATIC_MATERIAL_CONTRACT.md)
-for the candidate T6/Q8 route, provider requirements and transfer limits.
+for the T6/Q8 route, provider requirements and transfer limits.
 
 The advancing front requires a recovery split to advance one of its own two
 children. Accepting a neighboring retile alone can add nodes without resolving
@@ -928,8 +928,8 @@ in force. See the [perforated strip](../tests/test_perforated_strip.py).
 Free quadratic parameters on affine pcurves use a binary step with
 40 to 46 fractional bits. The choice reserves space for a half-step
 under the actual affine slope. A proposed chain that would lose a
-station through rounding is left untouched. This cannot guarantee a
-representable literal float for every exact rational coordinate. An
-owner refusal still prevents publication. In particular, qualification
-on an earlier development snapshot is not transferable to a provider
-requiring exact membership of every quadratic station in its source box.
+station through rounding is left untouched. The owner supplies
+the exact rational station correspondence and rounds the published UV and
+XYZ coordinates once. The mesher requests this mode for quadratic corners
+as well as midsides. A station, receipt or whole-cell refusal still stops
+publication. Linear requests keep the ordinary sampling path.

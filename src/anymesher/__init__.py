@@ -1,8 +1,10 @@
-"""Structured meshing for shell and beam models described by ANYgeometry.
+"""Surface and beam meshing for models described by ANYgeometry.
 
-The package owns seeding and refinement, mapped-face preparation, a mapped
-(transfinite Coons) mesher, direct mesh primitives and an optional Gmsh backend.
-What it produces is a neutral mesh -- nodes, quadrilaterals, triangles, beams,
+Use generate_mesh for backend selection or generate_hybrid_mesh_result for
+element policies, source associations and certification diagnostics. The
+public import index and runnable example live in docs/API.md.
+
+A neutral mesh contains nodes, quadrilaterals, triangles, beams,
 coupling records, and the association back to the ANYgeometry entities that made
 them. Historical geometry imports below are exact owner aliases during migration.
 
@@ -113,6 +115,7 @@ from .prepared_current_associations import (
     query_prepared_current_component_associations,
     validate_prepared_current_component_associations,
 )
+from .structural_pipeline import GeometryMutationPolicy, OverlapPolicy
 from .preparation import (
     StructuralPreparationOptions,
     StructuralPreparationReport,
@@ -143,7 +146,7 @@ from .metric import (
     pullback_metric,
 )
 from .native_v2 import ComponentSeedRegistry, MutableT3Topology, NativeMeshingOptions
-from .quad import QUAD_MESHING_OPTIONS_SCHEMA, QuadMeshingOptions
+from .quad import QUAD_MESHING_OPTIONS_SCHEMA, QuadMeshingOptions, QuadQualityRejected
 from .primitives import (
     PANEL_EDGE_IDS,
     PANEL_FACE_ID,
@@ -219,6 +222,12 @@ from .automation import (
     MeshCommandBatch,
     MeshPlan,
 )
+from .approximation_policy import (
+    GeometryApproximationPolicy,
+    GeometryApproximationResolution,
+    resolve_geometry_approximation,
+    validate_geometry_approximation_binding,
+)
 
 __version__ = "0.5.1"
 
@@ -265,6 +274,7 @@ __all__ = [
     "MutableT3Topology",
     "ComponentSeedRegistry",
     "QuadMeshingOptions",
+    "QuadQualityRejected",
     "PREPARED_CURRENT_ASSOCIATIONS_SCHEMA",
     "PREPARED_CURRENT_ASSOCIATIONS_CREATED_UV_SCHEMA",
     "PreparedCurrentAssociationReceipt",
@@ -310,6 +320,8 @@ __all__ = [
     "StructuredLayoutReport",
     "StructuredMeshingOptions",
     "StructuredShellGrid",
+    "GeometryMutationPolicy",
+    "OverlapPolicy",
     "StructuralPreparationOptions",
     "StructuralPreparationReport",
     "Vertex",
@@ -398,34 +410,38 @@ __all__ = [
     "BoundaryOrientationResult",
     "generate_displacement_boundary_mesh_result",
     "orient_displacement_boundary",
+    "GeometryApproximationPolicy",
+    "GeometryApproximationResolution",
+    "resolve_geometry_approximation",
+    "validate_geometry_approximation_binding",
 ]
 
-from .approximation_policy import (GeometryApproximationPolicy, GeometryApproximationResolution,
-    resolve_geometry_approximation, validate_geometry_approximation_binding)
-__all__ += ["GeometryApproximationPolicy", "GeometryApproximationResolution",
-    "resolve_geometry_approximation", "validate_geometry_approximation_binding"]
+# Keep regional editing optional at import time. Discovery and resolution
+# share the same inventory so a lazy public name cannot silently disappear.
+_LAZY_EXPORTS = {
+    "CrossRevisionAuthority": "regional_update",
+    "OwnerBaselineReceipt": "regional_update",
+    "RegionalAssembly": "regional_update",
+    "RegionalQualityLimits": "regional_update",
+    "STRUCTURED_QUALITY_COUNT_FIELDS": "regional_update",
+    "assemble_regional_replacement": "regional_update",
+    "remap_mesh_ids": "regional_update",
+    "remap_source_mesh_ids": "regional_source_numbering",
+    "remesh_mapped_region": "regional_mapped",
+    "remesh_region": "regional_patch",
+    "validate_numbered_source_mesh": "regional_source_numbering",
+}
+__all__ += sorted(_LAZY_EXPORTS)
 
-_REGIONAL_UPDATE_EXPORTS = frozenset({
-    "RegionalAssembly", "RegionalQualityLimits",
-    "CrossRevisionAuthority", "OwnerBaselineReceipt", "STRUCTURED_QUALITY_COUNT_FIELDS",
-    "assemble_regional_replacement", "remap_mesh_ids",
-})
-__all__ += sorted(_REGIONAL_UPDATE_EXPORTS | {"remesh_mapped_region", "remesh_region", "remap_source_mesh_ids", "validate_numbered_source_mesh"})
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(_LAZY_EXPORTS))
 
 
 def __getattr__(name: str):
-    if name in {"remap_source_mesh_ids", "validate_numbered_source_mesh"}:
-        from . import regional_source_numbering
-        return getattr(regional_source_numbering, name)
-    # Lazy: importing the package does not load the regional-update module.
-    if name in _REGIONAL_UPDATE_EXPORTS:
-        from . import regional_update
+    from importlib import import_module
 
-        return getattr(regional_update, name)
-    if name == "remesh_mapped_region":
-        from .regional_mapped import remesh_mapped_region
-        return remesh_mapped_region
-    if name == "remesh_region":
-        from .regional_patch import remesh_region
-        return remesh_region
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(f".{module}", __name__), name)
