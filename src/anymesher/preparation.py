@@ -931,6 +931,7 @@ def prepare_structural_closure(
     owned=(not policy.declare_missing_owners or (
         all(geometry._face_structural_uses.get(face) for face in source_faces)
         and all(geometry.members_using_edge(edge) for edge in source_edges)))
+    declare_sheet = None
     new_native_preparation_epoch = False
     planning_clone_decline = None
     if reuse_working_copy and no_automatic and owned:
@@ -953,7 +954,25 @@ def prepare_structural_closure(
             and bool(source_faces) and all(
                 type(face.surface) is NurbsSurface and face.parameterization is None
                 for face in geometry.faces.values()))
-        if literal_nurbs_face_job:
+        # One authored tensor has no intersection pairs. A topology clone
+        # loses its source route. Only the owner can preserve that route
+        # across a temporary declaration on an exact clone.
+        import anygeometry
+        from ._material_region_binding import polynomial_tensor_chart
+        exact_tensor = False
+        if (not reuse_working_copy and not source_edges and not geometry.members
+                and len(source_faces) == 1 and len(geometry.faces) == 1):
+            face_id = source_faces[0]
+            has_sheet = bool(geometry._face_structural_uses.get(face_id))
+            if not has_sheet and policy.declare_missing_owners:
+                declare_sheet = getattr(anygeometry, "declare_prepared_sheet", None)
+            exact_tensor = ((has_sheet or declare_sheet is not None)
+                            and polynomial_tensor_chart(geometry, face_id) is not None)
+            if not exact_tensor:
+                declare_sheet = None
+        if exact_tensor:
+            working = anygeometry.clone_prepared_geometry(geometry)
+        elif literal_nurbs_face_job:
             # Loaded/current material cells are the immediate authored source
             # of this detached attempt. Only the owner can issue its new epoch
             # and source correspondence; historical replacement IDs grant none.
@@ -987,12 +1006,12 @@ def prepare_structural_closure(
         for face_id in source_faces:
             descendants = _resolved(working, "face", face_id)
             if not any(face_sheet_membership.get(item, ()) for item in descendants):
-                temporary_sheets.append(
-                    working.add_sheet(
-                        descendants,
-                        name=f"mesh closure for source face {face_id}",
-                    )
-                )
+                name = f"mesh closure for source face {face_id}"
+                if declare_sheet is None:
+                    sheet = working.add_sheet(descendants, name=name)
+                else:
+                    sheet = declare_sheet(working, descendants, source=geometry, name=name)
+                temporary_sheets.append(sheet)
         face_sheet_membership = _face_sheet_membership(working)
         for edge_id in source_edges:
             descendants = _resolved(working, "edge", edge_id)

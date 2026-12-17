@@ -8318,6 +8318,30 @@ def generate_hybrid_mesh_result(
         if curvilinear_bindings and native_options.point_placement == 'frontal_delaunay'
         and native_options.metric_mode == 'isotropic_spatial'
         and native_options.experimental_metric_provider is None else None)
+    if (len(curvilinear_bindings) == len(faces) == 1 and not mapped_faces and not beams
+            and strategy is MeshingStrategy.NATIVE and _nurbs_tensor is None
+            and default_native_controls and order == "linear" and recombine
+            and not supplied_seeding and not final_overrides and not requested_refinements
+            and size_field.is_uniform and structured_report is None):
+        # A straight edge can still border a twisted patch. Interior-only
+        # retries cannot shorten those edges once the owner freezes stations.
+        proposed = curvilinear_bindings[0].bilinear_seed_size(size_field.target_size, cancellation_check)
+        if proposed < size_field.target_size:
+            size_field = SizeField(geometry, proposed, active_faces=faces)
+            seeding = solve(size_field=size_field, unstructured_face_ids=released)
+            mesh.seeding = seeding
+    if (len(curvilinear_bindings) == len(faces) == 1 and not mapped_faces and not beams
+            and strategy is MeshingStrategy.NATIVE and _nurbs_tensor is None
+            and order == "linear" and not recombine and not supplied_seeding
+            and not final_overrides and not requested_refinements
+            and size_field.is_uniform and structured_report is None
+            and material_gradation is not None and native_options.metric_field is None
+            and min(native_options.max_insertions, native_options.max_topology_operations) > 0):
+        binding = curvilinear_bindings[0]
+        if binding._local_allocation() is not None and binding._quadratic_extrusion_front():
+            # This attempt alone can use the matched ruling proposal, both
+            # when sampling the boundary and later in the frontal queue.
+            binding._curvilinear_state['extrusion_front'] = True
     material_seed = seeding
     policy_material = (_policy_front == "prepared" and not mapped_faces
                        and set(native_faces) == {b.representative for b in curvilinear_bindings}

@@ -1328,6 +1328,46 @@ def _physical_growth_frontier(cells, xyz, limit, cancellation_check=None):
     return frontier
 
 
+def _extrusion_front_candidates(points, budget):
+    """Redistribute a limited insertion budget across matched extrusion rulings.
+
+    This is a proposal pool only. Every point still needs a live frontal
+    queue entry, metric clearance, CDT admission and final owner proofs.
+    """
+    if budget < 1 or len(points) > 512 or len(points) < 8:
+        return []
+    low, high = points.min(axis=0), points.max(axis=0)
+    if not np.all(high > low):
+        return []
+    u, v = points.T
+    along = (v == low[1]) | (v == high[1])
+    across = (u == low[0]) | (u == high[0])
+    if not np.all(along | across):
+        return []
+    columns = np.sort(u[v == low[1]])
+    levels = np.sort(v[u == low[0]])
+    if (not np.array_equal(columns, np.sort(u[v == high[1]]))
+            or not np.array_equal(levels, np.sort(v[u == high[0]]))
+            or np.any(np.diff(columns) <= 0.) or np.any(np.diff(levels) <= 0.)):
+        return []
+    n = len(columns) - 2
+    if n < 1 or budget < n:
+        return []
+    # Never propose a denser net than the protected side stations.
+    # Bound the nearest-point search and leave larger fronts unchanged.
+    count = min(budget, n * (len(levels) - 2))
+    if count < n or count > 256:
+        return []
+    rows, extra = divmod(count, n)
+    result = []
+    for i, x in enumerate(columns[1:-1]):
+        # Grade toward the two protected side chains first.
+        more = i < (extra + 1) // 2 or n - 1 - i < extra // 2
+        for y in np.linspace(low[1], high[1], rows + 2 + int(more))[1:-1]:
+            result.append((x, y))
+    return result
+
+
 def frontal_delaunay_refine(
     triangulation: PlanarTriangulation,
     options: NativeMeshingOptions,
@@ -1562,6 +1602,15 @@ def frontal_delaunay_refine(
     from ._t3_local_validation import enable_local_validation
     enable_local_validation(topology, cancellation_check=cancellation_check)
 
+    columns = []
+    if (owner_metric_encroachment and guard_proposals and _split_proposal is None
+            and not triangulation.hole_loops
+            and len(triangulation.points) == len(triangulation.outer_loop)
+            and metric_spec is not None):
+        binding = metric_to_physical.__self__.region_binding
+        if binding is not None and binding._curvilinear_state.get('extrusion_front') is True:
+            columns = _extrusion_front_candidates(
+                triangulation.points, min(options.max_insertions, options.max_topology_operations))
     while insertions + reserved_node_reuses < options.max_insertions and operations < options.max_topology_operations:
         if cancellation_check is not None and operations % options.cancellation_interval == 0:
             cancellation_check("native-v2 frontal queue")
@@ -1761,6 +1810,12 @@ def frontal_delaunay_refine(
             if circumcentre is not None:
                 proposals = ([circumcentre,*proposals] if growth_only else [*proposals,circumcentre])
             near_duplicate_metric = np.mean(local_tensors, axis=0)
+            if columns and proposals:
+                # Try the closest unused ruling station in the same local
+                # metric as the front. Keep ordinary proposals on refusal.
+                delta = np.asarray(columns) - proposals[0]
+                distances = np.einsum('ij,ij->i', delta @ near_duplicate_metric, delta)
+                proposals.insert(0, np.asarray(columns.pop(int(np.argmin(distances)))))
             for candidate in proposals:
                 key = tuple(np.rint(candidate / max(target_size * 1.0e-8, 1.0e-14)).astype(np.int64))
                 if key in rejected:
