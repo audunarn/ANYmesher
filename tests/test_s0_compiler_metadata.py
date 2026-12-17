@@ -85,3 +85,68 @@ def test_only_contained_msvc_telemetry_is_a_successful_build(monkeypatch, tmp_pa
                     identities={'3': dict(command=[str(compiler)], created=8),
                                 '9': dict(command=argv, created=11 if fault == 'pid_reuse' else 10)})
     assert tool.contract.completed_build(terminal) == (fault == 'clean')
+
+@pytest.mark.parametrize('race', [
+    'retained', 'children_zombie', 'children_live', 'argv_zombie', 'argv_gone',
+    'argv_live', 'argv_unknown', 'reused', 'changed_before_kill',
+])
+def test_supervisor_compiler_exit_races(monkeypatch, tmp_path, race):
+    from unittest.mock import Mock
+    import diagnostic_s0_mac as diagnostic
+    psutil = pytest.importorskip('psutil')
+
+    def process(pid):
+        proc = Mock(pid=pid)
+        proc.create_time.return_value = pid * 10
+        proc.cmdline.return_value = ['clang', str(pid)]
+        proc.children.return_value = []
+        proc.is_running.return_value = True
+        proc.status.return_value = psutil.STATUS_ZOMBIE
+        return proc
+
+    root, compiler, sibling = map(process, (1, 2, 3))
+    processes = {p.pid: p for p in (root, compiler, sibling)}
+    root.children.return_value = [compiler, sibling]
+    root.is_running.return_value = False
+    denied = psutil.AccessDenied(compiler.pid)
+    if race.startswith('argv_'):
+        compiler.cmdline.side_effect = denied
+    if race.startswith('children_'):
+        compiler.children.side_effect = denied
+    if race.endswith('_live'):
+        compiler.status.return_value = psutil.STATUS_RUNNING
+    if race == 'argv_unknown':
+        compiler.status.side_effect = denied
+    if race == 'argv_gone':
+        compiler.status.side_effect = psutil.NoSuchProcess(compiler.pid)
+    if race == 'reused':
+        replacement = process(compiler.pid)
+        replacement.create_time.return_value += 1
+        root.children.side_effect = [[compiler, sibling], [replacement], [replacement]]
+    if race == 'changed_before_kill':
+        compiler.status.return_value = psutil.STATUS_RUNNING
+        compiler.cmdline.side_effect = [['clang'], ['other']]
+
+    child = Mock(pid=root.pid, returncode=0)
+    child.poll.side_effect = [None, 0]
+    monkeypatch.setattr(psutil, 'Process', processes.__getitem__)
+    monkeypatch.setattr(diagnostic.subprocess, 'Popen', Mock(return_value=child))
+    group = Mock(return_value=dict(state='absent'))
+    monkeypatch.setattr(diagnostic, 'owned_group_state', group)
+    result = tool.supervise(['build'], tmp_path, {}, tmp_path / 'build-process')
+    compiler.kill.assert_not_called()
+    if race in ('argv_live', 'argv_unknown', 'children_live'):
+        assert any('AccessDenied' in error for error in result['errors'])
+    elif race == 'reused':
+        assert any('owned PID reused' in error for error in result['errors'])
+    elif race == 'changed_before_kill':
+        assert result['termination_checks'][0]['actual'] == ['other']
+        assert any('commandline changed' in error for error in result['errors'])
+    else:
+        assert result['errors'] == [] and result['status'] == 'completed'
+        assert result['cleanup_verified'] and '3' in result['identities']
+        assert ('2' in result['identities']) == (not race.startswith('argv_'))
+        group.assert_called_once_with(root.pid)
+        if race in ('retained', 'children_zombie'):
+            compiler.cmdline.assert_called_once_with()
+            compiler.children.assert_called()
