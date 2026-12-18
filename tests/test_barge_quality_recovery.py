@@ -26,17 +26,18 @@ def _strip():
     return g
 
 
-def _opening():
+def _opening(g=None, x=5):
     # One bulkhead bay with the split top and bottom rims of the prepared model.
-    g = GeometryModel()
+    if g is None:
+        g = GeometryModel()
     row = [-4.8, -4.1, -3.4, -2.7, -2.]
-    face = g.add_plate(g.add_points([(5, y, 0) for y in row] +
-                                     [(5, y, 2.5) for y in reversed(row)]))
-    corners = g.add_points([(5, y, z) for y, z in (
+    face = g.add_plate(g.add_points([(x, y, 0) for y in row] +
+                                     [(x, y, 2.5) for y in reversed(row)]))
+    corners = g.add_points([(x, y, z) for y, z in (
         (-4.1, .95), (-4.1, 1.55), (-3.85, 1.8), (-2.95, 1.8),
         (-2.7, 1.55), (-2.7, .95), (-2.95, .7), (-3.85, .7))])
     k = .25 * (1 - .5 ** .5)
-    mid = g.add_points([(5, y, z) for y, z in (
+    mid = g.add_points([(x, y, z) for y, z in (
         (-4.1+k, 1.8-k), (-2.7-k, 1.8-k), (-2.7-k, .7+k), (-4.1+k, .7+k))])
     loop = []
     for i, a in enumerate(corners):
@@ -107,6 +108,53 @@ def test_explicit_worker_disable_does_not_recover_angles(monkeypatch):
     with pytest.raises(MeshError, match="maximum_angle"):
         hybrid.generate_hybrid_mesh_result(
             _opening(), target_size=.25, strategy="native", quad_options=QuadMeshingOptions(),
+            quality_options=POLICY, cancellation_check=stages.append)
+    assert "quad-first:quality-recovery" not in stages
+
+
+@pytest.mark.parametrize("limit", [1, 3, 8, 64])
+def test_quad_first_reserves_transition_search_across_faces(monkeypatch, unavailable_q5, limit):
+    from dataclasses import replace
+
+    g = _opening(_opening(), x=-2)
+    revision = g.revision
+    optimizer = hybrid.optimize_quad_state
+    budgets = []
+
+    def spend(state, **kw):
+        budget = kw["max_local_optimizations"]
+        budgets.append(budget)
+        return replace(optimizer(state, **kw), worker_calls=budget)
+
+    monkeypatch.setattr(hybrid, "optimize_quad_state", spend)
+    stages = []
+    mesh = hybrid.generate_hybrid_mesh_result(
+        g, target_size=.25, strategy="native",
+        quad_options=QuadMeshingOptions(max_local_optimizations=limit),
+        quality_options=POLICY, cancellation_check=stages.append).mesh
+    q5 = mesh.hybrid_diagnostics["q5"]
+    assert budgets == [min(limit, 8) - 1, 0, 0, 0]
+    assert q5["previous_worker_calls"] == budgets[0]
+    assert q5["worker_calls"] == 0 and q5["budget"] == 1
+    assert stages.count("quad-first:quality-recovery") == 1
+    for face in q5["faces"].values():
+        transition = face["transition_quality"]
+        assert transition["evaluations"] <= transition["evaluation_budget"] == 512
+    assert hybrid.validate_mesh_quality(g, mesh, quality_options=POLICY)["accepted"]
+    assert g.revision == revision
+
+
+@pytest.mark.parametrize("limit,disabled", [(0, False), (8, True)])
+def test_quad_first_reserve_respects_explicit_disable(monkeypatch, limit, disabled):
+    if disabled:
+        monkeypatch.setenv("ANYMESH_Q5_DISABLE_WORKER", "1")
+    else:
+        monkeypatch.delenv("ANYMESH_Q5_DISABLE_WORKER", raising=False)
+    stages = []
+    with pytest.raises(MeshError, match="maximum_angle"):
+        hybrid.generate_hybrid_mesh_result(
+            _opening(_opening(), x=8), target_size=.25, strategy="native",
+            quad_options=QuadMeshingOptions(max_local_optimizations=limit),
             quality_options=POLICY, cancellation_check=stages.append)
     assert "quad-first:quality-recovery" not in stages
 
