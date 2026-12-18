@@ -116,8 +116,11 @@ def _segment_hits_box(a,b,box):
     return any(_intersects(a,b,c,d) for c,d in _edges(box))
 
 
+_DEFAULT_MAX_GRID_CELLS = 4096
+
+
 def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
-                       max_grid_cells=4096, max_work=20_000_000,
+                       max_grid_cells=_DEFAULT_MAX_GRID_CELLS, max_work=20_000_000,
                        cancellation_check=None, enable_pairing=True,
                        enable_smoothing=True, improvement_budget=8192,
                        enable_refinement=True, refinement_budget=16):

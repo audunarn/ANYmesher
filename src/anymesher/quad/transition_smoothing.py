@@ -121,7 +121,8 @@ def _characteristic_lengths(xyz, index, cells):
     return characteristic
 
 
-def _common_evidence(positions, cells, pairs, domain, declared_edges=()):
+def _common_evidence(positions, cells, pairs, domain, declared_edges=(), *,
+                     recovery_policy=None, requested=None):
     """Authoritative physical quality_v2 arithmetic for the final decision."""
     from ..core import MeshCore
     from ..quality_v2 import mesh_quality
@@ -146,10 +147,20 @@ def _common_evidence(positions, cells, pairs, domain, declared_edges=()):
                 max(0., float(group.aspect_ratio[row])/4.-1.),
                 max(0., .2/float(group.scaled_jacobian[row])-1.),
                 max(0., float(group.warpage[row])/.1-1.))
+            if recovery_policy is not None:
+                policy = recovery_policy.quality_policy
+                requested[("cell", int(cid))] = (
+                    max(0., float(group.maximum_angle[row])-policy.maximum_angle),
+                    max(0., policy.minimum_angle-float(group.minimum_angle[row])),
+                    max(0., float(group.aspect_ratio[row])-policy.maximum_aspect_ratio),
+                    max(0., policy.minimum_scaled_jacobian-float(group.scaled_jacobian[row])),
+                    max(0., float(group.warpage[row])-policy.maximum_warpage))
     characteristic = _characteristic_lengths(xyz, index, cells)
     for pair in pairs:
         a, b = (characteristic[cid] for cid in pair)
         result[("pair", pair)] = (max(0., max(a, b)/min(a, b)/_GROWTH_LIMIT-1.),)
+        if recovery_policy is not None:
+            requested[("pair", pair)] = (max(0., max(a, b)/min(a, b)-recovery_policy.max_element_growth),)
     return result
 
 
@@ -180,12 +191,15 @@ def adjudicate_assembled_transition(mesh, original_positions, cancellation_check
 
 
 def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
-                              t3_minimum_angle=15., t3_angle_action="error"):
+                              t3_minimum_angle=15., t3_angle_action="error",
+                              recovery_policy=None):
     """Only reduce existing common-policy excess; never create a new violation.
 
     Search lengths are geometric fractions of the shortest incident edge.
     All writes are staged in one transaction after the detached search succeeds.
     Original Quad gates, protected stations, IDs and cell incidence are fixed.
+    During explicit recovery only, target additional margin after hard limits.
+    Margin alone never authorizes a change to a passing face.
     """
     report = dict(status="DISABLED", evaluations=0, evaluation_budget=0,
                   moved_node_ids=[], initial_excess=0., final_excess=0., sweeps=0)
@@ -217,6 +231,22 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
         for cid in pair:
             pair_at[cid].add(pair)
 
+    max_angle, min_angle, max_aspect, min_jacobian = 150., 15., 4., .2
+    growth_limit = _GROWTH_LIMIT
+    if recovery_policy is not None:
+        policy = recovery_policy.quality_policy
+        max_angle = min(max_angle, policy.maximum_angle)
+        min_angle = max(min_angle, policy.minimum_angle)
+        max_aspect = min(max_aspect, policy.maximum_aspect_ratio)
+        min_jacobian = max(min_jacobian, policy.minimum_scaled_jacobian)
+        growth_limit = min(growth_limit, recovery_policy.max_element_growth)
+        target_angle = min(145., max_angle)
+        target_minimum = max(20., min_angle)
+        target_aspect = min(3.5, max_aspect)
+        target_growth = min(1.4, growth_limit)
+        report["recovery_targets"] = dict(minimum_angle=target_minimum, maximum_angle=target_angle,
+                                          maximum_aspect_ratio=target_aspect, growth=target_growth)
+
     def metrics(cid, changed=None):
         points = [changed[1] if changed is not None and node == changed[0] else positions[node]
                   for node in cells[cid]]
@@ -231,23 +261,31 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
         lengths = [hypot(b[0]-a[0], b[1]-a[1])
                    for a, b in zip(points, points[1:]+points[:1])]
         characteristic = fsum(lengths)/len(lengths)
-        excess = (max(0., maximum/150.-1.), max(0., 15./minimum-1.),
-                  max(0., aspect/4.-1.), max(0., .2/jacobian-1.))
+        excess = (max(0., maximum/max_angle-1.), max(0., min_angle/minimum-1.),
+                  max(0., aspect/max_aspect-1.), max(0., min_jacobian/jacobian-1.))
         if not all(isfinite(value) for value in (*excess, characteristic)):
             return None
-        return characteristic, excess
+        margin = 0.
+        if recovery_policy is not None:
+            margin = (max(0., maximum/target_angle-1.) + max(0., target_minimum/minimum-1.)
+                      + max(0., aspect/target_aspect-1.))
+        return characteristic, excess, margin
 
     cache = {cid: metrics(cid) for cid in cells}
     if any(value is None for value in cache.values()):
         report["status"] = "INELIGIBLE"
         return report
 
-    def growth(pair, values):
+    def growth(pair, values, threshold=growth_limit):
         first, second = (values[cid][0] for cid in pair)
-        return max(0., max(first, second)/min(first, second)/_GROWTH_LIMIT-1.)
+        return max(0., max(first, second)/min(first, second)/threshold-1.)
+
+    def margin_score(affected, local_pairs, values):
+        return (fsum(values[cid][2] for cid in affected)
+                + fsum(growth(pair, values, target_growth) for pair in local_pairs))
 
     pair_cache = {pair: growth(pair, cache) for pair in pairs}
-    initial = fsum(value for _, excess in cache.values() for value in excess) + fsum(pair_cache.values())
+    initial = fsum(value for _, excess, _ in cache.values() for value in excess) + fsum(pair_cache.values())
     report["initial_excess"] = report["final_excess"] = initial
     if initial == 0.:
         report["status"] = "NOIMPROVE"
@@ -258,11 +296,19 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
                   (1., 1.), (1., -1.), (-1., 1.), (-1., -1.))
     for sweep in range(8):
         report["sweeps"] = sweep+1
-        bad = {cid for cid, (_, excess) in cache.items() if any(excess)}
+        bad = {cid for cid, (_, excess, _) in cache.items() if any(excess)}
         for pair, excess in pair_cache.items():
             if excess:
                 bad.update(pair)
         candidates = sorted({node for cid in bad for node in cells[cid]}-protected)
+        # Reserve the finite search budget for hard violations first.
+        # Once clear, search the remaining margin on the same pinned chart.
+        if recovery_policy is not None and not bad:
+            near = {cid for cid, (_, _, margin) in cache.items() if margin}
+            for pair in pairs:
+                if growth(pair, cache, target_growth):
+                    near.update(pair)
+            candidates = sorted({node for cid in near for node in cells[cid]}-protected)
         progress = False
         for node in candidates:
             if report["evaluations"] >= limit:
@@ -272,7 +318,13 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
             affected = tuple(sorted(incident[node]))
             local_pairs = tuple(sorted({pair for cid in affected for pair in pair_at[cid]}))
             before = fsum(value for cid in affected for value in cache[cid][1]) + fsum(pair_cache[pair] for pair in local_pairs)
-            if before == 0.:
+            if recovery_policy is not None:
+                if bad and before == 0.:
+                    continue
+                before = (before, margin_score(affected, local_pairs, cache))
+                if before == (0., 0.):
+                    continue
+            elif before == 0.:
                 continue
             here = positions[node]
             neighbors = sorted({other for cid in affected for other in cells[cid]}-{node})
@@ -296,7 +348,10 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
                     changes = {pair: growth(pair, merged) for pair in local_pairs}
                     if any(value > pair_cache[pair] for pair, value in changes.items()):
                         continue
-                    score = fsum(value for _, excess in values.values() for value in excess) + fsum(changes.values())
+                    score = fsum(value for _, excess, _ in values.values() for value in excess) + fsum(changes.values())
+                    if recovery_policy is not None:
+                        merged.update(values)
+                        score = (score, margin_score(affected, local_pairs, merged))
                     if score < before and (best is None or score < best[0]):
                         best = score, point, values, changes
             if best is not None:
@@ -313,9 +368,18 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
         return report
     # The cheap chart search is only a proposal. Physical quality_v2 and the
     # exact common mean-edge arithmetic decide whether it may be published.
-    before = _common_evidence(original, cells, pairs, domain)
-    after = _common_evidence(positions, cells, pairs, domain)
-    if (any(new > old for key in before for new, old in zip(after[key], before[key]))
+    requested_before, requested_after = {}, {}
+    if recovery_policy is None:
+        before = _common_evidence(original, cells, pairs, domain)
+        after = _common_evidence(positions, cells, pairs, domain)
+    else:
+        before = _common_evidence(original, cells, pairs, domain,
+                                  recovery_policy=recovery_policy, requested=requested_before)
+        after = _common_evidence(positions, cells, pairs, domain,
+                                 recovery_policy=recovery_policy, requested=requested_after)
+    if (any(new > old for key in requested_before
+            for new, old in zip(requested_after[key], requested_before[key]))
+            or any(new > old for key in before for new, old in zip(after[key], before[key]))
             or not fsum(value for values in after.values() for value in values)
             < fsum(value for values in before.values() for value in values)):
         tx.rollback()
@@ -335,6 +399,6 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
     tx.commit()
     report.update(status="APPLIED", moved_node_ids=sorted(moved),
                   _original_positions=tuple((node, original[node]) for node in sorted(moved)),
-                  final_excess=fsum(value for _, excess in cache.values() for value in excess)+fsum(pair_cache.values()),
+                  final_excess=fsum(value for _, excess, _ in cache.values() for value in excess)+fsum(pair_cache.values()),
                   max_displacement=max(hypot(positions[n][0]-original[n][0], positions[n][1]-original[n][1]) for n in moved))
     return report

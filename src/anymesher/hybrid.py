@@ -5886,6 +5886,8 @@ def _quad_first_execute_faces(
         flip_report = timed_quad_call("front", improve_residual_triangles,
             state, cancellation_check=cancellation_check,
         )
+        recover_face = (quality_retry is not None and domain.face_id in quality_retry.faces
+                        and edge_aligned_record is None)
         q5_report = timed_quad_call("optimization", optimize_quad_state,
             state,
             target_size=face_h,
@@ -5901,22 +5903,21 @@ def _quad_first_execute_faces(
             t3_angle_action=t3_angle_action,
             # Both requested orders share this linear corner mesh; smoothing
             # precedes quadratic promotion and its unchanged mapping gates.
-            linear_transition_quality=edge_aligned_record is None,
+            linear_transition_quality=edge_aligned_record is None and not recover_face,
         )
         q5_budget_remaining = max(0, q5_budget_remaining - q5_report.worker_calls)
-        if (quality_retry is not None and domain.face_id in quality_retry.faces
-                and smart_mapped is None
-                and edge_aligned_record is None and q5_budget_remaining > 0
-                and q5_report.status == "UNAVAILABLE_SKIPPED"):
-            # The optional optimizer was unavailable. Reuse only the pure
-            # planar quality pass, including its normal rollback evidence.
+        if recover_face and q5_budget_remaining > 0:
+            # Recovery replaces the usual transition pass on rejected faces.
+            # Run while SmartMapped footprint pins are still active. Keep
+            # the optimizer status and the ordinary full-shell rollback veto.
             import os
             if os.environ.get("ANYMESH_Q5_DISABLE_WORKER") != "1":
                 from .quad.transition_smoothing import smooth_planar_transitions
                 transition = smooth_planar_transitions(
                     state, domain, budget=q5_budget_remaining,
                     cancellation_check=cancellation_check,
-                    t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action)
+                    t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
+                    recovery_policy=quality_retry.options)
                 transition["stage"] = "explicit_quality_recovery"
                 original = transition.pop("_original_positions", ())
                 q5_report = replace(q5_report, transition_quality=transition,
@@ -6914,40 +6915,32 @@ def _admit_quad_result(source, revision, result, options):
 class _QuadQualityRecovery:
     faces: frozenset[int]
     previous_worker_calls: int
+    options: StructuredMeshingOptions
 
 
-def _quality_recovery(mesh, report, smart):
-    """Use all failed pairs, never the truncated diagnostic sample."""
+def _quality_recovery(mesh, report, smart, options):
+    """Collect the union of failed shapes and both sides of graded interfaces."""
     import os
-    q5 = mesh.hybrid_diagnostics.get("q5")
-    if not q5 or mesh.hybrid_diagnostics.get("route") != "quad-first":
+    diagnostic = mesh.hybrid_diagnostics
+    q5 = diagnostic.get("q5")
+    if not q5 or diagnostic.get("route") != "quad-first":
         return None
-    if smart:
-        if not report["growth_violation_count"] or any(report["violation_counts"].values()):
-            return None
+    if not smart and (os.environ.get("ANYMESH_Q5_DISABLE_WORKER") == "1"
+                      or q5["worker_calls"] >= q5["budget"]):
+        return None
 
-        def size(element):
-            body = mesh.corners_of(element)
-            return sum(float(np.linalg.norm(mesh.nodes[node] - mesh.nodes[body[k-1]]))
-                       for k, node in enumerate(body)) / len(body)
-
-        _, pairs = _element_growth(mesh, limit=report["growth_limit"])
-        affected = {max((a, b), key=size) for a, b, _ in pairs}
-    else:
-        if (os.environ.get("ANYMESH_Q5_DISABLE_WORKER") == "1"
-                or q5["worker_calls"] >= q5["budget"]):
-            return None
-        counts = report["violation_counts"]
-        if (report["growth_violation_count"] or not counts["maximum_angle"]
-                or any(v for k, v in counts.items() if k != "maximum_angle")):
-            return None
-        affected = set(report["poor_element_ids"])
+    affected = set(report["poor_element_ids"])
+    if report["growth_violation_count"]:
+        # The diagnostic report previews just sixteen pairs. Recompute the
+        # entire set at the requested limit, before chart-merge allowance.
+        _, pairs = _element_growth(mesh, limit=options.max_element_growth)
+        affected.update(cell for a, b, _ in pairs for cell in (a, b))
     faces = frozenset(
         face for face, elements in mesh.elements_of_face.items()
         if not affected.isdisjoint(elements)
-        and (smart or q5["faces"].get(face, {}).get("status") == "UNAVAILABLE_SKIPPED")
+        and (smart or q5["faces"].get(face, {}).get("status") != "DISABLED")
     )
-    return _QuadQualityRecovery(faces, q5["worker_calls"]) if faces else None
+    return _QuadQualityRecovery(faces, q5["worker_calls"], options) if faces else None
 
 
 def _admit_requested_quality(function):
@@ -7004,7 +6997,7 @@ def _admit_requested_quality(function):
             report = getattr(error, "_quality_report", None)
             if not recover or report is None or source.revision != revision:
                 raise
-            retry = _quality_recovery(result.mesh, report, smart)
+            retry = _quality_recovery(result.mesh, report, smart, options)
             if retry is None:
                 raise
             view = GeometryMeshingView(source)

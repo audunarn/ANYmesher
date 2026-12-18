@@ -82,18 +82,30 @@ accepted result returns immediately. Both attempts use the requested
 strategy, boundary registry rules and quality limits. The standalone
 `validate_mesh_quality` function only measures and rejects.
 
-* For SmartMapped with growth violations alone, the larger cell of each
-  offending pair identifies a face to reseed. On a narrow rectangular strip,
-  two existing short-side midpoints can anchor a center row. On a face with
-  holes, the alternate interior background spacing is 80% of the requested
-  size. Rim stations retain the original size and arc fidelity rules. Regular
-  seed rectangles remain protected throughout each attempt.
-* For Quad First with maximum-angle violations alone, an affected face where
-  the optional Q5 worker was unavailable can use the separate planar
-  transition smoother. The worker status remains `UNAVAILABLE_SKIPPED`.
-  An explicit worker disable or zero remaining budget disables this recovery.
-  The same protected stations, face validation and assembled rollback checks
-  apply.
+Shape and growth failures can occur together. Recovery uses every failed
+shape and, when growth fails, both cells of every pair above the requested
+growth limit. This includes pairs inside the existing chart-merge allowance.
+The final acceptance rules are unchanged.
+
+* SmartMapped (used by ANYfem Automatic on eligible plates) can reseed
+  rectangular faces from registered rim spacing. Around holes it aims for
+  80% spacing rounded to whole intervals. Matching short-side midpoints
+  can anchor a center row on a two-bay strip, including a strip sharing
+  an edge with a refined opening face. On convex four-sided strips with
+  sloping stiffeners, ordered stations on opposing long sides can anchor
+  interior rows if the station counts differ by at most one. This can
+  extend to directly adjacent skew strips. The grid budget, rim stations,
+  arc fidelity and protection of regular seed rectangles still apply.
+* Both SmartMapped and Quad First can smooth planar transitions on affected
+  faces. The search prioritizes hard violations, then aims for angles of
+  20–145 degrees, aspect ratio at most 3.5 and growth at most 1.40.
+  Stricter requested bounds take priority. These are search targets.
+  Passing meshes return immediately even when they miss these targets.
+  Protected nodes, physical quality checks and assembled rollback still
+  constrain the search.
+* An unavailable Q5 worker retains its status. Explicit worker disable or
+  zero remaining budget disables transition smoothing during recovery.
+  SmartMapped can still reseed the interior.
 
 The two attempts share the global Q5 call budget. On recovery,
 `mesh.hybrid_diagnostics["q5"]` records `quality_recovery` and
