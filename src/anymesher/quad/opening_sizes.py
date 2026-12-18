@@ -7,6 +7,7 @@ from math import ceil, dist, prod
 import numpy as np
 from anygeometry.curves import Arc, Straight
 from anygeometry.entities import EntityRef
+from anygeometry.surfaces import Plane
 
 from .._stage_cancellation import check_stage
 from ..refinement import SizeField, size_override
@@ -29,19 +30,80 @@ def _gap(points, ring):
 
 
 def compound_web(domain):
-    """Multiple openings or an oblique outer corner need room for transition rows."""
-    return len(domain.hole_charts) > 1 or has_oblique_corner(domain)
+    """Competing or off-axis boundaries need room for transition rows."""
+    return len(domain.hole_charts) > 1 or has_oblique_corner(domain) or unaligned_rim(domain)
+
+
+def unaligned_rim(domain):
+    """A chord between curve endpoints cannot anchor a straight grid line."""
+    for hole, uses in zip(domain.hole_charts, domain.hole_edge_uses):
+        points = np.asarray(hole)
+        chords = np.abs(np.roll(points, -1, axis=0) - points)
+        spans = chords.max(axis=1)
+        if not np.all(spans > 0.):
+            continue
+        aligned = chords.min(axis=1) <= 1.e-10 * spans
+        if not any(aligned[i] and e not in domain.curved_hole_edges
+                   for i, (e, _) in enumerate(uses)):
+            return True
+    return False
 
 
 def has_oblique_corner(domain):
+    return ring_has_oblique_corner(domain.outer_chart)
+
+
+def ring_has_oblique_corner(points):
     """Ignore straight subdivisions and right angles, independent of scale."""
-    ring = np.asarray(domain.outer_chart)
+    ring = np.asarray(points)
     sides = np.roll(ring, -1, axis=0) - ring
     following = np.roll(sides, -1, axis=0)
     lengths = np.linalg.norm(sides, axis=1) * np.linalg.norm(following, axis=1)
     dot = np.abs(np.sum(sides * following, axis=1))
     cross = np.abs(sides[:, 0]*following[:, 1] - sides[:, 1]*following[:, 0])
     return bool(np.any(np.minimum(dot, cross) > 1.e-10 * lengths))
+
+
+def native_strip_minima(geometry, faces, target, growth, check):
+    """Avoid a single wide interval across a free strip beside a trimmed panel."""
+    users = defaultdict(list)
+    for face in faces:
+        check_stage(check, "native:opening-strip")
+        panel = geometry.faces[face]
+        for loop in (panel.loop, *panel.holes):
+            for use in loop:
+                users[use.edge].append(face)
+    minima = {}
+    for face in faces:
+        panel = geometry.faces[face]
+        if type(panel.surface) is not Plane or panel.holes or len(panel.loop) != 4:
+            continue
+        ids = tuple(use.edge for use in panel.loop)
+        if not all(type(geometry.edges[e].curve) is Straight for e in ids):
+            continue
+        for i, edge in enumerate(ids):
+            if len(users[edge]) != 2:
+                continue
+            a, b = users[edge]
+            other = geometry.faces[b if a == face else a]
+            if (not other.holes or type(other.surface) is not Plane
+                    or not any(use.edge == edge for use in other.loop)):
+                continue
+            # Use the actual longitudinal pitch implied by rounded demand.
+            # Both transverse sides must admit two rows within one growth
+            # step of that pitch. Leave other shared boundaries untouched.
+            sides = ids[i-1], ids[(i+1) % 4]
+            if any(len(users[e]) != 1 for e in sides):
+                continue
+            length = geometry.edge_length(edge)
+            if length <= 0.:
+                continue
+            pitch = length / max(1, round(length / target))
+            widths = [geometry.edge_length(e) for e in sides]
+            if all(max(target, 2*pitch/growth) <= w < 1.5*target
+                   and w <= 2*pitch*growth for w in widths):
+                minima.update(dict.fromkeys(sides, 2))
+    return minima
 
 
 def _opening_pitch(geometry, domain, growth, rows):
@@ -99,13 +161,14 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
         # pattern through a shared bay within one allowed growth step.
         growth = retry.options.max_element_growth
         rows = 3 if compound_web(domain) else 2
-        width = rows * growth if rows == 3 else rows
         pitch = _opening_pitch(geometry, domain, growth, rows)
         if not 0. < pitch < field.face_target(domain.face_id)*(1. - 1.e-10):
             continue
         # Snap only arithmetic noise in a length derived from projected
         # coordinates, before integer demand and lattice rounding.
         pitch = float(format(pitch, ".13g"))
+        width = rows * pitch * (growth if rows == 3 else 1.)
+        off_axis = unaligned_rim(domain)
         patch = [domain]
         for edge, other in neighbors.items():
             if other.hole_edge_uses:
@@ -113,7 +176,20 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
                 continue
             line = geometry.edges[edge]
             a, b = (geometry.vertex_position(v) for v in (line.start, line.end))
-            if other.outer_area <= (width + 1.e-10)*pitch*dist(a, b):
+            if off_axis:
+                # An area average hides the wide end of a taper. Extend
+                # through a straight four-sided bay only if its full depth
+                # fits three nominal rows, capped at two growth steps.
+                if (len(other.edge_uses) != 4 or not all(
+                        isinstance(geometry.edges[e].curve, Straight) for e, _ in other.edge_uses)):
+                    continue
+                reach = max(width, rows * min(field.face_target(other.face_id), pitch*growth*growth))
+                offsets = np.asarray(other.outer_chart) - other.project(a)
+                dx, dy = np.subtract(other.project(b), other.project(a))
+                depth_area = np.max(np.abs(dx*offsets[:, 1] - dy*offsets[:, 0]))
+                if depth_area <= (reach + 1.e-10*pitch)*dist(a, b):
+                    patch.append(other)
+            elif other.outer_area <= (width + 1.e-10*pitch)*dist(a, b):
                 patch.append(other)
         patches[domain.face_id] = (pitch, patch)
         for owner in patch:

@@ -5717,12 +5717,23 @@ def _quad_first_execute_faces(
         # Ordinary (non-SmartMapped) routes keep ``overrides`` untouched.
         registry_overrides = smart_mapped.boundary_overrides(
             geometry, domains, h, size_field=quad_size_field, overrides=overrides)
+    # Cylinders can fail before a retry is available. Coordinate the first
+    # adaptive Quad First seed. SmartMapped keeps its original first attempt.
+    transition_budget = 0
+    if (not quad_size_field.is_uniform and not geometry.attachments
+            and not registry_overrides and not planned_sizes):
+        if smart_mapped is None and reserve_transition and quality_retry is None:
+            from .quad.seed import _FINE_CANDIDATE_BUDGET
+            transition_budget = _FINE_CANDIDATE_BUDGET
+        elif smart_mapped is not None and quality_retry is not None:
+            transition_budget = smart_mapped.transition_budget
     registry = timed_quad_call("boundary_stations", BoundaryStationRegistry.for_domains,
         geometry, domains, h, size_field=quad_size_field,
         overrides=registry_overrides,
         _canonical_stations=_canonical_stations,
         _independent_refined_counts=not quad_size_field.is_uniform,
         _adaptive_independent_counts=layout_policy == "adaptive",
+        _transition_budget=transition_budget,
         _all_quad_faces=_all_quad_faces,
         _prefer_cylindrical_grid=(_prefer_cylindrical_grid or bool(_chart_triangles)),
         _annular_growth_limit=_annular_growth_limit,
@@ -8352,6 +8363,15 @@ def generate_hybrid_mesh_result(
                     source_strategies[f] = "native"
     if seeding is None:
         effective_overrides = dict(final_overrides or {})
+        if (order == "linear" and native_options.point_placement == "frontal_delaunay"
+                and _native_surface_options is not None and structured_report is None
+                and not effective_overrides and size_field.is_uniform and not requested_refinements
+                and len(native_faces) == len(faces) and len(faces) > 1
+                and any(geometry.faces[f].holes for f in faces)):
+            from .quad.opening_sizes import native_strip_minima
+            plate_minima = native_strip_minima(
+                geometry, faces, size_field.target_size,
+                _native_surface_options.max_element_growth, cancellation_check)
         if structured_report is not None:
             mapped_edge_ids = set(_active_edges(geometry, mapped_faces, ()))
             for edge_id, divisions in structured_report.seed_solution.items():

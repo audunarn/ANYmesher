@@ -124,7 +124,7 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
                        cancellation_check=None, enable_pairing=True,
                        enable_smoothing=True, improvement_budget=8192,
                        enable_refinement=True, refinement_budget=16,
-                       _opening_band=False):
+                       _opening_band=False, _transition=None):
     """Return fixed-station Q4/T3 material for a simple planar polygon.
 
     Constraints are straight endpoint pairs, sampled to the nominal target size.
@@ -248,6 +248,26 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
     nx,ny = ceil((x1-x0)/h),ceil((y1-y0)/h)
     if nx*ny > max_grid_cells:
         raise MeshError("smart mapped prototype exceeds background cell budget")
+    if _transition is not None:
+        # A complete shared tensor needs no unconstrained region filled by
+        # CDT. Keep input validation, exact coverage, and the report contract.
+        from .quad._chart_grid import chart_grid
+        if holes or chains:
+            raise MeshError("local size transition requires an untrimmed panel")
+        seed = chart_grid(np.asarray(outer), (), cancellation_check, max_grid_cells,
+                          lattice=_transition)
+        if seed is None:
+            raise MeshError("local size transition does not match registered stations")
+        coverage, state = seed
+        ny, nx = (n-1 for n in _transition.chart.shape[:2])
+        indices = [(i, j) for j in range(ny) for i in range(nx)]
+        quads = tuple(state.cell(k) for k in sorted(state.cells))
+        if len(indices) != len(quads):
+            raise MeshError("incomplete local size transition")
+        return _finish(coverage, quads, (), outer, (), tuple(coverage.outer_loop),
+                       (), (), (), nx, ny, indices, work, cancellation_check,
+                       enable_pairing, enable_smoothing, improvement_budget,
+                       enable_refinement, refinement_budget, "shared_surface_grid")
     xs,ys = np.linspace(x0,x1,nx+1),np.linspace(y0,y1,ny+1)
     # Same default membership envelope as triangulation._prepare_pslg. It is
     # used only to decline optional grid candidates, never to move source data.
@@ -345,6 +365,17 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
                 or frozenset(diagonal) in {frozenset(edge) for edge in _edges(quad)}
                 or covered_area != _area2(tuple(tuple(cdt.points[n]) for n in quad))):
             raise MeshError("CDT did not exactly cover a retained tensor cell")
+    return _finish(cdt, quads, triangles, outer, holes, outer_ids, hole_ids, constraint_ids,
+                   chain_ids, nx, ny, retained_indices, work, cancellation_check,
+                   enable_pairing, enable_smoothing, improvement_budget,
+                   enable_refinement, refinement_budget, "global_constrained_triangulation")
+
+
+def _finish(cdt, quads, triangles, outer, holes, outer_ids, hole_ids, constraint_ids,
+            chain_ids, nx, ny, retained_indices, work, cancellation_check,
+            enable_pairing, enable_smoothing, improvement_budget,
+            enable_refinement, refinement_budget, scope):
+    """Improve, audit, and report either source of fixed-station cells."""
     from ._smart_mapped_improve import improve
     fixed_nodes = {node for loop in (outer_ids,*hole_ids,*chain_ids) for node in loop}
     protected_edges = {tuple(sorted(edge)) for loop in (outer_ids,*hole_ids) for edge in _edges(loop)}
@@ -400,11 +431,11 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
         tuple(array([remap[n] for n in loop]) for loop in hole_ids),
         array([[remap[n] for n in edge] for edge in constraint_ids],2),
         tuple(array([remap[n] for n in chain]) for chain in chain_ids),
-        dict(prototype=True,repair_scope="global_constrained_triangulation",
+        dict(prototype=True,repair_scope=scope,
              quality_status="research_candidate_not_production_adjudicated",
-             background_cells=nx*ny,retained_quads=len(retained),triangles=len(triangles),
+             background_cells=nx*ny,retained_quads=len(retained_indices),triangles=len(triangles),
              improvement=improvement,refinement=refinement,
              retained_grid_indices=retained_indices,grid_shape=(ny,nx),
-             source_constraints=len(chains),derived_constraint_segments=len(segments),
+             source_constraints=len(chain_ids),derived_constraint_segments=len(constraint_ids),
              exact_coverage=True,prescribed_boundaries_exact=True,geometric_work=work.count,
              actual_backend=cdt.actual_backend))

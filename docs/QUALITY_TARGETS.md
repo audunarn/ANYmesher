@@ -97,8 +97,9 @@ On recovery both strategies use the same size field and boundary registry.
 
 * The planner estimates web clearance between polygonal loops in physical
   face coordinates. It requests two intervals across the narrowest web,
-  or three when multiple openings or an oblique outer corner compete
-  for transition space. Local smoothing on those panels targets nominal
+  or three for multiple openings, oblique outer corners or a hole without
+  any straight edge aligned with a chart axis. The endpoints of a curved
+  edge cannot anchor a straight grid line. Local smoothing on those panels targets nominal
   adjacent growth of 1.5 before the assembled chart-merge check.
   For rounded openings it also caps the pitch at the arc radius times the
   smaller of 1.4 and the requested growth limit. Chordal clearance is an
@@ -106,8 +107,13 @@ On recovery both strategies use the same size field and boundary registry.
 * The request extends across a two-owner straight rim into a neighboring
   solid bay when its mean width (area divided by rim length) is at most
   two pitches for the two-row plan. For three rows, the mean width can
-  reach three pitches times the requested growth limit. Openings linked
-  by these strips are planned together.
+  reach three pitches times the requested growth limit. A hole without
+  an aligned straight edge uses a separate rule. The adjacent bay must
+  have four straight sides. With finer pitch `p`, neighboring target `h`
+  and growth limit `g`, its maximum depth perpendicular to the shared
+  line must fit `3 max(pg, min(h, pg²))`. This allows a second growth step
+  while bounding the extent of refinement even at coarse nominal sizes.
+  Openings linked by these strips are planned together.
   When an early refusal leaves faces unmeasured, the planner includes
   unfinished openings in the same edge-connected assembly.
 * The finest incident face demand sizes each shared edge once. Explicit
@@ -170,6 +176,21 @@ for this space. The boundary
 stations, existing constraints and protection of admitted rectangles
 remain unchanged.
 
+On a rectangular panel the same band applies around holes without
+axis-aligned straight edges. For an oblique polygon, SmartMapped uses
+the skew-panel background spacing instead of rounding the background
+to the outer rectangle. A circular rim keeps the rectangular spacing.
+
+For linear native frontal meshing of a uniformly sized assembly, a
+straight four-sided planar strip beside a perforated plane can request
+two divisions across its width. Both transverse edges must be unshared
+within the selection. Their lengths must fall between one target size
+and 1.5 target sizes (exclusive upper bound), and the half-width must
+fit the growth limit in both directions against the estimated shared
+edge pitch. This is a minimum in the existing seeding solve. Supplied
+seeding, overrides and refinement requests skip the rule. The existing
+analytic trim route retains ownership of elliptical arcs.
+
 On a rectangular strip with matching midpoint stations on the short
 sides, a center row can halve the transverse width of a quad. For width
 `w` and registered longitudinal step `s`, the estimated ratio of mean
@@ -179,6 +200,32 @@ four-edge strips connected along their long rims. The estimate only
 selects candidates. The assembled physical quality checks remain decisive.
 
 These rules address the [oblique member and adjacent deck strip examples](../tests/test_opening_sizes.py).
+The [rim transition tests](../tests/test_opening_rim_transitions.py) cover
+curved and rotated openings, taper, pin precedence and cancellation.
 They do not guarantee feasibility for arbitrary openings or pinned counts.
 The public chart-merge allowance is unchanged. The focused planar examples
 also check raw neighboring growth without that allowance.
+
+## Local sizes across flat and cylindrical panels
+
+With explicit linear quality admission, adaptive Quad First can coordinate
+the first seed on a connected patch of untrimmed four-edge planes and
+cylinder sectors. SmartMapped uses the same planner on its planar quality
+retry. Each edge has one station chain. Opposite sides carry matching
+counts, so a fine target can propagate along a row. Spacing across rows
+can grow toward the coarser face target. A spatial refinement zone is
+sampled in physical coordinates, including on cylinders.
+
+The grid must fit the aggregate candidate budget and every face must fit
+its chart. Uniform fields, pinned chains, edge size overrides, attachment
+cuts, disconnected selections and holes keep their existing seed paths.
+SmartMapped checks the station coordinates, exact material area and edge
+incidence and reports the grid as `shared_surface_grid` in `repair_scope`.
+The ordinary final shape, growth and solver admission limits still apply.
+
+An eligible non-strict Automatic request can hand a measured local quality
+or S3 repair failure to adaptive Quad First once. The rejection reason
+belongs to the discarded candidate. Its element IDs cannot be translated
+through the numbering of the published mesh. The
+[panel regressions](../tests/test_local_panel_transitions.py) exercise
+shared seams, target changes, chart radius, refusal and publication reports.

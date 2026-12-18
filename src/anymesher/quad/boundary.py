@@ -61,6 +61,7 @@ class BoundaryStationRegistry:
         _canonical_stations: Mapping[int, Sequence[float]] | None = None,
         _independent_refined_counts: bool = False,
         _adaptive_independent_counts: bool = False,
+        _transition_budget: int = 0,
         _all_quad_faces: frozenset[int] = frozenset(),
         _prefer_cylindrical_grid: bool = False,
         _annular_growth_limit: float = 1.5,
@@ -210,6 +211,14 @@ class BoundaryStationRegistry:
             # have already excluded their entire connected component.
             ring_edges = ring_edges.difference(strips, grid)
             canonical_stations.update(strips)
+            canonical_stations.update(grid)
+        if (_transition_budget and _adaptive_independent_counts and not candidates
+                and not selected_overrides and not canonical_stations and not field.is_uniform):
+            from ._surface_grid import local_transition
+            from .seed import _FINE_CANDIDATE_BUDGET
+            grid, lattices = local_transition(
+                geometry, domains, field, min(_transition_budget, _FINE_CANDIDATE_BUDGET),
+                _cancellation_check)
             canonical_stations.update(grid)
         for edge_id, parameters in canonical_stations.items():
             counts[edge_id] = len(parameters) - 1

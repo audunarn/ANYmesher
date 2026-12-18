@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import sqrt
 from typing import Sequence
 import numpy as np
+from anygeometry.curves import Straight
 from anygeometry.model import GeometryModel
 from ..errors import MeshError
 
@@ -117,6 +118,7 @@ class PlanarQuadDomain:
     outer_area: float = 0.0
     hole_areas: tuple[float, ...] = ()
     area: float = 0.0
+    curved_hole_edges: frozenset[int] = frozenset()
 
     @classmethod
     def from_geometry(cls, geometry: GeometryModel, face_id: int) -> "PlanarQuadDomain":
@@ -213,6 +215,8 @@ class PlanarQuadDomain:
             origin, x_hat, y_hat, normal, chart,
             tuple(hole_vertex_loops), tuple(hole_edge_uses), tuple(hole_charts),
             outer_area, tuple(hole_areas), float(area),
+            frozenset(edge for ring in hole_edge_uses for edge, _ in ring
+                      if not isinstance(geometry.edges[edge].curve, Straight)),
         )
 
     def assert_current(self, geometry: GeometryModel) -> None:

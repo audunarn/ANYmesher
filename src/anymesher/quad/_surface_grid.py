@@ -277,7 +277,35 @@ def _carry_targets(transverse, sizes, frames, charts, check):
         propagate_spacing(sizes, links, check, "quad-first:surface-transition")
 
 
-def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5):
+def local_transition(geometry, domains, field, budget, check):
+    """Coordinate a connected panel patch without changing unrelated owners."""
+    from .domain import CylindricalQuadDomain
+    if (len(domains) < 2 or field.beam_sizes
+            or any(r.ref.kind != "face" for r in field.overrides)
+            or (not field.zones and len({field.face_target(d.face_id) for d in domains}) < 2)):
+        return {}, {}
+    adjacent = defaultdict(set)
+    owner = {}
+    for d in domains:
+        if (type(d) not in (PlanarQuadDomain, CylindricalQuadDomain)
+                or d.hole_edge_uses or len(d.edge_uses) != 4):
+            return {}, {}
+        for edge, _ in d.edge_uses:
+            other = owner.setdefault(edge, d.face_id)
+            adjacent[other].add(d.face_id)
+            adjacent[d.face_id].add(other)
+    seen = set()
+    pending = {domains[0].face_id}
+    while pending:
+        face = pending.pop()
+        seen.add(face)
+        pending.update(adjacent[face] - seen)
+    if len(seen) != len(domains):
+        return {}, {}
+    return surface_grid(geometry, domains, field, budget, check, aggregate=True)
+
+
+def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5, aggregate=False):
     """Coordinate whole axes or the intervals incident on a shared edge."""
     frames, charts, ownership = {}, {}, {}
     links, profiles, cuts = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -379,6 +407,9 @@ def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5):
             axes.update(pieces)
         stations, grids = {}, {}
         if axes:
+            if aggregate and sum(len(axes[d.face_id, 0])*len(axes[d.face_id, 1])
+                                 for d in domains) > budget:
+                return {}, {}
             for d in domains:
                 f = d.face_id
                 values = [np.asarray(axes[f, k]) for k in (0, 1)]
