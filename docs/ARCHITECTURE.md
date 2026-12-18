@@ -93,6 +93,15 @@ relations. The mesh is generated from that detached closure and exact lineage
 maps every association back to the source handles. A concurrent source edit can
 therefore make the completed mesh stale but cannot change its input.
 
+For a detached job with one polynomial tensor face and no members or beam
+edges, an existing sheet uses an exact `clone_prepared_geometry` clone.
+When a sheet is missing and the provider exposes `declare_prepared_sheet`,
+the mesher passes the original source to that operation on the exact clone.
+An owner refusal propagates. On older providers, ordinary `add_sheet` can
+create a working sheet but cannot authenticate source transport. The
+[preparation checks](../tests/test_structural_preparation.py) cover both
+routes and invalidation after a working-model edit.
+
 Positive-area coplanar shell overlap blocks before meshing and must be resolved
 by the explicit geometry-owned Fragment Overlaps command. A tolerance-based
 mesh-node merge can make nearly coincident geometry look connected while
