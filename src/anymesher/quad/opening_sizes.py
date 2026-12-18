@@ -28,17 +28,33 @@ def _gap(points, ring):
     return best
 
 
-def _opening_pitch(geometry, domain, growth):
+def compound_web(domain):
+    """Multiple openings or an oblique outer corner need room for transition rows."""
+    return len(domain.hole_charts) > 1 or has_oblique_corner(domain)
+
+
+def has_oblique_corner(domain):
+    """Ignore straight subdivisions and right angles, independent of scale."""
+    ring = np.asarray(domain.outer_chart)
+    sides = np.roll(ring, -1, axis=0) - ring
+    following = np.roll(sides, -1, axis=0)
+    lengths = np.linalg.norm(sides, axis=1) * np.linalg.norm(following, axis=1)
+    dot = np.abs(np.sum(sides * following, axis=1))
+    cross = np.abs(sides[:, 0]*following[:, 1] - sides[:, 1]*following[:, 0])
+    return bool(np.any(np.minimum(dot, cross) > 1.e-10 * lengths))
+
+
+def _opening_pitch(geometry, domain, growth, rows):
     from ..smart_mapped import _arc_radius_sweep
 
-    # Two intervals across the narrowest web. Use both directions for
+    # Resolve the narrowest web in the face frame. Use both directions for
     # polygonal rims. The chord estimate for a fillet is also capped by
     # one growth step from its radius. Exact arc fidelity is independent.
     pitch = float("inf")
     rings = (domain.outer_chart, *domain.hole_charts)
     for i, hole in enumerate(rings[1:], 1):
         for other in rings[:i]:
-            pitch = min(pitch, .5*_gap(hole, other), .5*_gap(other, hole))
+            pitch = min(pitch, _gap(hole, other)/rows, _gap(other, hole)/rows)
     for loop in domain.hole_edge_uses:
         for edge, _ in loop:
             if isinstance(geometry.edges[edge].curve, Arc):
@@ -79,7 +95,12 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
             for other in users[edge]:
                 if other is not domain:
                     neighbors[edge] = other
-        pitch = _opening_pitch(geometry, domain, retry.options.max_element_growth)
+        # A third row separates two competing transitions. Continue the
+        # pattern through a shared bay within one allowed growth step.
+        growth = retry.options.max_element_growth
+        rows = 3 if compound_web(domain) else 2
+        width = rows * growth if rows == 3 else rows
+        pitch = _opening_pitch(geometry, domain, growth, rows)
         if not 0. < pitch < field.face_target(domain.face_id)*(1. - 1.e-10):
             continue
         # Snap only arithmetic noise in a length derived from projected
@@ -92,7 +113,7 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
                 continue
             line = geometry.edges[edge]
             a, b = (geometry.vertex_position(v) for v in (line.start, line.end))
-            if other.outer_area <= (2. + 1.e-10)*pitch*dist(a, b):
+            if other.outer_area <= (width + 1.e-10)*pitch*dist(a, b):
                 patch.append(other)
         patches[domain.face_id] = (pitch, patch)
         for owner in patch:

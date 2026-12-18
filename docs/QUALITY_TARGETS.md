@@ -88,7 +88,7 @@ growth limit. This includes pairs inside the existing chart-merge allowance.
 The final acceptance rules are unchanged.
 
 For a linear planar assembly with openings, a final face validator can
-reject a cell before the mesh reaches assembly. A measured shape refusal
+reject a cell before assembly or during revalidation after repair. A measured shape refusal
 on a perforated face can use the same single recovery attempt. There is
 no separate retry allowance for a later assembled failure. Callback
 exceptions, cancellation and stale geometry are terminal.
@@ -96,13 +96,18 @@ exceptions, cancellation and stale geometry are terminal.
 On recovery both strategies use the same size field and boundary registry.
 
 * The planner estimates web clearance between polygonal loops in physical
-  face coordinates. It requests two intervals across the narrowest web.
+  face coordinates. It requests two intervals across the narrowest web,
+  or three when multiple openings or an oblique outer corner compete
+  for transition space. Local smoothing on those panels targets nominal
+  adjacent growth of 1.5 before the assembled chart-merge check.
   For rounded openings it also caps the pitch at the arc radius times the
   smaller of 1.4 and the requested growth limit. Chordal clearance is an
   estimate. Arc fidelity checks still apply independently.
 * The request extends across a two-owner straight rim into a neighboring
   solid bay when its mean width (area divided by rim length) is at most
-  two pitches. Openings linked by these strips are planned together.
+  two pitches for the two-row plan. For three rows, the mean width can
+  reach three pitches times the requested growth limit. Openings linked
+  by these strips are planned together.
   When an early refusal leaves faces unmeasured, the planner includes
   unfinished openings in the same edge-connected assembly.
 * The finest incident face demand sizes each shared edge once. Explicit
@@ -116,6 +121,9 @@ On recovery both strategies use the same size field and boundary registry.
   rebuilds the complete mesh. Unpinned stations and IDs can change.
   Acceptance still requires conformity and all existing quality gates.
 
+* Adaptive Quad First can interpolate a refined oblique solid neighbor between
+  compatible opposing station chains. The tensor must pass the existing
+  cell checks. Incompatible counts retain the adaptive seed path.
 * SmartMapped (used by ANYfem Automatic on eligible plates) can reseed
   rectangular faces from registered rim spacing. Around holes it aims for
   80% spacing rounded to whole intervals. Matching short-side midpoints
@@ -156,8 +164,9 @@ change element and node IDs. See the [barge regressions](../tests/test_barge_qua
 
 On an irregular opening panel, SmartMapped reserves a transition band
 during recovery. It expands each proposed background rectangle by half
-the local grid target in each chart direction for the hole-intersection
-test. Only optional rectangles compete for this space. The boundary
+the local grid target in each chart direction when checking intersections
+with holes, outer rims and constraints. Only optional rectangles compete
+for this space. The boundary
 stations, existing constraints and protection of admitted rectangles
 remain unchanged.
 

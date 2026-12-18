@@ -795,6 +795,7 @@ def build_planar_quad_seed(
     layout_policy: str = "existing",
     cancellation_check: Callable[[str], None] | None = None,
     edge_aligned: bool = False,
+    _fit_neighbor: bool = False,
     all_quad: bool = False,
     _rim_projections=None,
 ) -> PlanarQuadSeed:
@@ -854,11 +855,12 @@ def build_planar_quad_seed(
         if regular is None and edge_aligned:
             # Opt-in generalisation: a rectangle whose sides are cut into
             # collinear source edges becomes the same station-conforming Q4
-            # tensor.  Holes, angled/curved edges and graded fields decline
+            # tensor. Recovery can also fit a skew neighbor. Holes, curved
+            # edges, incompatible station counts and graded fields decline
             # (None) to the unchanged adaptive CDT route below.
             regular = edge_aligned_seed_data(
                 geometry, domain, registry, outer, size_field, cancellation_check,
-                target_size=target_size,
+                target_size=target_size, transfinite=_fit_neighbor,
             )
     if lattice is None and regular is None and all_quad and source_aligned_cut is None:
         regular = edge_aligned_seed_data(
