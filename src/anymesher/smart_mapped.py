@@ -527,6 +527,38 @@ def _is_rectangle(points: np.ndarray) -> bool:
             and abs(lengths[1] - lengths[3]) <= _RECT_TOLERANCE * scale)
 
 
+def _growth_seed(outer, holes, constraints, *, target_size, **options):
+    """One alternate background for an oversized face. Keep every rim station."""
+    from ._smart_mapped_prototype import build_smart_mapped
+
+    if holes:
+        # More interior resolution beside short arc chords, without changing
+        # the registry, the beam stations or the public sizing field.
+        target_size *= 0.8
+    elif not constraints:
+        # A two-bay strip has no grid cell clear of both rims. The CDT can
+        # span both bays at once. Connect the two existing short-side
+        # midpoints so the prototype samples the missing middle row.
+        points = np.asarray(outer, dtype=float)
+        low, high = points.min(axis=0), points.max(axis=0)
+        axis = int(np.argmax(high - low))
+        across = 1 - axis
+        ends = []
+        for bound in (low[axis], high[axis]):
+            side = points[points[:, axis] == bound]
+            if len(side) != 3:
+                break
+            side = side[np.argsort(side[:, across])]
+            if (side[0, across] != low[across] or side[-1, across] != high[across]
+                    or abs(side[1, across] - (high[across] + low[across]) / 2) > 1e-12 * target_size):
+                break
+            ends.append(side[1])
+        on_box = np.any((points == low) | (points == high), axis=1)
+        if len(ends) == 2 and on_box.all() and high[across] - low[across] <= 2 * target_size:
+            constraints = (tuple(ends),)
+    return build_smart_mapped(outer, holes, constraints, target_size=target_size, **options)
+
+
 class SmartMappedRun:
     """Single-use state of one explicit SmartMapped generation."""
 
@@ -538,6 +570,7 @@ class SmartMappedRun:
         if initial_front not in _FRONT_POLICIES:
             raise SmartMappedRefusal(f"initial_front must be one of {_FRONT_POLICIES}")
         self._front = initial_front
+        self.growth_faces: frozenset[int] = frozenset()
         self._faces: dict[int, _FaceRun] = {}
         self._stages: dict[str, dict[int, dict[str, int]]] = {}
         self._arc_requirements: dict[int, dict[str, Any]] = {}
@@ -673,6 +706,7 @@ class SmartMappedRun:
             size_field=size_field, source_aligned_cut=source_aligned_cut,
             layout_policy=layout_policy, cancellation_check=cancellation_check,
             prototype_options=self._options, initial_front=self._front,
+            prototype_builder=_growth_seed if face in self.growth_faces else None,
         )
         state = seed.state
         footprints: list[_Footprint] = []

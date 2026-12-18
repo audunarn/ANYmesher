@@ -68,9 +68,35 @@ result = generate_hybrid_mesh_result(
 
 The sizing target is a preference. It cannot guarantee a fit, change
 explicit boundary counts or validate the whole mesh. Other construction
-methods may still be selected. Passing only `quality_options` leaves the
-grid search unchanged and applies the existing final validator, including
-its chart-merge tolerance. For a strict numerical comparison with no
+methods may still be selected. The first attempt uses the ordinary grid search.
+The final validator retains its existing chart-merge tolerance. For a strict numerical comparison with no
 merge tolerance, the [periodic tests](../tests/test_nonplanar_openings.py)
 and [material tests](../tests/test_material_rings.py) also recompute
 neighbor ratios from the published nodes.
+
+## Recovery after explicit quality rejection
+
+An explicit `quality_options` request on a complete linear planar quad route
+can make one more attempt after the ordinary result fails admission. An
+accepted result returns immediately. Both attempts use the requested
+strategy, boundary registry rules and quality limits. The standalone
+`validate_mesh_quality` function only measures and rejects.
+
+* For SmartMapped with growth violations alone, the larger cell of each
+  offending pair identifies a face to reseed. On a narrow rectangular strip,
+  two existing short-side midpoints can anchor a center row. On a face with
+  holes, the alternate interior background spacing is 80% of the requested
+  size. Rim stations retain the original size and arc fidelity rules. Regular
+  seed rectangles remain protected throughout each attempt.
+* For Quad First with maximum-angle violations alone, an affected face where
+  the optional Q5 worker was unavailable can use the separate planar
+  transition smoother. The worker status remains `UNAVAILABLE_SKIPPED`.
+  An explicit worker disable or zero remaining budget disables this recovery.
+  The same protected stations, face validation and assembled rollback checks
+  apply.
+
+The two attempts share the global Q5 call budget. On recovery,
+`mesh.hybrid_diagnostics["q5"]` records `quality_recovery` and
+`previous_worker_calls`. The retry's `budget` excludes calls already spent.
+Failure of the second attempt is terminal. Changing the interior layout may
+change element and node IDs. See the [barge regressions](../tests/test_barge_quality_recovery.py).

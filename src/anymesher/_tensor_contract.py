@@ -71,6 +71,7 @@ PARAMETERS = {
     '_evaluate_declared_junction_alignment': ('neutral', 'plate grid checks junction alignment unconditionally, other junctions refused'),
     '_refine_declared_junction_transition': ('equals', (False,)),
     '_defer_finalization': ('neutral', 'finalization timing'),
+    '_quality_retry': ('none',),
     '_respect_native_growth_limit': ('neutral', 'the tensor enforces the growth gate itself'),
     '_independent_beams': ('neutral', 'beams are refused'),
     '_nurbs_tensor': ('neutral', 'route selector'),
