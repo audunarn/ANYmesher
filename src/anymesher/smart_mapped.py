@@ -527,6 +527,125 @@ def _is_rectangle(points: np.ndarray) -> bool:
             and abs(lengths[1] - lengths[3]) <= _RECT_TOLERANCE * scale)
 
 
+def _registered_rectangle(outer, target_size, *, strip=False):
+    """Find matching station rows on a rectangular rim in chart coordinates."""
+    points = np.asarray(outer, dtype=float)
+    low, high = points.min(axis=0), points.max(axis=0)
+    tolerance = 1e-12 * target_size
+    # Shared endpoints can differ by a few ulps after projection. Classify
+    # the side with a scale-bounded tolerance but retain the exact stations.
+    eps = min(tolerance, 1.e-12 * min(high - low)) if strip else 0.
+    if not np.all(np.any((abs(points - low) <= eps) | (abs(points - high) <= eps), axis=1)):
+        return None
+    counts = []
+    sides = []
+    along = int(np.argmax(high - low))
+    for axis in range(2):
+        rows = []
+        for bound in (low[1-axis], high[1-axis]):
+            side = points[abs(points[:, 1-axis] - bound) <= eps]
+            side = side[np.argsort(side[:, axis])]
+            if (len(side) < 2 or abs(side[0, axis] - low[axis]) > eps
+                    or abs(side[-1, axis] - high[axis]) > eps):
+                return None
+            rows.append(side)
+        if (len(rows[0]) != len(rows[1])
+                or np.any(abs(rows[0][:, axis] - rows[1][:, axis]) > tolerance)):
+            # Split long rims may have different divisions. Only a chord
+            # between matching short ends is then unambiguous.
+            if axis != along:
+                return None
+            counts.append(None)
+        else:
+            counts.append(len(rows[0]) - 1)
+        sides.append(rows)
+    if counts[along] is None and counts[1 - along] != 2:
+        return None
+    return high - low, counts, sides
+
+
+def _strip_rows(outer, target_size):
+    """Connect ordered stations on the long rims of a convex four-sided strip."""
+    points = np.asarray(outer, dtype=float)
+    edges = np.roll(points, -1, axis=0) - points
+    unit = edges / np.linalg.norm(edges, axis=1)[:, None]
+    prev = np.roll(unit, 1, axis=0)
+    turns = prev[:, 0]*unit[:, 1] - prev[:, 1]*unit[:, 0]
+    corners = np.flatnonzero(abs(turns) > 1e-10)
+    if len(corners) != 4 or not (np.all(turns[corners] > 0.) or np.all(turns[corners] < 0.)):
+        return ()
+    # Unmatched divisions on a rectangle do not make it a skew strip.
+    # Pairing those stations by index could insert a long diagonal.
+    if _is_rectangle(points[corners]):
+        return ()
+    spans = np.linalg.norm(points[corners] - np.roll(points[corners], -1, axis=0), axis=1)
+    i = int(np.argmax(spans))
+    if spans[(i+2)%4] <= max(spans[(i+1)%4], spans[(i+3)%4]):
+        return ()
+    loop = np.concatenate((points, points))
+    a, b, c, d = (int(corners[k % 4]) + len(points) * (k // 4) for k in range(i, i + 4))
+    left, right = loop[a:b+1], loop[c:d+1][::-1]
+    n = min(len(left), len(right)) - 1
+    if n < 2 or abs(len(left)-len(right)) > 1:
+        return ()
+    # Ordered correspondences keep the chords disjoint. One unmatched
+    # station is left on its rim for the constrained triangulation.
+    rows = tuple((left[round(k * (len(left)-1) / n)], right[round(k * (len(right)-1) / n)])
+                 for k in range(1, n))
+    if sum(1 + math.ceil(math.dist(x, y)/target_size) for x, y in rows) > 4096:
+        return ()
+    return rows
+
+
+def _growth_seed(outer, holes, constraints, *, target_size, neighbor=False, skew_only=False, strip=False, **options):
+    """Reseed the interior from actual rim divisions without moving a station."""
+    from ._smart_mapped_prototype import _DEFAULT_MAX_GRID_CELLS, build_smart_mapped
+
+    original_size, original_constraints = target_size, constraints
+    rectangle = _registered_rectangle(outer, target_size, strip=strip)
+    if rectangle is not None and not constraints and not skew_only:
+        spans, counts, sides = rectangle
+        along = int(np.argmax(spans))
+        across = 1 - along
+        if holes and counts[along] is None:
+            target_size *= 0.8
+        elif holes:
+            pitch = spans / counts
+            # Round the finer background to whole intervals. Near an integer
+            # division threshold, a tiny change in target size should not add
+            # a row beside a fixed opening when the rim is unchanged.
+            desired = 0.8 * max(pitch)
+            divisions = np.maximum(1, np.floor(spans / desired + 0.5 + 1e-12))
+            target_size = math.nextafter(float(max(spans / divisions)), math.inf)
+        elif not neighbor or counts[across] == 2:
+            if counts[along] is not None:
+                target_size = math.nextafter(float(spans[along] / counts[along]), math.inf)
+            if (counts[across] == 2 and spans[across] < 2.5 * original_size
+                    and abs(np.diff(sides[across][0][:, across], n=2)[0]) <= 1e-12 * original_size):
+                # Use the nearest interval count, so a small change in
+                # requested size cannot disable a registered two-bay row.
+                # Anchor its missing center row at existing side stations.
+                constraints = (tuple(row[1] for row in sides[across]),)
+            elif neighbor:
+                target_size = original_size
+    elif holes:
+        # A skew rim does not align the background with the opening.
+        # Keep optional grid corners clear of its constrained segments.
+        if rectangle is None:
+            options["_opening_band"] = True
+        target_size *= 0.8
+    elif rectangle is None and not constraints:
+        constraints = _strip_rows(outer, target_size)
+    if target_size < original_size:
+        # A dense pinned rim can imply a much larger tensor than the
+        # original request. Decline optional refinement before allocation.
+        spans = np.ptp(np.asarray(outer, dtype=float), axis=0)
+        cells = math.prod(math.ceil(span / target_size) for span in spans)
+        if cells > options.get("max_grid_cells", _DEFAULT_MAX_GRID_CELLS):
+            target_size, constraints = original_size, original_constraints
+    return build_smart_mapped(outer, holes, constraints, target_size=target_size, **options)
+
+
 class SmartMappedRun:
     """Single-use state of one explicit SmartMapped generation."""
 
@@ -538,6 +657,10 @@ class SmartMappedRun:
         if initial_front not in _FRONT_POLICIES:
             raise SmartMappedRefusal(f"initial_front must be one of {_FRONT_POLICIES}")
         self._front = initial_front
+        self._strip_faces: set[int] = set()
+        self._affected_rims: set[int] = set()
+        self._reseeded_rims: set[int] = set()
+        self.growth_faces: frozenset[int] = frozenset()
         self._faces: dict[int, _FaceRun] = {}
         self._stages: dict[str, dict[int, dict[str, int]]] = {}
         self._arc_requirements: dict[int, dict[str, Any]] = {}
@@ -563,6 +686,10 @@ class SmartMappedRun:
         derived: dict[int, int] = {}
         self._arc_requirements = {}
         for domain in domains:
+            if domain.face_id in self.growth_faces:
+                self._affected_rims.update(edge for edge, _ in domain.edge_uses)
+            if domain.face_id in self.growth_faces and domain.hole_edge_uses:
+                self._reseeded_rims.update(edge for edge, _ in domain.edge_uses)
             for loop in (domain.edge_uses, *domain.hole_edge_uses):
                 for raw_edge, _forward in loop:
                     edge_id = int(raw_edge)
@@ -582,6 +709,52 @@ class SmartMappedRun:
         if not derived:
             return overrides
         return {**derived, **user}
+
+    def continue_strip_rows(self, domains, registry, field, limit, check):
+        """Continue an opening-adjacent midpoint row across compatible long rims."""
+        if not self._reseeded_rims:
+            return
+        from ._stage_cancellation import check_stage
+
+        by_rim = {}
+        pending = []
+        for domain in domains:
+            if domain.hole_edge_uses or len(domain.edge_uses) != 4:
+                continue
+            check_stage(check, "smart-mapped:strip-plan")
+            face = domain.face_id
+            h = field.face_target(face)
+            points = [domain.project(station.position)
+                      for station in registry.outer_stations(domain)]
+            rectangle = _registered_rectangle(points, h, strip=True)
+            if rectangle is None:
+                continue
+            spans, counts, sides = rectangle
+            along = int(np.argmax(spans))
+            across = 1 - along
+            width = float(spans[across])
+            if (counts[across] != 2 or not counts[along] or width >= 2.5*h
+                    or abs(np.diff(sides[across][0][:, across], n=2)[0]) > 1.e-12*h):
+                continue
+            # Mean side length for an unsplit strip versus two equal rows.
+            # Compare each registered interval, independent of rim orientation.
+            steps = np.diff(sides[along][0][:, along])
+            if not np.any(steps + width > limit*(steps + width/2)):
+                continue
+            rims = tuple(edge for edge, _ in domain.edge_uses
+                         if math.isclose(math.dist(registry.chain(edge)[0].position,
+                                                   registry.chain(edge)[-1].position),
+                                         spans[along], rel_tol=1.e-12))
+            if len(rims) != 2:
+                continue
+            for edge in rims:
+                by_rim.setdefault(edge, []).append((face, rims))
+            if any(edge in self._reseeded_rims for edge, _ in domain.edge_uses):
+                pending.extend(rims)
+        while pending:
+            for face, rims in by_rim.pop(pending.pop(), ()):
+                self._strip_faces.add(face)
+                pending.extend(rims)
 
     def record_boundary_divisions(self, registry: Any) -> None:
         """Verify and report the registry's final arc divisions (fail closed)."""
@@ -668,11 +841,24 @@ class SmartMappedRun:
         face = int(face_id)
         if face in self._faces:
             raise SmartMappedAdapterError(f"smart mapped seed requested twice for face {face}")
+        builder = _growth_seed if face in self.growth_faces else None
+        if face in self._strip_faces:
+            from functools import partial
+            builder = partial(_growth_seed, strip=True)
+        # Continue skew rows across a shared edge. Only a refined opening
+        # also needs the adjacent rectangular two-bay row.
+        if (builder is None and self._affected_rims and domain is not None
+                and not domain.hole_edge_uses
+                and any(edge in self._affected_rims for edge, _ in domain.edge_uses)):
+            from functools import partial
+            near_hole = any(edge in self._reseeded_rims for edge, _ in domain.edge_uses)
+            builder = partial(_growth_seed, neighbor=True, skew_only=not near_hole)
         seed, prototype, diagnostics = build_smart_mapped_planar_seed(
             geometry, face, target_size, domain=domain, registry=registry,
             size_field=size_field, source_aligned_cut=source_aligned_cut,
             layout_policy=layout_policy, cancellation_check=cancellation_check,
             prototype_options=self._options, initial_front=self._front,
+            prototype_builder=builder,
         )
         state = seed.state
         footprints: list[_Footprint] = []

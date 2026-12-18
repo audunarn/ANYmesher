@@ -68,9 +68,98 @@ result = generate_hybrid_mesh_result(
 
 The sizing target is a preference. It cannot guarantee a fit, change
 explicit boundary counts or validate the whole mesh. Other construction
-methods may still be selected. Passing only `quality_options` leaves the
-grid search unchanged and applies the existing final validator, including
-its chart-merge tolerance. For a strict numerical comparison with no
+methods may still be selected. The first attempt uses the ordinary grid search.
+The final validator retains its existing chart-merge tolerance. For a strict numerical comparison with no
 merge tolerance, the [periodic tests](../tests/test_nonplanar_openings.py)
 and [material tests](../tests/test_material_rings.py) also recompute
 neighbor ratios from the published nodes.
+
+## Recovery after explicit quality rejection
+
+An explicit `quality_options` request on a complete linear planar quad route
+can make one more attempt after the ordinary result fails admission. An
+accepted result returns immediately. Both attempts use the requested
+strategy, boundary registry rules and quality limits. The standalone
+`validate_mesh_quality` function only measures and rejects.
+
+Shape and growth failures can occur together. Recovery uses every failed
+shape and, when growth fails, both cells of every pair above the requested
+growth limit. This includes pairs inside the existing chart-merge allowance.
+The final acceptance rules are unchanged.
+
+For a linear planar assembly with openings, a final face validator can
+reject a cell before the mesh reaches assembly. A measured shape refusal
+on a perforated face can use the same single recovery attempt. There is
+no separate retry allowance for a later assembled failure. Callback
+exceptions, cancellation and stale geometry are terminal.
+
+On recovery both strategies use the same size field and boundary registry.
+
+* The planner estimates web clearance between polygonal loops in physical
+  face coordinates. It requests two intervals across the narrowest web.
+  For rounded openings it also caps the pitch at the arc radius times the
+  smaller of 1.4 and the requested growth limit. Chordal clearance is an
+  estimate. Arc fidelity checks still apply independently.
+* The request extends across a two-owner straight rim into a neighboring
+  solid bay when its mean width (area divided by rim length) is at most
+  two pitches. Openings linked by these strips are planned together.
+  When an early refusal leaves faces unmeasured, the planner includes
+  unfinished openings in the same edge-connected assembly.
+* The finest incident face demand sizes each shared edge once. Explicit
+  edge counts and canonical parameters remain binding. Finer entity
+  requests and spatial refinement zones still apply. An oversized
+  background grid cancels the optional size plan before allocation.
+  The existing route can still try interior recovery on the original field.
+* `mesh.hybrid_diagnostics["q5"]["planned_face_sizes"]` is present when
+  recovery requests local sizes. Its keys are working face IDs and its
+  values are target lengths, not measured element lengths. The retry
+  rebuilds the complete mesh. Unpinned stations and IDs can change.
+  Acceptance still requires conformity and all existing quality gates.
+
+* SmartMapped (used by ANYfem Automatic on eligible plates) can reseed
+  rectangular faces from registered rim spacing. Around holes it aims for
+  80% spacing rounded to whole intervals. Matching short-side midpoints
+  can anchor a center row on a two-bay strip, including a strip sharing
+  an edge with a refined opening face. On convex four-sided strips with
+  sloping stiffeners, ordered stations on opposing long sides can anchor
+  interior rows if the station counts differ by at most one. This can
+  extend to directly adjacent skew strips. The grid budget, rim stations,
+  arc fidelity and protection of regular seed rectangles still apply.
+* Both SmartMapped and Quad First can smooth planar transitions on affected
+  faces. The search prioritizes hard violations, then aims for angles of
+  20–145 degrees, aspect ratio at most 3.5 and growth at most 1.40.
+  Stricter requested bounds take priority. These are search targets.
+  Passing meshes return immediately even when they miss these targets.
+  Protected nodes, physical quality checks and assembled rollback still
+  constrain the search.
+* An unavailable Q5 worker retains its status. Explicit worker disable or
+  zero remaining budget disables transition smoothing during recovery.
+  SmartMapped can still reseed the interior.
+
+The two attempts share the global Q5 call budget. On recovery,
+`mesh.hybrid_diagnostics["q5"]` records `quality_recovery` and
+`previous_worker_calls`. The retry's `budget` excludes calls already spent.
+Failure of the second attempt is terminal. Changing the interior layout may
+change element and node IDs. See the [barge regressions](../tests/test_barge_quality_recovery.py).
+
+## Automatic transitions around planar openings
+
+On an irregular opening panel, SmartMapped reserves a transition band
+during recovery. It expands each proposed background rectangle by half
+the local grid target in each chart direction for the hole-intersection
+test. Only optional rectangles compete for this space. The boundary
+stations, existing constraints and protection of admitted rectangles
+remain unchanged.
+
+On a rectangular strip with matching midpoint stations on the short
+sides, a center row can halve the transverse width of a quad. For width
+`w` and registered longitudinal step `s`, the estimated ratio of mean
+side lengths is `(s + w) / (s + w/2)`. When this exceeds the requested
+growth limit, the planner continues the midpoint row through compatible
+four-edge strips connected along their long rims. The estimate only
+selects candidates. The assembled physical quality checks remain decisive.
+
+These rules address the [oblique member and adjacent deck strip examples](../tests/test_opening_sizes.py).
+They do not guarantee feasibility for arbitrary openings or pinned counts.
+The public chart-merge allowance is unchanged. The focused planar examples
+also check raw neighboring growth without that allowance.

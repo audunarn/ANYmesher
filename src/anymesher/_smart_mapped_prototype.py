@@ -116,11 +116,15 @@ def _segment_hits_box(a,b,box):
     return any(_intersects(a,b,c,d) for c,d in _edges(box))
 
 
+_DEFAULT_MAX_GRID_CELLS = 4096
+
+
 def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
-                       max_grid_cells=4096, max_work=20_000_000,
+                       max_grid_cells=_DEFAULT_MAX_GRID_CELLS, max_work=20_000_000,
                        cancellation_check=None, enable_pairing=True,
                        enable_smoothing=True, improvement_budget=8192,
-                       enable_refinement=True, refinement_budget=16):
+                       enable_refinement=True, refinement_budget=16,
+                       _opening_band=False):
     """Return fixed-station Q4/T3 material for a simple planar polygon.
 
     Constraints are straight endpoint pairs, sampled to the nominal target size.
@@ -253,6 +257,11 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
     retained = []
     retained_indices = []
     barriers = (*authored_edges,*segments)
+    # Reserve a transition band before admitting any regular rectangles.
+    # Only the hole barriers see the enlarged box. No extra CDT constraints
+    # or candidate cells are generated and the normal work meter still applies.
+    margin = .5*h if _opening_band else 0.
+    opening_edges = {edge for hole in holes for edge in _edges(hole)} if margin else set()
     for j in range(ny):
         if cancellation_check is not None:
             cancellation_check("smart-mapped:background-row")
@@ -262,9 +271,13 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
             # Full-segment intersection, not cell-center deletion: a tiny hole
             # wholly inside one background cell still removes that cell.
             hit = False
+            if margin:
+                expanded = tuple((x+dx*margin, y+dy*margin)
+                                 for (x,y),(dx,dy) in zip(box, ((-1,-1),(1,-1),(1,1),(-1,1))))
             for a,b in barriers:
                 work.step()
-                if (_segment_hits_box(a,b,box)
+                test_box = expanded if margin and (a,b) in opening_edges else box
+                if (_segment_hits_box(a,b,test_box)
                         or any(_point_on_segment(point,a,b,cdt_epsilon) for point in box)):
                     hit = True
                     break

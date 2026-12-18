@@ -53,7 +53,7 @@ a valid quad-first fallback.
 | Family | Use `element_policy` and optional `face_element_policies` with automatic strategy selection. Choices are `quad-first`, `all-quad` and `triangle-only`. Overrides alone default other selected faces to quad-first. Omit both to keep normal strategy selection. |
 | Order | `linear` uses Q4/T3 shells and B2 beams. `quadratic` uses Q8/T6 and B3 where supported. [Material certification](QUADRATIC_MATERIAL_CONTRACT.md) requires current evidence for the final cells. |
 | Geometry | `mutation_policy` defaults to `GeometryMutationPolicy.READ_ONLY`. Use `WORKING_COPY` only for a disposable isolated closure. `overlap_policy` defaults to `OverlapPolicy.CONNECT_DECLARED`. |
-| Quality | `quality_options` controls final admission. The [angle and growth rules](QUALITY_TARGETS.md) apply independently of the requested quad fraction. |
+| Quality | `quality_options` controls final admission. SmartMapped and Quad First can respond to rejected linear planar meshes with [one recovery attempt](QUALITY_TARGETS.md#recovery-after-explicit-quality-rejection). For linear planar openings this can change unpinned edge counts and local face sizes. Inspect `mesh.hybrid_diagnostics["q5"].get("planned_face_sizes", {})` for proposed face targets. The [angle and growth rules](QUALITY_TARGETS.md) apply independently of the requested quad fraction. |
 | Audit | `certification_mode` defaults to `CertificationMode.NONE`. Use `INTERACTIVE` for interactive auditing or `STRICT` when a failed source audit must stop publication. Check `result.certifiable`. |
 | Cancellation | `cancellation_check(phase)` can request cancellation by returning true at a cooperative checkpoint. Discard the interrupted attempt. |
 
