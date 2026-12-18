@@ -5699,6 +5699,16 @@ def _quad_first_execute_faces(
     except MeshError as exc:
         _preserve_stage_cancellation(exc)
         raise QuadPublicUnsupported(str(exc)) from exc
+    planned_sizes = {}
+    if quality_retry is not None:
+        from .quad.opening_sizes import plan_opening_sizes
+        quad_size_field, planned_sizes = plan_opening_sizes(
+            geometry, domains, quad_size_field, quality_retry, cancellation_check)
+        opening_faces = frozenset(d.face_id for d in domains
+                                  if d.hole_edge_uses and d.face_id in planned_sizes)
+        quality_retry = replace(quality_retry, faces=quality_retry.faces | opening_faces)
+        if smart_mapped is not None:
+            smart_mapped.growth_faces = quality_retry.faces
     registry_overrides = overrides
     if smart_mapped is not None:
         # SmartMapped boundary profile: internally derived arc divisions enter
@@ -5725,6 +5735,10 @@ def _quad_first_execute_faces(
         _refusal_context.ringed = bool(registry.ring_edges)
     if smart_mapped is not None:
         smart_mapped.record_boundary_divisions(registry)
+        if quality_retry is not None:
+            smart_mapped.continue_strip_rows(
+                domains, registry, quad_size_field, quality_retry.options.max_element_growth,
+                cancellation_check)
 
     point_seed_cuts: dict[int, tuple[float, float]] = {}
     point_attachment_face_id: int | None = None
@@ -5932,10 +5946,23 @@ def _quad_first_execute_faces(
         if domain.face_id in _chart_triangles:
             from .quad._graded_grid import triangulate_grid
             state = triangulate_grid(state, cancellation_check)
-        validation = timed_quad_call("front_validation", validate_planar_quad_result,
-            state, face=domain.face_id, reference_area=seed.discrete_area, seed=seed,
-            t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
-        )
+        try:
+            validation = timed_quad_call("front_validation", validate_planar_quad_result,
+                state, face=domain.face_id, reference_area=seed.discrete_area, seed=seed,
+                t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
+            )
+        except QuadQualityRejected as error:
+            import os
+            # Only the final physical cell gate can request pre-assembly recovery.
+            # The ordinary pass may already have consumed part of the Q5 budget.
+            if (quality_retry is None and getattr(error, "cell_uv", None)
+                    and domain.hole_edge_uses and all(type(d) is PlanarQuadDomain for d in domains)
+                    and (smart_mapped is not None or
+                         (q5_budget_remaining and q5_report.status != "DISABLED"
+                          and os.environ.get("ANYMESH_Q5_DISABLE_WORKER") != "1"))):
+                error._opening_failure = (domain.face_id, q5_budget_total - q5_budget_remaining,
+                                          frozenset(face_validation))
+            raise
         face_driver[domain.face_id] = driven.report.to_dict()
         face_driver[domain.face_id]["residual_flips"] = flip_report.to_dict()
         face_driver[domain.face_id]["seed_triangulation_backend"] = (
@@ -6297,6 +6324,8 @@ def _quad_first_execute_faces(
     }
 
     if quality_retry is not None:
+        if planned_sizes:
+            q5_diagnostics["planned_face_sizes"] = planned_sizes
         q5_diagnostics["previous_worker_calls"] = quality_retry.previous_worker_calls
         q5_diagnostics["quality_recovery"] = (
             "smart_mapped_background" if smart_mapped is not None else "planar_transition"
@@ -6916,6 +6945,8 @@ class _QuadQualityRecovery:
     faces: frozenset[int]
     previous_worker_calls: int
     options: StructuredMeshingOptions
+    early: bool = False
+    completed_faces: frozenset[int] = frozenset()
 
 
 def _quality_recovery(mesh, report, smart, options):
@@ -6986,25 +7017,63 @@ def _admit_requested_quality(function):
                 result = _admit_quad_result(source, revision, result, kwargs)
             return result
 
-        result = attempt()
-        if options is None:
-            return result
         check = kwargs.get("cancellation_check")
+        try:
+            result = attempt()
+        except QuadQualityRejected as error:
+            _preserve_stage_cancellation(error)
+            failure = getattr(error, "_opening_failure", None)
+            if (not recover or failure is None or not getattr(error, "quad_generation_failure", False)
+                    or source.revision != revision):
+                raise
+            face, spent, completed = failure
+            retry = _QuadQualityRecovery(frozenset({face}), spent, options, early=True,
+                                         completed_faces=completed)
+        else:
+            if options is None:
+                return result
+            try:
+                validate_mesh_quality(source, result.mesh, quality_options=options, cancellation_check=check)
+                return result
+            except MeshError as error:
+                _preserve_stage_cancellation(error)
+                report = getattr(error, "_quality_report", None)
+                if not recover or report is None or source.revision != revision:
+                    raise
+                retry = _quality_recovery(result.mesh, report, smart, options)
+                if retry is None:
+                    raise
+
+        view = GeometryMeshingView(source)
+        _check_cancellation(check, "quad-first:quality-recovery")
+        view.assert_current()
+        try:
+            result = attempt(_quality_retry=retry)
+        except QuadQualityRejected as error:
+            _preserve_stage_cancellation(error)
+            if getattr(error, "quad_generation_failure", False):
+                error.add_note("One quality recovery exhausted during face validation.")
+            raise
         try:
             validate_mesh_quality(source, result.mesh, quality_options=options, cancellation_check=check)
         except MeshError as error:
             _preserve_stage_cancellation(error)
             report = getattr(error, "_quality_report", None)
-            if not recover or report is None or source.revision != revision:
-                raise
-            retry = _quality_recovery(result.mesh, report, smart, options)
-            if retry is None:
-                raise
-            view = GeometryMeshingView(source)
-            _check_cancellation(check, "quad-first:quality-recovery")
-            view.assert_current()
-            result = attempt(_quality_retry=retry)
-            validate_mesh_quality(source, result.mesh, quality_options=options, cancellation_check=check)
+            if report is not None:
+                # Preserve the public refusal and its measured report. Identify
+                # limiting owners even when the new failure moved across a rim.
+                failed = set(report["poor_element_ids"])
+                failed.update(cell for a, b, _ in report["growth_violation_pairs"] for cell in (a, b))
+                owners = sorted(f for f, cells in result.mesh.elements_of_face.items()
+                                if not failed.isdisjoint(cells))
+                pins = sorted(int(edge) for edge in (kwargs.get("overrides") or {}))
+                error.add_note(
+                    f"One quality recovery exhausted on faces {owners[:16]} "
+                    f"({len(owners)} identified). Measured angles {report['minimum_angle']:.6g}"
+                    f" to {report['maximum_angle']:.6g}, aspect {report['maximum_aspect_ratio']:.6g}, "
+                    f"growth {report['maximum_adjacent_element_growth']:.6g}. "
+                    f"Preserved division overrides on {len(pins)} edges {pins[:16]}.")
+            raise
         return result
     return admitted
 
