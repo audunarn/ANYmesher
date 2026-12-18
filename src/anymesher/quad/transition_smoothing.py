@@ -232,7 +232,10 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
             pair_at[cid].add(pair)
 
     max_angle, min_angle, max_aspect, min_jacobian = 150., 15., 4., .2
-    growth_limit = _GROWTH_LIMIT
+    # Seek nominal spacing inside a complex opening chart. The full-shell
+    # veto still uses its original chart-merge tolerance.
+    from .opening_sizes import compound_web
+    growth_limit = 1.5 if domain.hole_edge_uses and compound_web(domain) else _GROWTH_LIMIT
     if recovery_policy is not None:
         policy = recovery_policy.quality_policy
         max_angle = min(max_angle, policy.maximum_angle)

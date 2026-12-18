@@ -210,3 +210,99 @@ def test_opening_row_continues_through_neighboring_deck_strips(size, reverse):
         assert len(mesh.elements_of_face[face]) == 6
         assert all(i in mesh.quads for i in mesh.elements_of_face[face])
     assert len(mesh.nodes_of_edge[side]) == 4
+
+
+def _paired_web():
+    g = GeometryModel()
+    a, b, c, d, e, f = g.add_points([(x, y, 0.) for x, y in (
+        (0., 0.), (4.6, 0.), (4.47, 2.5), (0., 2.5), (5.26, 0.), (5.18, 2.5))])
+    edge = g.add_line(c, b)
+    left = g.add_face((g.add_line(a, b), edge, g.add_line(c, d), g.add_line(d, a)))
+    right = g.add_face((edge, *g.add_polyline((b, e, f, c))))
+    holes = []
+    for x, y, width, height, r in ((1.22, 1.19, 1.36, 1.12, .24), (3.19, 1.3, 1.48, 1.04, .22)):
+        lo, hi, top, base = x-width/2, x+width/2, y+height/2, y-height/2
+        corners = g.add_points([(u, v, 0.) for u, v in (
+            (lo, base+r), (lo, top-r), (lo+r, top), (hi-r, top),
+            (hi, top-r), (hi, base+r), (hi-r, base), (lo+r, base))])
+        k = r * (1 - math.sqrt(.5))
+        mid = g.add_points([(u, v, 0.) for u, v in (
+            (lo+k, top-k), (hi-k, top-k), (hi-k, base+k), (lo+k, base+k))])
+        loop = []
+        for i, u in enumerate(corners):
+            v = corners[(i+1) % len(corners)]
+            segment = g.add_arc(u, mid[i//2], v) if i % 2 else g.add_line(u, v)
+            loop.append(OrientedEdge(segment, True))
+        holes.append(tuple(loop))
+    trim_face(g, left, holes)
+    return g, edge, left, right
+
+
+@pytest.mark.parametrize("strategy", ["native", "smart_mapped"])
+@pytest.mark.parametrize("size", [.25, .374, .625])
+def test_paired_web_and_tapered_strip(size, strategy, unavailable_q5):
+    g, edge, left, right = _paired_web()
+    stages = []
+    mesh = _request(g, size, strategy, layout_policy="adaptive", beam_edges=(edge,),
+                    cancellation_check=stages.append)
+    q5 = mesh.hybrid_diagnostics["q5"]
+    retries = stages.count("quad-first:quality-recovery")
+    assert retries <= 1
+    if retries:
+        assert q5["planned_face_sizes"] == {left: .18, right: .18}
+        assert q5["worker_calls"] + q5["previous_worker_calls"] <= 8
+    else:
+        assert "quality_recovery" not in q5
+        assert q5["worker_calls"] <= 8
+    assert not hybrid._element_growth(mesh, limit=1.5)[1]
+    chain = mesh.nodes_of_edge[edge]
+    segments = {frozenset(pair) for pair in zip(chain, chain[1:])}
+    assert segments == {frozenset(mesh.beams[i]) for i in mesh.elements_of_edge[edge]}
+    for face in (left, right):
+        sides = set()
+        for cell in mesh.elements_of_face[face]:
+            body = mesh.corners_of(cell)
+            sides.update(frozenset(pair) for pair in zip(body, body[1:] + body[:1]))
+        assert segments <= sides
+
+
+def test_paired_web_plan_is_independent_of_face_order():
+    g, _, left, right = _paired_web()
+    for reverse in (False, True):
+        _, sizes = _plan(g, reverse=reverse)
+        assert sizes == {left: .18, right: .18}
+
+
+def test_repaired_opening_refusal_spends_only_one_retry(monkeypatch, unavailable_q5):
+    # Force the final revalidation gate independently of the available
+    # optimizer and whether the physical repair moves a node on this host.
+    g, edge, left, _ = _paired_web()
+    validate = hybrid.validate_planar_quad_result
+    stages = []
+    refusals = []
+
+    def reject_final(state, **kwargs):
+        if kwargs["face"] == left and kwargs.get("seed") is None:
+            refusals.append(left)
+            error = QuadQualityRejected("repaired cell rejected")
+            error.cell_uv = tuple(state.position(n) for n in state.cell(next(iter(state.cells))))
+            raise error
+        return validate(state, **kwargs)
+
+    monkeypatch.setattr(hybrid, "validate_planar_quad_result", reject_final)
+    with pytest.raises(QuadQualityRejected, match="repaired cell rejected"):
+        _request(g, .625, "native", layout_policy="adaptive", beam_edges=(edge,),
+                 certification_mode="strict", cancellation_check=stages.append)
+    assert refusals == [left, left]
+    assert stages.count("quad-first:quality-recovery") == 1
+
+
+def test_split_rectangular_rims_do_not_trigger_oblique_interpolation():
+    from anymesher.quad.opening_sizes import has_oblique_corner
+
+    g = _opening()
+    panel = hybrid.PlanarQuadDomain.from_geometry(g, min(g.faces))
+    assert len(panel.outer_chart) > 4
+    assert not has_oblique_corner(panel)
+    g, _, _, neighbor = _paired_web()
+    assert has_oblique_corner(hybrid.PlanarQuadDomain.from_geometry(g, neighbor))

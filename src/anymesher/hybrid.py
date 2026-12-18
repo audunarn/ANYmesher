@@ -5833,6 +5833,21 @@ def _quad_first_execute_faces(
     next_element_id = 0
 
     refusal = _QuadFaceRefusalContext() if _refusal_context is None else _refusal_context
+
+    def record_opening_failure(error, domain, *, aligned, status):
+        # Final physical refusal can occur on the seed or after assembly
+        # repairs. In either case charge all work spent up to that gate.
+        import os
+        if (quality_retry is None and getattr(error, "cell_uv", None)
+                and domain.hole_edge_uses and all(type(d) is PlanarQuadDomain for d in domains)
+                and (smart_mapped is not None or
+                     (q5_budget_remaining and not aligned and (reserve or status != "DISABLED")
+                      and os.environ.get("ANYMESH_Q5_DISABLE_WORKER") != "1"))):
+            error._opening_failure = (domain.face_id, q5_budget_total - q5_budget_remaining,
+                                      frozenset(face_validation))
+            if reserve:
+                error._transition_faces = _moved_quad_faces(face_q5)
+
     for domain in domains:
         refusal.domain = domain
         _check_cancellation(cancellation_check, "quad-first:face-seed")
@@ -5847,6 +5862,12 @@ def _quad_first_execute_faces(
         if (smart_mapped is None and (domain.face_id in _all_quad_faces
                 or domain.face_id in registry.graded_faces or domain.face_id in registry.strip_faces)):
             seed_extra["all_quad"] = True
+        if (domain.face_id in planned_sizes and seed_extra.get("edge_aligned")
+                and not domain.hole_edge_uses):
+            # Preserve the rectangular seed's station fractions and aspect
+            # checks. Coons interpolation is only for oblique neighbors.
+            from .quad.opening_sizes import has_oblique_corner
+            seed_extra["_fit_neighbor"] = has_oblique_corner(domain)
         rim_rows = {}
         if smart_mapped is None and type(domain) in (CylindricalQuadDomain, ConicalQuadDomain):
             seed_extra["_rim_projections"] = station_objects, rim_rows
@@ -5959,19 +5980,8 @@ def _quad_first_execute_faces(
                 t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
             )
         except QuadQualityRejected as error:
-            import os
-            # Only the final physical cell gate can request pre-assembly recovery.
-            # The ordinary pass may already have consumed part of the Q5 budget.
-            if (quality_retry is None and getattr(error, "cell_uv", None)
-                    and domain.hole_edge_uses and all(type(d) is PlanarQuadDomain for d in domains)
-                    and (smart_mapped is not None or
-                         (q5_budget_remaining and edge_aligned_record is None
-                          and (reserve or q5_report.status != "DISABLED")
-                          and os.environ.get("ANYMESH_Q5_DISABLE_WORKER") != "1"))):
-                error._opening_failure = (domain.face_id, q5_budget_total - q5_budget_remaining,
-                                          frozenset(face_validation))
-                if reserve:
-                    error._transition_faces = _moved_quad_faces(face_q5)
+            record_opening_failure(error, domain, aligned=edge_aligned_record is not None,
+                                   status=q5_report.status)
             raise
         face_driver[domain.face_id] = driven.report.to_dict()
         face_driver[domain.face_id]["residual_flips"] = flip_report.to_dict()
@@ -6242,10 +6252,15 @@ def _quad_first_execute_faces(
             positions = {n: domain.project(mesh.nodes[n]) for n in sorted(nodes)}
             final = QuadMeshState(nodes=positions, cells=cells)
             refusal.domain = domain
-            face_validation[face] = validate_planar_quad_result(
-                final, face=face, reference_area=face_validation[face]["reference_area"],
-                t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
-            ).to_dict()
+            try:
+                face_validation[face] = validate_planar_quad_result(
+                    final, face=face, reference_area=face_validation[face]["reference_area"],
+                    t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
+                ).to_dict()
+            except QuadQualityRejected as error:
+                record_opening_failure(error, domain, aligned="edge_aligned_seed" in face_driver[face],
+                                       status=face_q5[face]["status"])
+                raise
             refusal.domain = None
     q4_reports = tuple(face_q4.values())
     q4_statuses = tuple(str(item["status"]) for item in q4_reports)

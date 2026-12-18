@@ -258,10 +258,10 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
     retained_indices = []
     barriers = (*authored_edges,*segments)
     # Reserve a transition band before admitting any regular rectangles.
-    # Only the hole barriers see the enlarged box. No extra CDT constraints
+    # Include oblique outer edges so the last fixed row cannot pinch the
+    # transition against a shared rim. No extra CDT constraints
     # or candidate cells are generated and the normal work meter still applies.
     margin = .5*h if _opening_band else 0.
-    opening_edges = {edge for hole in holes for edge in _edges(hole)} if margin else set()
     for j in range(ny):
         if cancellation_check is not None:
             cancellation_check("smart-mapped:background-row")
@@ -271,12 +271,12 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
             # Full-segment intersection, not cell-center deletion: a tiny hole
             # wholly inside one background cell still removes that cell.
             hit = False
+            test_box = box
             if margin:
-                expanded = tuple((x+dx*margin, y+dy*margin)
+                test_box = tuple((x+dx*margin, y+dy*margin)
                                  for (x,y),(dx,dy) in zip(box, ((-1,-1),(1,-1),(1,1),(-1,1))))
             for a,b in barriers:
                 work.step()
-                test_box = expanded if margin and (a,b) in opening_edges else box
                 if (_segment_hits_box(a,b,test_box)
                         or any(_point_on_segment(point,a,b,cdt_epsilon) for point in box)):
                     hit = True
