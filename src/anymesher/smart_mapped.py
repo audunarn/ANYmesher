@@ -834,6 +834,11 @@ class SmartMappedRun:
         record.pin_report["released"] = len(extras)
 
     # -- seeding ---------------------------------------------------------
+    @property
+    def transition_budget(self):
+        from ._smart_mapped_prototype import _DEFAULT_MAX_GRID_CELLS
+        return 0 if self._options else _DEFAULT_MAX_GRID_CELLS
+
     def seed_builder(self, geometry, face_id, target_size, *, domain=None, registry=None,
                      size_field=None, source_aligned_cut=None, layout_policy="existing",
                      cancellation_check=None):
@@ -842,6 +847,17 @@ class SmartMappedRun:
         if face in self._faces:
             raise SmartMappedAdapterError(f"smart mapped seed requested twice for face {face}")
         builder = _growth_seed if face in self.growth_faces else None
+        if builder is not None and domain is not None and domain.hole_edge_uses:
+            from .quad.opening_sizes import ring_has_oblique_corner, unaligned_rim
+            if unaligned_rim(domain):
+                from functools import partial
+                # A skew polygon has no orthogonal corner lattice to
+                # continue. Use the same spacing as a skew outer panel.
+                skew = any(
+                    all(e not in domain.curved_hole_edges for e, _ in uses)
+                    and ring_has_oblique_corner(hole)
+                    for hole, uses in zip(domain.hole_charts, domain.hole_edge_uses))
+                builder = partial(_growth_seed, _opening_band=True, skew_only=skew)
         if face in self._strip_faces:
             from functools import partial
             builder = partial(_growth_seed, strip=True)
@@ -853,6 +869,10 @@ class SmartMappedRun:
             from functools import partial
             near_hole = any(edge in self._reseeded_rims for edge, _ in domain.edge_uses)
             builder = partial(_growth_seed, neighbor=True, skew_only=not near_hole)
+        if registry is not None and face in registry.cut_grids and not self._options:
+            from functools import partial
+            from ._smart_mapped_prototype import build_smart_mapped
+            builder = partial(build_smart_mapped, _transition=registry.cut_grids[face])
         seed, prototype, diagnostics = build_smart_mapped_planar_seed(
             geometry, face, target_size, domain=domain, registry=registry,
             size_field=size_field, source_aligned_cut=source_aligned_cut,

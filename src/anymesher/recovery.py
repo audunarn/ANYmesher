@@ -235,8 +235,35 @@ def _quad_first_honours(first: Mapping[str, Any]) -> bool:
                 or preparation.automatic_member_sheet_connections)
 
 
+def _local_panel_rejection(geometry, first, error):
+    """Limit the extra Automatic handoff to measured failures on refined panels."""
+    from anygeometry.surfaces import Cylinder, Plane
+    from .refinement import Refinement
+    if not ((getattr(error, "_requested_quality_rejection", False)
+             and getattr(error, "_quality_report", None)) or isinstance(error, S3RepairError)):
+        return False
+    controls = first.get("refinements")
+    if (not controls or first.get("quality_options") is None or first.get("overrides")
+            or geometry.attachments or first.get("beam_edges") or first.get("member_ids")
+            or any(not isinstance(r, Refinement) or (r.mode == "override"
+                   and r.ref.kind != "face") for r in controls)):
+        return False
+    selected = first.get("face_ids")
+    ids = tuple(geometry.faces) if selected is None else selected
+    if len(ids) < 2:
+        return False
+    edges = set()
+    for key in ids:
+        face = geometry.faces[key]
+        if (face.holes or len(face.loop) != 4 or face.parameterization is not None
+                or not isinstance(face.surface, (Cylinder, Plane))):
+            return False
+        edges.update(use.edge for use in face.loop)
+    return len(edges) < 4 * len(ids)
+
+
 def _seeding_fallback_recipe(first: Mapping[str, Any]) -> dict[str, Any]:
-    """The quad-first request tried when Automatic's seeding equations have no solution."""
+    """The adaptive quad-first request tried after an eligible Automatic refusal."""
 
     from .quad.options import QuadMeshingOptions
 
@@ -652,7 +679,8 @@ def generate_automatic_mesh_result(
         except (MeshError, SeedingConflict) as error:
             if error is callback_error:
                 raise
-            if seeding_fallback_allowed and _seeding_infeasibility(error):
+            if seeding_fallback_allowed and (_seeding_infeasibility(error) or (
+                    method == "auto" and _local_panel_rejection(geometry, first, error))):
                 # Automatic has no quad-first step of its own.  Its native
                 # recipe is skipped: it would publish an all-triangle mesh.
                 seeding_refusal = error

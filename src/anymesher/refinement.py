@@ -424,9 +424,14 @@ def _nearest_distance(points: np.ndarray, sources: np.ndarray) -> np.ndarray:
     chunk = max(1, 4_000_000 // max(len(points), 1))
     for start in range(0, len(sources), chunk):
         block = sources[start : start + chunk]
-        gaps = np.linalg.norm(points[:, None, :] - block[None, :, :], axis=2)
-        nearest = np.minimum(nearest, gaps.min(axis=1))
-    return nearest
+        # Match the Euclidean norm's reduction order. The differences are
+        # private, so reuse them and take only one square root per query.
+        delta = points[:, None, :] - block[None, :, :]
+        np.square(delta, out=delta)
+        squared = np.add.reduce(delta, axis=2)
+        nearest = np.minimum(nearest, squared.min(axis=1))
+        del delta, squared
+    return np.sqrt(nearest)
 
 
 def refine_around(
