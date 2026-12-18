@@ -5,6 +5,7 @@ reference published shell element IDs. Q5 exposes both resident and global node
 lists. The quadratic certificate contains global midpoint nodes.
 """
 from copy import deepcopy
+from functools import partial
 
 from .errors import MeshError
 from .regional_update import (_as_int, _boolean, _count, _finite, _geometry_face_key,
@@ -57,20 +58,43 @@ _TRANSITION_OPTIONAL = {**NUMBER("max_displacement proposed_excess"), "global_mo
                                             "status": _string}}
 
 
-def _transition(value, path):
+def _recovery_route(value, path):
+    _string(value, path)
+    if value not in ("smart_mapped_background", "planar_transition"):
+        raise MeshError(f"{path} has unknown recovery route {value!r}")
+
+
+def _transition(value, path, *, recovery):
     row = _mapping(value, path)
-    _validate_report(row, path, {**_TRANSITION, **{k:v for k,v in _TRANSITION_OPTIONAL.items() if k in row}})
+    schema = {**_TRANSITION, **{k:v for k,v in _TRANSITION_OPTIONAL.items() if k in row}}
+    if recovery and 'stage' in row:
+        _string(row['stage'], f'{path}.stage')
+        if row['stage'] != 'explicit_quality_recovery':
+            raise MeshError(f'{path} has unknown recovery stage')
+        schema['stage'] = _string
+        # Early exits can precede the calculation of smoothing targets.
+        if 'recovery_targets' in row:
+            schema['recovery_targets'] = NUMBER("minimum_angle maximum_angle maximum_aspect_ratio growth")
+    _validate_report(row, path, schema)
 
 
-def _q5_face(value, path):
+def _q5_face(value, path, *, recovery):
+    value = _mapping(value, path)
     schema = {**_Q5, 'resident_moved_node_ids': [_count]}
     if 'transition_quality' in value:
-        schema['transition_quality'] = _transition
+        schema['transition_quality'] = partial(_transition, recovery=recovery)
     _validate_report(value, path, schema)
 
 
 def _map_q5(report, ids):
-    _validate_report(report, 'q5', {**_Q5, 'faces': _face_map(_q5_face)})
+    recovery = 'quality_recovery' in _mapping(report, 'q5')
+    schema = {**_Q5, 'faces': _face_map(partial(_q5_face, recovery=recovery))}
+    if recovery:
+        schema.update(quality_recovery=_recovery_route, previous_worker_calls=_count)
+        if 'planned_face_sizes' in report:
+            # Plans are keyed by geometry faces, independent of published mesh IDs.
+            schema['planned_face_sizes'] = _face_map(lambda v, p: _finite(v, p, positive=True))
+    _validate_report(report, 'q5', schema)
     for row in (report, *report['faces'].values()):
         row['moved_node_ids'] = [ids.node(node, 'q5.moved_node_ids') for node in row['moved_node_ids']]
         transition = row.get('transition_quality', {})

@@ -788,7 +788,29 @@ def _v_independent_beam_edges(value):
         raise MeshError("independent_beam_edges requires sorted unique geometry edge IDs")
 
 
+def _v_automatic_selection(value: Any) -> None:
+    """ANYfem attaches the successful SmartMapped probe after source remapping.
+
+    Face numbers here identify prepared geometry, never published elements.
+    Rejected probes are execution-only and do not belong on the mesh.
+    """
+    estimate = {"estimated_cells": _count, "estimated_work": _count,
+                "reasons": [_string], "codes": [_string]}
+    _validate_report(value, "automatic_selection", {
+        "requested": _string, "selected": _string, "reason": _string,
+        "provenance": _string, "selection_seconds": _finite,
+        "eligibility": {
+            **estimate, "adapter": _string, "eligible": _boolean, "estimate_kind": _string,
+            "max_cells": _count, "max_work": _count, "faces": [{**estimate, "face": _as_int}],
+        },
+    })
+    if (value["requested"] != "auto" or value["selected"] != "smart_mapped"
+            or not value["eligibility"]["eligible"] or value["selection_seconds"] < 0):
+        raise MeshError("invalid automatic_selection for a published SmartMapped mesh")
+
+
 _HYBRID_SCHEMA = {
+    "automatic_selection": _v_automatic_selection,
     "independent_beam_edges": _v_independent_beam_edges,
     "parallel": _v_parallel,
     "requested_target_size": lambda v: _finite(v, "requested_target_size", positive=True),

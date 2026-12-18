@@ -6,6 +6,8 @@ from anymesher._regional_quad_reports import _high_order
 from anymesher.errors import MeshError
 from anymesher.quad.high_order import HighOrderBoundaryMidside, HighOrderGeometryReport, HighOrderMeshCertificate
 from anymesher.regional_update import _Ids
+from test_barge_quality_recovery import _opening, unavailable_q5
+from test_opening_sizes import _request
 
 
 def _certificate():
@@ -36,7 +38,8 @@ def test_boundary_midside_translates_while_source_edge_and_interval_survive(inva
         assert source['boundary_midsides'][0]['midpoint_node'] == 5
 
 
-def test_q5_transports_only_published_node_ids():
+@pytest.mark.parametrize("recovery", [False, True])
+def test_q5_transports_only_published_node_ids(recovery):
     from anymesher._regional_quad_reports import _map_q5
     from anymesher.quad.optimize import QuadOptimizerReport
     base = QuadOptimizerReport('APPLIED', 1, 1, 1, 1, 1., .5, (8,), .125, ('APPLIED',), 2).to_dict()
@@ -45,10 +48,81 @@ def test_q5_transports_only_published_node_ids():
         'final_excess': .5, 'initial_excess': 1., 'status': 'APPLIED',
         'moved_node_ids': [3], 'global_moved_node_ids': [8]})
     report = dict(base, faces={7: local})
+    if recovery:
+        report.update(quality_recovery="planar_transition", previous_worker_calls=1,
+                      planned_face_sizes={"7": .5})
+        local["transition_quality"].update(stage="explicit_quality_recovery", recovery_targets={
+            "minimum_angle": 15., "maximum_angle": 150., "maximum_aspect_ratio": 4., "growth": 1.4})
     _map_q5(report, _Ids({8}, set(), set(), {8: 30}, {}))
+    if recovery:
+        assert report["planned_face_sizes"] == {"7": .5}
     assert report['moved_node_ids'] == local['moved_node_ids'] == [30]
     assert local['transition_quality']['global_moved_node_ids'] == [30]
     assert local['resident_moved_node_ids'] == local['transition_quality']['moved_node_ids'] == [3]
+    if recovery:
+        transition = local["transition_quality"]
+        ids = _Ids({30}, set(), set(), {30: 40}, {})
+        transition["recovery_targets"]["growth"] = float("nan")
+        with pytest.raises(MeshError, match="growth"):
+            _map_q5(report, ids)
+        del transition["stage"]
+        with pytest.raises(MeshError, match="recovery_targets"):
+            _map_q5(report, ids)
+
+
+@pytest.mark.parametrize("strategy,size,route", [
+    ("smart_mapped", .75, "smart_mapped_background"),
+    ("native", .25, "planar_transition"),
+])
+def test_recovered_opening_survives_sparse_publication(strategy, size, route, unavailable_q5):
+    from copy import deepcopy
+    from anymesher.regional_update import remap_mesh_ids
+
+    mesh = _request(_opening(), size, strategy)
+    nodes = {n: 101 + 3*n for n in mesh.nodes}
+    elements = {e: 501 + 5*e for e in mesh.shells}
+    q5 = mesh.hybrid_diagnostics["q5"]
+    original = deepcopy(q5)
+    numbered = remap_mesh_ids(mesh, nodes, elements).hybrid_diagnostics["q5"]
+    assert q5 == original
+    assert numbered["quality_recovery"] == route
+    assert numbered["previous_worker_calls"] == q5["previous_worker_calls"]
+    assert numbered.get("planned_face_sizes") == q5.get("planned_face_sizes")
+    assert numbered["moved_node_ids"] == [nodes[n] for n in q5["moved_node_ids"]]
+    for invalid in (dict(previous_worker_calls=-1), dict(quality_recovery="unknown"),
+                    dict(planned_face_sizes={1: 0.}), dict(unregistered_node_ids=[1])):
+        mesh.hybrid_diagnostics["q5"] = {**q5, **invalid}
+        with pytest.raises(MeshError, match="q5"):
+            remap_mesh_ids(mesh, nodes, elements)
+    mesh.hybrid_diagnostics["q5"] = q5
+    del q5["previous_worker_calls"]
+    with pytest.raises(MeshError, match="previous_worker_calls"):
+        remap_mesh_ids(mesh, nodes, elements)
+
+
+def test_automatic_selection_preserves_prepared_face_ids_and_checks_nested_schema():
+    from anymesher.regional_update import remap_mesh_ids
+    from anymesher.smart_mapped import smart_mapped_eligibility
+
+    geometry = _opening()
+    verdict = smart_mapped_eligibility(geometry, target_size=.25).to_dict()
+    assert verdict["eligible"] and verdict["faces"]
+    mesh = _request(geometry, .25)
+    selection = dict(requested="auto", selected="smart_mapped", reason="eligible",
+                     eligibility=verdict, provenance="prepared geometry", selection_seconds=.01)
+    mesh.hybrid_diagnostics["automatic_selection"] = selection
+    nodes = {n: n+100 for n in mesh.nodes}
+    elements = {e: e+500 for e in mesh.shells}
+    out = remap_mesh_ids(mesh, nodes, elements).hybrid_diagnostics["automatic_selection"]
+    assert out == selection
+    verdict["faces"][0]["unknown_node_ids"] = [1]
+    assert "unknown_node_ids" not in out["eligibility"]["faces"][0]
+    with pytest.raises(MeshError, match="unknown_node_ids"):
+        remap_mesh_ids(mesh, nodes, elements)
+    del verdict["faces"][0]["unknown_node_ids"]
+    verdict["eligible"] = False
+    with pytest.raises(MeshError, match="automatic_selection"):
+        remap_mesh_ids(mesh, nodes, elements)
 
 
 def _merge_shaped_mesh():
