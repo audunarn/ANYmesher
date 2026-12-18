@@ -94,8 +94,8 @@ def runtime_identity():
     if matched==0:raise ValueError('empty consumer wheel comparison')
     identity['consumer_wheel']=dict(sha256=thin.stream_sha(wheel),matched_package_files=matched)
     identity['origins']['anygeometry']=str((WORKSPACE/'ANYgeometry/src/anygeometry/__init__.py').resolve())
-    identity['origins']['anymesher']=str((WORKSPACE/'ANYmesh/src/anymesher/__init__.py').resolve())
-    for path in (WORKSPACE/'ANYmesh/src/anymesher').rglob('*.py'):
+    identity['origins']['anymesher']=str((WORKSPACE/'ANYmesher/src/anymesher/__init__.py').resolve())
+    for path in (WORKSPACE/'ANYmesher/src/anymesher').rglob('*.py'):
         identity['files'][str(path.resolve())]=thin.stream_sha(path)
     return identity
 
@@ -218,7 +218,7 @@ def supervise(name,command,timeout,reserve=0):
     folder=ROOT/'processes'/name;helper=Path(__file__).with_name('workflow2_process_supervisor.py')
     module=load('prism_descendant_supervisor',helper);env=dict(os.environ)
     for key in ('PYTHONHOME','PYTHONOPTIMIZE','PYTEST_ADDOPTS','PYTEST_PLUGINS'):env.pop(key,None)
-    env.update(PYTHONPATH=os.pathsep.join(str(WORKSPACE/repo/'src') for repo in ('ANYmesh','ANYgeometry')),
+    env.update(PYTHONPATH=os.pathsep.join(str(WORKSPACE/repo/'src') for repo in ('ANYmesher','ANYgeometry')),
         PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1',PYTHONUTF8='1')
     receipt=None;started=time.perf_counter()
     try:receipt=module.run_linux(command,folder,timeout,env,Path(__file__).parents[1])

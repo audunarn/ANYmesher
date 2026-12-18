@@ -53,7 +53,7 @@ def runtime_identity():
         for module in (np,scipy,anysolid,skfem,pytetwild,shapely)}
     if any(path not in result['files'] for path in result['origins'].values()):
         raise ValueError('effective numerical implementation is outside hashed installed files')
-    for module,repo in ((anygeometry,'ANYgeometry'),(anymesher,'ANYmesh')):
+    for module,repo in ((anygeometry,'ANYgeometry'),(anymesher,'ANYmesher')):
         expected=WORKSPACE/repo/'src'/module.__name__/'__init__.py'
         if Path(module.__file__).resolve()!=expected.resolve():
             raise ValueError('study imported a different owner candidate')
@@ -103,7 +103,7 @@ def freeze():
     paths=[Path(__file__),Path(__file__).with_name('volume_peak_worker.py'),
         Path(__file__).with_name('qualify_retained_volume.py'),
         Path(__file__).with_name('workflow2_process_supervisor.py'),
-        WORKSPACE/'ANYmesh/src/anymesher/_volume_process.py',
+        WORKSPACE/'ANYmesher/src/anymesher/_volume_process.py',
         MANIFEST.with_name('thin_resolution_proposal_20261028.md')]
     record={str(p.relative_to(WORKSPACE)):q.digest(p) for p in paths}
     q.write_json(ROOT/'frozen/runtime-identity.json',runtime_identity())
@@ -236,7 +236,7 @@ def supervise(name,command,timeout):
     env=dict(os.environ)
     for key in ('PYTHONHOME','PYTHONOPTIMIZE','PYTEST_ADDOPTS','PYTEST_PLUGINS'):
         env.pop(key,None)
-    env.update(PYTHONPATH=os.pathsep.join(str(WORKSPACE/repo/'src') for repo in ('ANYmesh','ANYgeometry')),
+    env.update(PYTHONPATH=os.pathsep.join(str(WORKSPACE/repo/'src') for repo in ('ANYmesher','ANYgeometry')),
         PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1',PYTHONUTF8='1')
     timeout=min(timeout,remaining);receipt=None;started=time.perf_counter()
     try:

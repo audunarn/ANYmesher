@@ -5582,6 +5582,7 @@ def _quad_first_execute_faces(
     cancellation_check: "Callable[[str], None] | None" = None,
     smart_mapped: "Any | None" = None,
     quality_retry: _QuadQualityRecovery | None = None,
+    reserve_transition: bool = False,
     context_faces: "Sequence[int] | None" = None,
     _refusal_context: _QuadFaceRefusalContext | None = None,
     _ring_stations: bool = True,
@@ -5824,6 +5825,10 @@ def _quad_first_execute_faces(
     if quality_retry is not None:
         q5_budget_total = max(0, q5_budget_total - quality_retry.previous_worker_calls)
     q5_budget_remaining = q5_budget_total
+    # Local transition search needs positive headroom but makes no worker
+    # calls. Keep the last unit available across both assembly attempts.
+    reserve = int(reserve_transition and q5_budget_total > 0 and len(domains) > 1
+                  and all(type(d) is PlanarQuadDomain for d in domains))
     next_node_id = first_node_id + len(global_nodes)
     next_element_id = 0
 
@@ -5900,7 +5905,9 @@ def _quad_first_execute_faces(
         flip_report = timed_quad_call("front", improve_residual_triangles,
             state, cancellation_check=cancellation_check,
         )
-        recover_face = (quality_retry is not None and domain.face_id in quality_retry.faces
+        recover_face = (quality_retry is not None
+                        and (domain.face_id in quality_retry.faces
+                             or domain.face_id in quality_retry.transition_faces)
                         and edge_aligned_record is None)
         q5_report = timed_quad_call("optimization", optimize_quad_state,
             state,
@@ -5909,7 +5916,7 @@ def _quad_first_execute_faces(
             # freezing its regular interior keeps every grid line on its
             # boundary stations, so neither Q5 nor transition smoothing runs.
             max_local_optimizations=(0 if edge_aligned_record is not None
-                                     else q5_budget_remaining),
+                                     else q5_budget_remaining - reserve),
             cancellation_check=cancellation_check,
             size_field=face_field,
             domain=domain,
@@ -5958,10 +5965,13 @@ def _quad_first_execute_faces(
             if (quality_retry is None and getattr(error, "cell_uv", None)
                     and domain.hole_edge_uses and all(type(d) is PlanarQuadDomain for d in domains)
                     and (smart_mapped is not None or
-                         (q5_budget_remaining and q5_report.status != "DISABLED"
+                         (q5_budget_remaining and edge_aligned_record is None
+                          and (reserve or q5_report.status != "DISABLED")
                           and os.environ.get("ANYMESH_Q5_DISABLE_WORKER") != "1"))):
                 error._opening_failure = (domain.face_id, q5_budget_total - q5_budget_remaining,
                                           frozenset(face_validation))
+                if reserve:
+                    error._transition_faces = _moved_quad_faces(face_q5)
             raise
         face_driver[domain.face_id] = driven.report.to_dict()
         face_driver[domain.face_id]["residual_flips"] = flip_report.to_dict()
@@ -6947,6 +6957,14 @@ class _QuadQualityRecovery:
     options: StructuredMeshingOptions
     early: bool = False
     completed_faces: frozenset[int] = frozenset()
+    transition_faces: frozenset[int] = frozenset()
+
+
+def _moved_quad_faces(reports):
+    # The retry starts from fresh seeds. Recheck prior improvements locally,
+    # without asking the size planner to refine unrelated components.
+    return frozenset(face for face, row in reports.items()
+                     if row["applied"] or row.get("transition_quality", {}).get("moved_node_ids"))
 
 
 def _quality_recovery(mesh, report, smart, options):
@@ -6969,9 +6987,11 @@ def _quality_recovery(mesh, report, smart, options):
     faces = frozenset(
         face for face, elements in mesh.elements_of_face.items()
         if not affected.isdisjoint(elements)
-        and (smart or q5["faces"].get(face, {}).get("status") != "DISABLED")
     )
-    return _QuadQualityRecovery(faces, q5["worker_calls"], options) if faces else None
+    if not faces:
+        return None
+    moved = _moved_quad_faces(q5["faces"]) if not smart and len(q5["faces"]) > 1 else frozenset()
+    return _QuadQualityRecovery(faces, q5["worker_calls"], options, transition_faces=moved)
 
 
 def _admit_requested_quality(function):
@@ -7008,6 +7028,8 @@ def _admit_requested_quality(function):
                     kwargs[name] = tuple(kwargs[name])
 
         def attempt(**extra):
+            if recover and not smart:
+                extra["_reserve_transition"] = True
             result = function(*args, **kwargs, **extra)
             if interior:
                 require_joint_coverage(source, result.mesh, interior, selected)
@@ -7028,7 +7050,8 @@ def _admit_requested_quality(function):
                 raise
             face, spent, completed = failure
             retry = _QuadQualityRecovery(frozenset({face}), spent, options, early=True,
-                                         completed_faces=completed)
+                                         completed_faces=completed,
+                                         transition_faces=getattr(error, "_transition_faces", frozenset()))
         else:
             if options is None:
                 return result
@@ -7133,6 +7156,7 @@ def generate_hybrid_mesh_result(
     _refine_declared_junction_transition: bool = False,
     _defer_finalization: bool = False,
     _quality_retry: _QuadQualityRecovery | None = None,
+    _reserve_transition: bool = False,
     _respect_native_growth_limit: bool = False,
     _independent_beams: bool = True,
     _nurbs_tensor: str | None = None,
@@ -7827,6 +7851,7 @@ def generate_hybrid_mesh_result(
             cancellation_check=cancellation_check,
             smart_mapped=smart_mapped_run,
             quality_retry=_quality_retry,
+            reserve_transition=_reserve_transition,
             allow_rings=not source_beams,
         )
         if not source_beams:

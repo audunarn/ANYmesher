@@ -48,13 +48,13 @@ def runtime_identity():
             path=distribution.locate_file(entry).resolve()
             if path.suffix=='.pyc' or '__pycache__' in path.parts or not path.is_file():continue
             result['files'][str(path)]=stream_sha(path)
-    for path in list((WORKSPACE/'ANYgeometry/src/anygeometry').rglob('*.py'))+list((WORKSPACE/'ANYmesh/src/anymesher').rglob('*.py')):
+    for path in list((WORKSPACE/'ANYgeometry/src/anygeometry').rglob('*.py'))+list((WORKSPACE/'ANYmesher/src/anymesher').rglob('*.py')):
         result['files'][str(path.resolve())]=stream_sha(path)
     result['origins']={module.__name__:str(Path(module.__file__).resolve())
         for module in (np,scipy,anysolid,skfem,pytetwild,shapely)}
     if any(path not in result['files'] for path in result['origins'].values()):
         raise ValueError('effective numerical implementation is outside hashed installed files')
-    for module,repo in ((anygeometry,'ANYgeometry'),(anymesher,'ANYmesh')):
+    for module,repo in ((anygeometry,'ANYgeometry'),(anymesher,'ANYmesher')):
         expected=WORKSPACE/repo/'src'/module.__name__/'__init__.py'
         if Path(module.__file__).resolve()!=expected.resolve():
             raise ValueError('study imported a different owner candidate')
@@ -149,11 +149,11 @@ def freeze():
     paths=[Path(__file__),Path(__file__).with_name('qualify_thin_volume.py'),
         Path(__file__).with_name('volume_peak_worker.py'),Path(__file__).with_name('qualify_retained_volume.py'),
         Path(__file__).with_name('qualify_volume_geometry.py'),Path(__file__).with_name('workflow2_process_supervisor.py'),
-        WORKSPACE/'ANYmesh/src/anymesher/_volume_process.py',MANIFEST,
+        WORKSPACE/'ANYmesher/src/anymesher/_volume_process.py',MANIFEST,
         MANIFEST.with_name('thin_resolution_candidate_v2_proposal.md'),
-        WORKSPACE/'ANYmesh/tests/test_thin_volume_v2_qualification.py',
-        WORKSPACE/'ANYmesh/tests/test_thin_volume_v2_qualification.py',
-        WORKSPACE/'ANYmesh/tests/test_workflow2_process_supervisor.py']
+        WORKSPACE/'ANYmesher/tests/test_thin_volume_v2_qualification.py',
+        WORKSPACE/'ANYmesher/tests/test_thin_volume_v2_qualification.py',
+        WORKSPACE/'ANYmesher/tests/test_workflow2_process_supervisor.py']
     record={str(p.relative_to(WORKSPACE)):q.digest(p) for p in paths}
     for folder in (ORIGINAL/'frozen').iterdir():
         for p in (folder.rglob('*') if folder.is_dir() else [folder]):
@@ -297,7 +297,7 @@ def supervise(name,command,timeout):
     env=dict(os.environ)
     for key in ('PYTHONHOME','PYTHONOPTIMIZE','PYTEST_ADDOPTS','PYTEST_PLUGINS'):
         env.pop(key,None)
-    env.update(PYTHONPATH=os.pathsep.join(str(WORKSPACE/repo/'src') for repo in ('ANYmesh','ANYgeometry')),
+    env.update(PYTHONPATH=os.pathsep.join(str(WORKSPACE/repo/'src') for repo in ('ANYmesher','ANYgeometry')),
         PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1',PYTHONUTF8='1')
     timeout=min(timeout,remaining)
     if name.startswith('case-') and timeout<480:

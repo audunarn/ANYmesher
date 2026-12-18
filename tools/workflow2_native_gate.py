@@ -19,8 +19,8 @@ def environment(folder):
     env.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1',PYTHONNOUSERSITE='1',PYTHONUTF8='1',
                ANYGEOMETRY_BUILD_NATIVE='1',ANYGEOMETRY_REQUIRE_NATIVE='1',ANYGEOMETRY_DISABLE_NATIVE='0',
                ANYMESHER_REQUIRE_NATIVE='1',ANYMESHER_DISABLE_NATIVE='0',ANYMESHER_REQUIRE_QUAD_WORKERS='1',
-               ANYMESH_QUAD_MCF_WORKER=str(WORKSPACE/'ANYmesh/third_party/quad/worker/out/lemon/quad_mcf_worker'),
-               ANYMESH_QUAD_TINYAD_WORKER=str(WORKSPACE/'ANYmesh/third_party/quad/worker/out/tinyad/quad_tinyad_optimizer'),
+               ANYMESH_QUAD_MCF_WORKER=str(WORKSPACE/'ANYmesher/third_party/quad/worker/out/lemon/quad_mcf_worker'),
+               ANYMESH_QUAD_TINYAD_WORKER=str(WORKSPACE/'ANYmesher/third_party/quad/worker/out/tinyad/quad_tinyad_optimizer'),
                PIP_CACHE_DIR=str(ROOT/'cache/pip'),UV_CACHE_DIR=str(ROOT/'cache/uv'),UV_PYTHON_DOWNLOADS='never',
                TMPDIR='/tmp/anymesh-native-core-gate-20261028-a1',W2_NATIVE_JOURNAL=str(folder/'journal.jsonl'))
     Path(env['TMPDIR']).mkdir(exist_ok=True)
@@ -75,11 +75,11 @@ def run(a):
     folder=ROOT/a.name;folder.mkdir(exist_ok=False)
     env=environment(folder);command=a.command[1:] if a.command[:1]==['--'] else a.command
     if command[0]=='python':command[0]=sys.executable
-    cwd=Path(a.cwd).resolve() if a.cwd else WORKSPACE/'ANYmesh'
+    cwd=Path(a.cwd).resolve() if a.cwd else WORKSPACE/'ANYmesher'
     save(folder/'identity.json',{'command':command,'cwd':str(cwd),'timeout':timeout,'budget_before':ledger['used'],
-         'runner_sha256':sha(__file__),'supervisor_sha256':sha(WORKSPACE/'ANYmesh/tools/workflow2_process_supervisor.py'),
+         'runner_sha256':sha(__file__),'supervisor_sha256':sha(WORKSPACE/'ANYmesher/tools/workflow2_process_supervisor.py'),
          'environment':{k:v for k,v in env.items() if k.startswith(('ANY','OMP','OPENBLAS','MKL','PYTHON','UV_','PIP_','TMPDIR'))},'started_utc':time.time()})
-    spec=importlib.util.spec_from_file_location('native_gate_supervisor',WORKSPACE/'ANYmesh/tools/workflow2_process_supervisor.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
+    spec=importlib.util.spec_from_file_location('native_gate_supervisor',WORKSPACE/'ANYmesher/tools/workflow2_process_supervisor.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
     receipt=helper.run_linux(command,folder/'process',timeout,env,cwd)
     ledger['used']+=receipt['process_wall_seconds'];ledger['remaining']=1800-ledger['used'];ledger['attempts'].append({'name':a.name,**receipt});save(ledger_path,ledger)
     if (folder/'journal.jsonl').exists():save(folder/'live-summary.json',journal_summary(folder/'journal.jsonl'))
@@ -91,7 +91,7 @@ def run(a):
 
 def freeze():
     copied={};sources=ROOT/'sources';sources.mkdir(exist_ok=False)
-    for repo_name in ('ANYgeometry','ANYmesh'):
+    for repo_name in ('ANYgeometry','ANYmesher'):
         source=WORKSPACE/repo_name;target=sources/repo_name;target.mkdir()
         for name in ('pyproject.toml','setup.py','MANIFEST.in','README.md','LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','dependency-licenses.json'):
             if (source/name).exists():shutil.copy2(source/name,target/name)
@@ -101,13 +101,13 @@ def freeze():
         copied.update({str(p.relative_to(sources)):sha(p) for p in target.rglob('*') if p.is_file()})
     consumer=WORKSPACE/'evidence/source-gate-repair-20261028-a1/consumer-runtime'
     shutil.copytree(consumer,ROOT/'runtime',symlinks=True)
-    tests={str(p.relative_to(WORKSPACE/'ANYmesh')):sha(p) for p in (WORKSPACE/'ANYmesh/tests').rglob('*.py')}
+    tests={str(p.relative_to(WORKSPACE/'ANYmesher')):sha(p) for p in (WORKSPACE/'ANYmesher/tests').rglob('*.py')}
     compiler=shutil.which('c++')
     dependencies=json.loads((WORKSPACE/'evidence/source-gate-repair-20261028-a1/consumer-runtime-identity.json').read_text())
     save(ROOT/'manifest.json',{'scope':'LinuxPython3.12installednativeonly','source_sha256':copied,'test_sha256':tests,
          'compiler':{'path':compiler,'sha256':sha(Path(compiler).resolve()),'version':subprocess.check_output([compiler,'--version'],text=True)},
-         'dependency_closure':dependencies,'runner_sha256':sha(__file__),'supervisor_sha256':sha(WORKSPACE/'ANYmesh/tools/workflow2_process_supervisor.py'),
-         'quad_workers':{str(p):sha(p) for p in (WORKSPACE/'ANYmesh/third_party/quad/worker/out').glob('*/*') if p.is_file()},
+         'dependency_closure':dependencies,'runner_sha256':sha(__file__),'supervisor_sha256':sha(WORKSPACE/'ANYmesher/tools/workflow2_process_supervisor.py'),
+         'quad_workers':{str(p):sha(p) for p in (WORKSPACE/'ANYmesher/third_party/quad/worker/out').glob('*/*') if p.is_file()},
          'limits':{'total':1800,'per_process':900,'reserve':180},'full_command':['-I',str(Path(__file__).resolve()),'pytest-child','--','-q','-o','pythonpath=','--confcutdir=tests','--import-mode=importlib','tests','--durations=25']})
     print(json.dumps({'status':'FROZEN','package_files':len(copied),'test_files':len(tests)}))
 

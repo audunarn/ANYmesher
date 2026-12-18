@@ -135,6 +135,16 @@ On recovery both strategies use the same size field and boundary registry.
 * An unavailable Q5 worker retains its status. Explicit worker disable or
   zero remaining budget disables transition smoothing during recovery.
   SmartMapped can still reseed the interior.
+* For a linear Quad First request with an explicit quality policy and
+  multiple planar faces, one unit of a positive Q5 budget is reserved
+  for local transition search. With the usual cap of eight, at most seven
+  external calls can run across both attempts. The reserved unit permits
+  up to 512 local evaluations per affected face when no other units remain.
+  The retry starts from fresh seeds, so it also rechecks faces that moved
+  on the first attempt without adding them to the sizing plan. A worker
+  status of `DISABLED` can accompany a local `transition_quality` report
+  when only the reserve remains. Single-face and SmartMapped requests
+  retain their existing worker allocation.
 
 The two attempts share the global Q5 call budget. On recovery,
 `mesh.hybrid_diagnostics["q5"]` records `quality_recovery` and

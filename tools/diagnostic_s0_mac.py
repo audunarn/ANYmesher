@@ -294,7 +294,7 @@ def run(args):
     roots={key:Path(getattr(args,key)).resolve() for key in REFS}
     identities={key:verify_git(root,REFS[key]) for key,root in roots.items()}
     wheel_run=json.loads(Path(args.wheel_run).read_text());wheel_source=Path(args.wheel_source).resolve()
-    if wheel_run['id']!=41751327690 or wheel_run['repository']['full_name']!='audunarn/ANYmesh':raise ValueError('wrong artifact source run')
+    if wheel_run['id']!=41751327690 or wheel_run['repository']['id']!=1316508081:raise ValueError('wrong artifact source run')
     identities['wheel_source']=verify_git(wheel_source,wheel_run['head_sha'])
     proof=build_proof([roots['old_m'],roots['current_m'],wheel_source]);write(out/'build-input-proof.json',proof)
     candidates=[p for p in Path(args.wheels).rglob('*.whl') if parse_wheel_filename(p.name)[3]&set(sys_tags())]

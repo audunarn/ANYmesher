@@ -136,7 +136,7 @@ def owner_checkout_pins(text):
     """Bind every explicit owner checkout to its exact ref AND role path."""
     rows=[]
     for block in text.split('\n      - '):
-        repos=re.findall(r'^\s*repository: audunarn/(ANYgeometry|ANYmesh)\s*$',block,re.M)
+        repos=re.findall(r'^\s*repository: audunarn/(ANYgeometry|ANYmesher)\s*$',block,re.M)
         if not repos:continue
         refs=re.findall(r'^\s*ref: ([0-9a-f]{40})\s*$',block,re.M)
         paths=re.findall(r'^\s*path: (\S+)\s*$',block,re.M)
@@ -222,12 +222,12 @@ def test_full_matrix_and_immutable_owner_pin_are_preserved():
     assert Counter(owner_checkout_pins(text))==Counter({
         ('ANYgeometry',CURRENT_GEOMETRY_REF,'.ecosystem/ANYgeometry'):8,
         ('ANYgeometry',OLD_GEOMETRY_REF,'.s0-old-geometry'):2,
-        ('ANYmesh',OLD_MESHER_REF,'.s0-old-mesher'):2})
+        ('ANYmesher',OLD_MESHER_REF,'.s0-old-mesher'):2})
     for name in ('pytest','wheel-full-linux'):
         assert set(owner_checkout_pins(blocks[name]))=={
             ('ANYgeometry',CURRENT_GEOMETRY_REF,'.ecosystem/ANYgeometry'),
             ('ANYgeometry',OLD_GEOMETRY_REF,'.s0-old-geometry'),
-            ('ANYmesh',OLD_MESHER_REF,'.s0-old-mesher')}
+            ('ANYmesher',OLD_MESHER_REF,'.s0-old-mesher')}
 
 
 def test_required_caller_lane_builds_only_geometry_planning_helper_and_pins_profile():

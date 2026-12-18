@@ -32,7 +32,7 @@ def save(path, data):
 
 
 def _identity():
-    repos = ("ANYmesh", "ANYgeometry", "ANYfem", "ANYstructure")
+    repos = ("ANYmesher", "ANYgeometry", "ANYfem", "ANYstructure")
     revisions = {}
     for name in repos:
         repo = ROOT.parent / name
@@ -51,7 +51,7 @@ def _identity():
     for path in (*sorted((ROOT / "benchmarks" / "is1").glob("*.py")),
                  ROOT / "benchmarks" / "sg1" / "fixtures.py",
                  ROOT / "benchmarks" / "sg1" / "measure.py"):
-        source_hashes[f"ANYmesh/{path.relative_to(ROOT).as_posix()}"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        source_hashes[f"ANYmesher/{path.relative_to(ROOT).as_posix()}"] = hashlib.sha256(path.read_bytes()).hexdigest()
     imported = {name: str(importlib.import_module(name).__file__)
                 for name in ("anygeometry", "anymesher")}
     workers = {}
