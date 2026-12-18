@@ -95,7 +95,7 @@ def freeze():
     assert sha(solid)=='601bd500625e6cd95f3a741f4f19b87bdcb4a72a7c7650278fea8be3efc56c3c'
     (ROOT/'wheels').mkdir();shutil.copy2(solid,ROOT/'wheels'/solid.name)
     hashes={}
-    for repo in ('ANYgeometry','ANYmesh'):
+    for repo in ('ANYgeometry','ANYmesher'):
         source=WORKSPACE/repo;target=ROOT/'sources'/repo;target.mkdir(parents=True)
         for p in source.iterdir():
             if p.is_file() and p.suffix in ('.py','.toml','.md','.rst','.json','.txt',''):
@@ -107,12 +107,12 @@ def freeze():
             if p.is_file():hashes[str(p.relative_to(ROOT)).replace('\\','/')]=sha(p)
     testdir=ROOT/'tests';testdir.mkdir()
     for name in TESTS:
-        repo='ANYgeometry' if name=='test_solid_regions.py' else 'ANYmesh'
+        repo='ANYgeometry' if name=='test_solid_regions.py' else 'ANYmesher'
         shutil.copy2(WORKSPACE/repo/'tests'/name,testdir/name)
     (testdir/'tools').mkdir();(testdir/'tools/__init__.py').write_text('')
     for name in ('run_affected_tests.py','run_dev_smoke.py'):
-        shutil.copy2(WORKSPACE/'ANYmesh/tools'/name,testdir/'tools'/name)
-    shutil.copy2(WORKSPACE/'ANYmesh/tools/qualify_retained_volume.py',ROOT/'physics_reference.py')
+        shutil.copy2(WORKSPACE/'ANYmesher/tools'/name,testdir/'tools'/name)
+    shutil.copy2(WORKSPACE/'ANYmesher/tools/qualify_retained_volume.py',ROOT/'physics_reference.py')
     hashes['physics_reference.py']=sha(ROOT/'physics_reference.py')
     for p in testdir.rglob('*.py'):hashes[str(p.relative_to(ROOT)).replace('\\','/')]=sha(p)
     manifest={'schema_version':1,'status':'FROZEN_BEFORE_BUILDS_AND_NATIVE_CALLS','scope':'installed core-only; optional core extensions disabled; no public guard change',
@@ -124,13 +124,13 @@ def freeze():
       'backends':records,'source_hashes':hashes,'solid_wheel_sha256':sha(solid),'requested_dependencies':['numpy==2.4.6','scipy==1.17.1','scikit-fem==12.0.2'],
       'omissions':['optional compiled ANYgeometry/ANYmesher cores','MacOS','full repository/release gates','provider promotion']}
     save(ROOT/'manifest.json',manifest)
-    save(WORKSPACE/'ANYmesh/docs/volume_installed_manifest_20261028.json',manifest)
+    save(WORKSPACE/'ANYmesher/docs/volume_installed_manifest_20261028.json',manifest)
     save(ROOT/'budget.json',{'limit_seconds':2400,'used_seconds':0.,'remaining_seconds':2400.,'attempts':[]})
     print(json.dumps({'frozen':str(ROOT),'manifest_sha256':sha(ROOT/'manifest.json'),'source_files':len(hashes)}))
 
 def build():
     python=Path('C:/ANYworkspaceWork/workflow2-20261027/runtime/Scripts/python.exe')
-    for repo in ('ANYgeometry','ANYmesh'):
+    for repo in ('ANYgeometry','ANYmesher'):
         name='build-'+repo+('-owned-temp' if (ROOT/'processes'/('build-'+repo+'-offline')).exists() else '-offline' if (ROOT/'processes'/('build-'+repo)).exists() else '')
         supervise(name,[python,'-m','pip','wheel','--no-build-isolation','--no-deps','--wheel-dir',ROOT/'wheels',ROOT/'sources'/repo],ROOT,180)
     artifacts={p.name:sha(p) for p in (ROOT/'wheels').glob('*.whl')}

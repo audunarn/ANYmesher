@@ -32,7 +32,7 @@ def main():
                               for key in ('tests','failures','errors','skipped')}
         records.append(item)
     source = {}
-    for name in ('ANYgeometry','ANYmesh'):
+    for name in ('ANYgeometry','ANYmesher'):
         repo = a.workspace/name
         paths = [*repo.joinpath('src').rglob('*.py'),repo/'pyproject.toml']
         paths += list((repo/'tests').glob('*solid*'))+list((repo/'tests').glob('*volume*'))

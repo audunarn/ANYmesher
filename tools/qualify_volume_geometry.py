@@ -110,7 +110,7 @@ def backend_identity(manifest,workspace):
 
 
 def production_hashes(workspace):
-    relative=['ANYmesh/src/anymesher/volume.py','ANYmesh/src/anymesher/_volume_validation.py',
+    relative=['ANYmesher/src/anymesher/volume.py','ANYmesher/src/anymesher/_volume_validation.py',
               'ANYgeometry/src/anygeometry/model.py','ANYgeometry/src/anygeometry/solid_regions.py',
               'ANYgeometry/src/anygeometry/features.py','ANYgeometry/src/anygeometry/serialization.py']
     return {name:digest(workspace/name) for name in relative}

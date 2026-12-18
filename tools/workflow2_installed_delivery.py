@@ -110,7 +110,7 @@ def main():
             (root/name).mkdir()
         hashes = {}
         for name in ('ANYgeometry', 'ANYmesh'):
-            source = WORKSPACE/name
+            source = REPO if name == 'ANYmesh' else WORKSPACE/name
             target = root/'sources'/name
             target.mkdir()
             for filename in ('pyproject.toml', 'setup.py', 'README.md', 'LICENSE', 'NOTICE',

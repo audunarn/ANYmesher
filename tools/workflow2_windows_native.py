@@ -122,7 +122,7 @@ def freeze(root):
         (root/name).mkdir(parents=True, exist_ok=True)
     ignore = shutil.ignore_patterns('__pycache__', '*.pyd', '*.so', '*.dll', '*.egg-info')
     for name in ('ANYgeometry', 'ANYmesh'):
-        source, target = WORKSPACE/name, root/'sources'/name
+        source, target = (REPO if name == 'ANYmesh' else WORKSPACE/name), root/'sources'/name
         target.mkdir()
         for filename in ('pyproject.toml', 'setup.py', 'README.md', 'LICENSE', 'NOTICE',
                          'THIRD_PARTY_NOTICES.md', 'dependency-licenses.json', 'MANIFEST.in'):

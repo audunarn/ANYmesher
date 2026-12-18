@@ -90,11 +90,12 @@ def test_release_license_bundle_is_complete_and_consistent() -> None:
     assert "MPL-2.0" in docs_license
 
 
-def test_distribution_name_differs_from_the_repository_name() -> None:
-    # The repository is ANYmesh; `anymesh` was taken on PyPI.  Asserted rather
-    # than assumed, because a well-meaning rename back to `ANYmesh` would
-    # collide with an unrelated project and only fail at upload time.
-    assert _pyproject()["project"]["name"] == "ANYmesher"
+def test_distribution_and_repository_names_match() -> None:
+    project = _pyproject()["project"]
+    assert project["name"] == "ANYmesher"
+    repository = "https://github.com/audunarn/ANYmesher"
+    assert project["urls"]["Repository"] == project["urls"]["Homepage"] == repository
+    assert project["urls"]["Issues"] == repository + "/issues"
 
 
 def test_allowed_third_party_imports_are_declared_dependencies() -> None:
@@ -157,7 +158,7 @@ def test_release_workflows_pin_geometry_and_disabled_native_cell() -> None:
     assert Counter(owner_checkout_pins(ci)) == Counter({
         ('ANYgeometry',geometry_ref,'.ecosystem/ANYgeometry'):8,
         ('ANYgeometry',OLD_GEOMETRY_REF,'.s0-old-geometry'):2,
-        ('ANYmesh',OLD_MESHER_REF,'.s0-old-mesher'):2})
+        ('ANYmesher',OLD_MESHER_REF,'.s0-old-mesher'):2})
     assert publish.count("repository: audunarn/ANYgeometry") == 1
     assert publish.count(f"ref: {geometry_ref}") == 1
     assert owner_checkout_pins(publish) == [('ANYgeometry',geometry_ref,'.ecosystem/ANYgeometry')]

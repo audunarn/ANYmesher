@@ -59,12 +59,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir provenance
-          gh api --hostname github.com repos/audunarn/ANYmesh/actions/runs/41751327690 > provenance/wheel-run.json
+          gh api --hostname github.com repos/audunarn/ANYmesher/actions/runs/41751327690 > provenance/wheel-run.json
           python - <<'PY'
           import json, os
           from pathlib import Path
           row=json.loads(Path('provenance/wheel-run.json').read_text())
-          assert row['id']==41751327690 and row['repository']['full_name']=='audunarn/ANYmesh'
+          assert row['id']==41751327690 and row['repository']['id']==1316508081
           with open(os.environ['GITHUB_OUTPUT'],'a') as stream:
               stream.write('commit='+row['head_sha']+'\n')
           PY
@@ -76,7 +76,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          repository: audunarn/ANYmesh
+          repository: audunarn/ANYmesher
           run-id: 41751327690
           name: anymesher-wheels-macOS
           path: provenance/wheels

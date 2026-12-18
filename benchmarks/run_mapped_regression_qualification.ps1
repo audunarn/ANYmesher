@@ -3,14 +3,14 @@ param(
     [Parameter(Mandatory = $true)][string]$CurrentAnygeometrySha,
     [Parameter(Mandatory = $true)][string]$HarnessSha256,
     [Parameter(Mandatory = $true)][string]$ComparatorSha256,
-    [string]$FinalReport = 'C:\Github\ANYmesh\reports\native_hybrid\mapped_regression_comparison.json',
-    [string]$FinalCleanupReport = 'C:\Github\ANYmesh\reports\native_hybrid\mapped_regression_cleanup.json'
+    [string]$FinalReport = 'C:\Github\ANYmesher\reports\native_hybrid\mapped_regression_comparison.json',
+    [string]$FinalCleanupReport = 'C:\Github\ANYmesher\reports\native_hybrid\mapped_regression_cleanup.json'
 )
 
 $ErrorActionPreference = 'Stop'
 $baselineAnymeshSha = 'e31f8c700b91796b93a8d2b21a6d44f70145eaed'
 $baselineAnygeometrySha = 'f2d7793d7d32a6dcd772c7ed8701aca11b459288'
-$currentAnymesh = 'C:\Github\ANYmesh'
+$currentAnymesh = 'C:\Github\ANYmesher'
 $currentAnygeometry = 'C:\Github\ANYgeometry'
 $runRoot = Join-Path $env:TEMP 'anymesher-mapped-regression-e31f8c7-f2d7793'
 $baselineAnymesh = Join-Path $runRoot 'ANYmesh'

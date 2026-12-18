@@ -106,7 +106,7 @@ jobs:
         # Frozen S0 source only: a failure is reported as the S0 outcome.
         continue-on-error: true
         with:
-          repository: audunarn/ANYmesh
+          repository: audunarn/ANYmesher
           ref: aa19c0fa6b796a0d7cb1793a87840f52899dfa24
           path: .s0-old-mesher
           persist-credentials: false
@@ -313,7 +313,7 @@ jobs:
         # Frozen S0 source only: a failure is reported as the S0 outcome.
         continue-on-error: true
         with:
-          repository: audunarn/ANYmesh
+          repository: audunarn/ANYmesher
           ref: aa19c0fa6b796a0d7cb1793a87840f52899dfa24
           path: .s0-old-mesher
           persist-credentials: false

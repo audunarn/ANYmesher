@@ -12,8 +12,8 @@ their own requirements).
 Install the released package with `python -m pip install ANYmesher`. For local
 development, use the editable setup below.
 
-The repository and Python distribution are named **ANYmesher**. Import
-`anymesher` in Python. Use the distribution name when installing with pip.
+The [GitHub repository](https://github.com/audunarn/ANYmesher) and PyPI distribution
+are named **`ANYmesher`**. Import the package as **`anymesher`**.
 
 Candidate volume-mesh contracts and the headless
 [controlled Tet4 → ANYsolid P1/P2 example](examples/solid_volume_controlled.py)
@@ -342,9 +342,11 @@ converts at the widget.
 
 ## Development
 
+Run these commands from the repository root.
+
 ```powershell
 python -m pip install --no-deps -e C:\Github\ANYgeometry
-python -m pip install -e "C:\Github\ANYmesher[dev,gmsh]"
+python -m pip install -e ".[dev,gmsh]"
 python tools/run_dev_smoke.py
 ```
 
