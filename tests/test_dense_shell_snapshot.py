@@ -78,3 +78,62 @@ def test_dense_fallback_preserves_sparse_and_unordered_nodes():
     assert _dense_shell_snapshot(mesh) is None
     bvh = MeshElementBVH._connectivity_only(mesh)
     assert np.array_equal(bvh._shell_coordinates[7000][0], [0., 0., 0.])
+
+
+def test_public_hybrid_generation_reaches_dense_path(monkeypatch):
+    from anygeometry import GeometryModel
+    from anymesher import mesh_bvh
+    from anymesher.hybrid import generate_hybrid_mesh
+
+    model = GeometryModel()
+    face = model.add_plate(model.add_points([(0., 0., 0.), (1., 0., 0.),
+                                              (1., 1., 0.), (0., 1., 0.)]))
+    model.add_sheet((face,))
+    hits = []
+
+    def record(mesh):
+        result = _dense_shell_snapshot(mesh)
+        if result is not None:
+            hits.append(len(result[0]))
+        return result
+
+    monkeypatch.setattr(mesh_bvh, "_dense_shell_snapshot", record)
+    mesh = generate_hybrid_mesh(model, strategy="mapped", target_size=1/32)
+    assert 1024 in hits and len(mesh.quads) == 1024
+
+
+def test_copy_and_non_contiguous_coordinates_stay_detached():
+    from copy import deepcopy
+
+    mesh = deepcopy(_shells())
+    mesh.nodes[1] = np.arange(6, dtype=float)[::2]
+    assert _dense_shell_snapshot(mesh) is not None
+    index = MeshElementBVH(mesh)
+    index._shell_coordinates[7000][0, 0] = 5.
+    assert index._shell_coordinates[6999][0, 0] == mesh.nodes[1][0] == 0.
+
+
+def test_early_missing_node_precedes_later_malformed_coordinates():
+    mesh = _shells()
+    mesh.nodes[8] = np.array([0., 0.])
+    mesh.quads[7000] = (1, 2, 3, 0)
+    mesh.quads[6999] = (1, 2, 3, 8)
+    with pytest.raises(MeshError, match="element 7000 references missing node 0"):
+        MeshElementBVH(mesh)
+
+
+def test_only_plain_homogeneous_data_uses_dense_snapshot(monkeypatch):
+    assert _dense_shell_snapshot(_shells(size=511)) is None
+    mesh = _shells()
+    mesh.tris[3] = (1, 2, 3)
+    assert _dense_shell_snapshot(mesh) is None
+    mesh.tris.clear()
+    mesh.nodes[1] = mesh.nodes[1].astype(np.float32)
+    assert _dense_shell_snapshot(mesh) is None
+    mesh.nodes[1] = mesh.nodes[1].astype(np.float64)
+    mesh.quads[6990] = (True, 2, 3, 4)
+    assert _dense_shell_snapshot(mesh) is None
+    mesh.quads[6990] = (1, 2, 3, 4)
+    assert _dense_shell_snapshot(mesh) is not None
+    monkeypatch.setattr(Mesh, "mesh_hook", lambda self: None, raising=False)
+    assert _dense_shell_snapshot(mesh) is None
