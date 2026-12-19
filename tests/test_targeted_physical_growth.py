@@ -30,6 +30,27 @@ def boundary_rows(core):
     return sorted({node for edge,count in incidence.items() if count==1 for node in edge})
 
 
+def test_deep_spline_growth_residual_with_fixed_boundary():
+    # First detached core of the 2x2 plane with control (2.45, 1), h=.32.
+    # The patch alone exhausted all 512 probes with three poor growth pairs.
+    with np.load(Path(__file__).parent / 'data/deep_planar_growth.npz', allow_pickle=False) as data:
+        uv, fixed = data['uv'], data['fixed']
+        core = MeshCore(data['xyz'], data['tri'], data['quad'],
+                        triangle_active=data['ta'], quad_active=data['qa'])
+    before = uv.tobytes()
+    settings = SurfaceMeshOptions(target_size=.32)
+    assert _published_growth(core, 1.5)[0] > 1.5
+    made, used, truncated = repair_mixed_core_coordinates(
+        uv, core.triangle_connectivity, core, settings, physical, fixed.tolist(),
+        evaluate_jacobians=jacobians)
+    final = with_xyz(core, physical(made))
+    assert not truncated and 0 < used <= 512
+    assert uv.tobytes() == before and made[fixed].tobytes() == uv[fixed].tobytes()
+    assert _quality_threshold_report(evaluate_quality(final), settings)['accepted']
+    growth, poor = _published_growth(final, 1.5)
+    assert growth <= 1.5 and not poor
+
+
 def test_analytic_growth_proposal_matches_independent_scalar_difference():
     xyz=np.array(((0.,0.,0.),(1.,0.,0.),(2.6,0.,0.),(0.,1.,0.),(1.,1.,0.),(2.6,1.,0.)))
     core=MeshCore(xyz,(),((0,1,4,3),(1,2,5,4)))

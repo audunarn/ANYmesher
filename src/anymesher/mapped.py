@@ -111,6 +111,7 @@ def generate_mesh(
     refinements: Iterable[Refinement] = (),
     order: str = "linear",
     _independent_beams: bool = True,
+    _beam_shell: Mesh | None = None,
 ) -> Mesh:
     """Mesh the faces of a geometry model, plus any edges carrying beams.
 
@@ -223,6 +224,7 @@ def generate_mesh(
 
     offsets = dict(beam_offsets or {})
     offset_registry: dict[tuple[int, tuple[str, str, str]], int] = {}
+    shell_normals = None
     # Shell connectivity is complete here. Native beam/offset builders append
     # only nodes, beams and couplings, so one membership index is sufficient.
     # Populate it lazily at the original first per-beam scan, preserving earlier
@@ -243,6 +245,34 @@ def generate_mesh(
         if not np.all(np.isfinite(offset_array)):
             raise MeshError(f"beam offset for line {edge_id} must be finite")
         if np.any(offset_array != 0.0):
+            station_normals = None
+            if (_beam_shell is not None and offset_array.size == 1
+                    and edge_id in _beam_shell.nodes_of_edge):
+                # The beam-only mesh has no incident cells. Use the same
+                # ordered edge correspondence as the subsequent checked merge,
+                # before the displacement registry decides which nodes coincide.
+                if shell_normals is None:
+                    # Avoid running custom conversions ahead of validation.
+                    stations = {
+                        node for edge in beam_edge_ids if edge in offsets
+                        if (not _plain_offset(offsets[edge]) or
+                            (np.size(offsets[edge]) == 1 and np.any(offsets[edge])))
+                        for node in _beam_shell.nodes_of_edge.get(edge, ())
+                    }
+                    shell_normals = nodal_normals(
+                        _beam_shell, include_triangles=True,
+                        element_owner_normals=_owner_normals_around(
+                            geometry, _beam_shell, sorted(stations), edge_id),
+                    )
+                chain = _beam_shell.nodes_of_edge[edge_id]
+                if mesh.order == "linear" and _beam_shell.is_quadratic:
+                    chain = chain[::2]  # curved B3 promotion uses corners only
+                if len(chain) != len(mesh.nodes_of_edge[edge_id]):
+                    raise MeshError(f"edge {edge_id} has mismatched shell/beam stations")
+                station_normals = {
+                    n: shell_normals[s] for n, s in zip(mesh.nodes_of_edge[edge_id], chain)
+                    if s in shell_normals
+                }
             _build_offset_nodes(
                 geometry,
                 mesh,
@@ -250,6 +280,7 @@ def generate_mesh(
                 offset,
                 next_node,
                 offset_registry,
+                **({"station_normals": station_normals} if station_normals is not None else {}),
             )
         if shell_node_cache is not None and _native_beam_phase(geometry, mesh):
             _build_beam(mesh, edge_id, next_element, _shell_node_cache=shell_node_cache)
@@ -499,6 +530,8 @@ def _build_offset_nodes(
     offset: float | Sequence[float],
     next_node: "_Counter",
     registry: dict[tuple[int, tuple[str, str, str]], int],
+    *,
+    station_normals: Dict[int, np.ndarray] | None = None,
 ) -> None:
     """Stand a stiffener off the plating by a scalar normal or exact vector."""
 
@@ -515,7 +548,7 @@ def _build_offset_nodes(
     vector_offset = raw_offset if len(raw_offset) == 3 else None
     normals: Dict[int, np.ndarray] = {}
     if vector_offset is None:
-        normals = nodal_normals(
+        normals = station_normals if station_normals is not None else nodal_normals(
             mesh,
             element_owner_normals=_owner_normals_around(geometry, mesh, sequence, edge_id),
             include_triangles=True,
@@ -531,12 +564,19 @@ def _build_offset_nodes(
                 )
 
     offset_nodes: List[int] = []
-    for node in sequence:
+    for index, node in enumerate(sequence):
         displacement = (
             np.asarray(vector_offset, dtype=float)
             if vector_offset is not None
             else float(raw_offset[0]) * normals[node]
         )
+        if station_normals is not None and mesh.is_quadratic and index % 2:
+            # B3 is straight sided even when its corner normals differ.
+            left, right = sequence[index-1], sequence[index+1]
+            displacement = .5 * (
+                mesh.nodes[left] + float(raw_offset[0]) * normals[left]
+                + mesh.nodes[right] + float(raw_offset[0]) * normals[right]
+            ) - mesh.nodes[node]
         key = (node, tuple(float(value).hex() for value in displacement))
         node_id = registry.get(key)
         if node_id is None:

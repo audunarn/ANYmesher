@@ -265,6 +265,16 @@ Older owners keep their previous behavior. This does not enable strict
 joint admission or add a Quad First tensor chart. See the
 [owner routing tests](../tests/test_planar_spline_routing.py).
 
+After a constrained patch leaves only growth violations across several
+cells in one movable component, mixed repair tries a coupled descent step
+before computing another patch Jacobian. If the step stalls, constrained
+repair resumes. Both searches charge the same trial budget and keep the
+same fixed nodes, orientation checks and physical quality limits. The
+[captured planar case](../tests/test_targeted_physical_growth.py) uses a
+2 m square with a quadratic edge whose control point lies 0.45 m outside
+the square. ANYfem exercises publication at a nominal size of 0.32 m in
+`tests/test_planar_spline_publication.py` with a spline-capable owner.
+
 ### Skew plate junctions
 
 An adaptive linear request with an explicit quality policy can recognize
@@ -286,3 +296,11 @@ division overrides or canonical station lists.
 The [junction tests](../tests/test_skew_junction_recovery.py) cover
 selection, ownership, cancellation and size bounds. ANYfem exercises
 publication with eccentric stiffeners in `tests/test_skew_frame_publication.py`.
+
+When Quad First builds boundary beams separately, scalar offsets use the
+shell's ordered stations and the normalized sum of incident cell normals,
+each oriented by its owner face. At a deck and web junction both plates
+contribute. A nearby face with no incident cell contributes nothing.
+Explicit global vectors retain their direction. Quadratic offset beams
+in this pass keep each B3 midside at the chord midpoint. See the
+[offset tests](../tests/test_scalar_offset_side.py).
