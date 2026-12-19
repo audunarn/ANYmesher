@@ -254,13 +254,13 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
         from .quad._chart_grid import chart_grid
         if holes or chains:
             raise MeshError("local size transition requires an untrimmed panel")
+        indices = []
         seed = chart_grid(np.asarray(outer), (), cancellation_check, max_grid_cells,
-                          lattice=_transition)
+                          lattice=_transition, cell_indices=indices)
         if seed is None:
             raise MeshError("local size transition does not match registered stations")
         coverage, state = seed
         ny, nx = (n-1 for n in _transition.chart.shape[:2])
-        indices = [(i, j) for j in range(ny) for i in range(nx)]
         quads = tuple(state.cell(k) for k in sorted(state.cells))
         if len(indices) != len(quads):
             raise MeshError("incomplete local size transition")

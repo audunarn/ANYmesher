@@ -238,6 +238,7 @@ def _quad_first_honours(first: Mapping[str, Any]) -> bool:
 def _local_panel_rejection(geometry, first, error):
     """Limit the extra Automatic handoff to measured failures on refined panels."""
     from anygeometry.surfaces import Cylinder, Plane
+    from .quad._polygon_chart import MAX_PANEL_EDGES
     from .refinement import Refinement
     if not ((getattr(error, "_requested_quality_rejection", False)
              and getattr(error, "_quality_report", None)) or isinstance(error, S3RepairError)):
@@ -250,16 +251,19 @@ def _local_panel_rejection(geometry, first, error):
         return False
     selected = first.get("face_ids")
     ids = tuple(geometry.faces) if selected is None else selected
-    if len(ids) < 2:
+    if not ids:
         return False
     edges = set()
     for key in ids:
         face = geometry.faces[key]
-        if (face.holes or len(face.loop) != 4 or face.parameterization is not None
+        if (face.holes or not 4 <= len(face.loop) <= MAX_PANEL_EDGES or face.parameterization is not None
+                or (isinstance(face.surface, Cylinder) and len(face.loop) != 4)
                 or not isinstance(face.surface, (Cylinder, Plane))):
             return False
         edges.update(use.edge for use in face.loop)
-    return len(edges) < 4 * len(ids)
+    if len(ids) == 1:
+        return len(edges) > 4
+    return len(edges) < sum(len(geometry.faces[key].loop) for key in ids)
 
 
 def _seeding_fallback_recipe(first: Mapping[str, Any]) -> dict[str, Any]:

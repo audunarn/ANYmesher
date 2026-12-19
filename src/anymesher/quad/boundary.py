@@ -213,7 +213,7 @@ class BoundaryStationRegistry:
             canonical_stations.update(strips)
             canonical_stations.update(grid)
         if (_transition_budget and _adaptive_independent_counts and not candidates
-                and not selected_overrides and not canonical_stations and not field.is_uniform):
+                and not selected_overrides and not canonical_stations):
             from ._surface_grid import local_transition
             from .seed import _FINE_CANDIDATE_BUDGET
             grid, lattices = local_transition(

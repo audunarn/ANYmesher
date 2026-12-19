@@ -209,16 +209,18 @@ also check raw neighboring growth without that allowance.
 ## Local sizes across flat and cylindrical panels
 
 With explicit linear quality admission, adaptive Quad First can coordinate
-the first seed on a connected patch of untrimmed four-edge planes and
-cylinder sectors. SmartMapped uses the same planner on its planar quality
-retry. Each edge has one station chain. Opposite sides carry matching
-counts, so a fine target can propagate along a row. Spacing across rows
-can grow toward the coarser face target. A spatial refinement zone is
-sampled in physical coordinates, including on cylinders.
+the first seed on a connected patch of untrimmed planar panels and
+four-edge cylinder sectors with different targets or a spatial refinement.
+SmartMapped uses the same planner on its planar quality retry, or on the
+first attempt when the patch contains a tapered or multi-edge outline.
+Each edge has one station chain. Opposite sides carry matching counts,
+so a fine target can propagate along a row. Spacing across rows can grow
+toward the coarser face target. A spatial refinement zone is sampled in
+physical coordinates, including on cylinders.
 
 The grid must fit the aggregate candidate budget and every face must fit
-its chart. Uniform fields, pinned chains, edge size overrides, attachment
-cuts, disconnected selections and holes keep their existing seed paths.
+its chart. Pinned chains, edge size overrides, attachment cuts,
+disconnected selections and holes keep their existing seed paths.
 SmartMapped checks the station coordinates, exact material area and edge
 incidence and reports the grid as `shared_surface_grid` in `repair_scope`.
 The ordinary final shape, growth and solver admission limits still apply.
@@ -229,3 +231,21 @@ belongs to the discarded candidate. Its element IDs cannot be translated
 through the numbering of the published mesh. The
 [panel regressions](../tests/test_local_panel_transitions.py) exercise
 shared seams, target changes, chart radius, refusal and publication reports.
+
+### Tapers, split edges and reentrant corners
+
+A single tapered or multi-edge plane can also use fitted rows with a
+uniform target. A straight-sided outline may have 4 to 64 source edges.
+The limit bounds the pairwise direction fit and intersection checks.
+For a non-affine outline the planner chooses a source direction that
+minimizes total edge projection across the two preferred axes. Runs of
+edges define rows and columns, including turns into a notch. Inverse
+squared distance weighting extends the boundary displacements to interior
+points. The original vertices and sampled edge stations remain authoritative.
+
+This construction requires a simple logical outline. Backtracking, collapsed
+steps, overlapping rows, failed station comparisons and poor proposed cells
+decline the grid. The ordinary seed remains available. A concave grid only
+reports cells inside the material as retained. Its bounding rectangle may
+contain additional empty cells. The [polygon tests](../tests/test_polygon_panel_grading.py)
+check area, incidence, winding, split rows, protected stations and cancellation.

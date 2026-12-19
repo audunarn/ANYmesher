@@ -5717,15 +5717,20 @@ def _quad_first_execute_faces(
         # Ordinary (non-SmartMapped) routes keep ``overrides`` untouched.
         registry_overrides = smart_mapped.boundary_overrides(
             geometry, domains, h, size_field=quad_size_field, overrides=overrides)
-    # Cylinders can fail before a retry is available. Coordinate the first
-    # adaptive Quad First seed. SmartMapped keeps its original first attempt.
+    # Coordinate the first adaptive seed on compound outlines, where fixed
+    # opposing rows can otherwise miss a reentrant corner.
     transition_budget = 0
-    if (not quad_size_field.is_uniform and not geometry.attachments
+    from .quad._polygon_chart import needs_fitted_rows
+    polygon = any(needs_fitted_rows(d) for d in domains)
+    if ((not quad_size_field.is_uniform or (polygon and len(domains) == 1))
+            and not geometry.attachments
             and not registry_overrides and not planned_sizes):
         if smart_mapped is None and reserve_transition and quality_retry is None:
             from .quad.seed import _FINE_CANDIDATE_BUDGET
             transition_budget = _FINE_CANDIDATE_BUDGET
-        elif smart_mapped is not None and quality_retry is not None:
+        elif smart_mapped is not None and (
+                (quality_retry is not None and not polygon)
+                or (quality_retry is None and reserve_transition and polygon)):
             transition_budget = smart_mapped.transition_budget
     registry = timed_quad_call("boundary_stations", BoundaryStationRegistry.for_domains,
         geometry, domains, h, size_field=quad_size_field,
@@ -5838,7 +5843,7 @@ def _quad_first_execute_faces(
     q5_budget_remaining = q5_budget_total
     # Local transition search needs positive headroom but makes no worker
     # calls. Keep the last unit available across both assembly attempts.
-    reserve = int(reserve_transition and q5_budget_total > 0 and len(domains) > 1
+    reserve = int(reserve_transition and smart_mapped is None and q5_budget_total > 0 and len(domains) > 1
                   and all(type(d) is PlanarQuadDomain for d in domains))
     next_node_id = first_node_id + len(global_nodes)
     next_element_id = 0
@@ -7054,7 +7059,7 @@ def _admit_requested_quality(function):
                     kwargs[name] = tuple(kwargs[name])
 
         def attempt(**extra):
-            if recover and not smart:
+            if recover:
                 extra["_reserve_transition"] = True
             result = function(*args, **kwargs, **extra)
             if interior:

@@ -72,7 +72,7 @@ PARAMETERS = {
     '_refine_declared_junction_transition': ('equals', (False,)),
     '_defer_finalization': ('neutral', 'finalization timing'),
     '_quality_retry': ('none',),
-    '_reserve_transition': ('neutral', 'only allocates worker calls on the planar Quad First route'),
+    '_reserve_transition': ('neutral', 'controls adaptive panel seeding and Quad First worker allocation'),
     '_respect_native_growth_limit': ('neutral', 'the tensor enforces the growth gate itself'),
     '_independent_beams': ('neutral', 'beams are refused'),
     '_nurbs_tensor': ('neutral', 'route selector'),

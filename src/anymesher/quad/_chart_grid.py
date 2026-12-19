@@ -9,7 +9,7 @@ from .quality_gate import quad_violation
 from .state import QuadMeshState
 
 
-def chart_grid(outer, holes, check, budget, *, aligned=False, lattice=None):
+def chart_grid(outer, holes, check, budget, *, aligned=False, lattice=None, cell_indices=None):
     """Walk one logical grid edge per station and interpolate only new rows.
 
     The walk is discrete. Physical chart coordinates of existing vertices
@@ -148,6 +148,8 @@ def chart_grid(outer, holes, check, budget, *, aligned=False, lattice=None):
                         node = nodes[key] = len(points)-1
                     body.append(node)
                 cells.append(tuple(body))
+                if cell_indices is not None:
+                    cell_indices.append((i, j))
     return grid_state(points, loops, cells, check, "chart-grid")
 
 
