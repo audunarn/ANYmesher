@@ -8,6 +8,7 @@ from .._stage_cancellation import check_stage
 from ..quality import ASPECT_RATIO_LIMIT
 from .._cylindrical_chart import CylindricalMetricChart
 from ._chart_grid import physical_quads_ok
+from ._polygon_chart import MAX_PANEL_EDGES, PolygonChart, logical_outline, needs_fitted_rows
 from ._strip_grid import coordinated_axes, propagate_spacing
 from .domain import ConicalQuadDomain, ParametricQuadDomain, PlanarQuadDomain
 from .quality_gate import quad_violation
@@ -163,18 +164,26 @@ def _request_spacing(face, cells, widths, refine, budget):
     return True
 
 
-def _layout(geometry, domain, frame, axes, chart, stations, budget, check, *, refine=None):
+def _layout(geometry, domain, frame, axes, chart, stations, budget, check, *, refine=None,
+            polygon=False):
     if len(axes[0])*len(axes[1]) > budget:
         return None
     origin, extent, rings = frame
     uv = origin+extent*np.stack(np.meshgrid(*axes), axis=2)
-    xyz = _evaluate(chart, uv, check)
-    if isinstance(chart, _PlaneGridChart):
+    if isinstance(chart, PolygonChart):
         xy = chart.to_chart(uv)
-    elif not isinstance(domain, ParametricQuadDomain):
-        xy = domain.chart.to_chart(np.clip(uv.reshape(-1, 2), 0., 1.)).reshape(uv.shape)
+        xyz = domain.origin + xy @ chart.axes
     else:
-        xy = uv @ np.asarray(domain.transform).T
+        xyz = _evaluate(chart, uv, check)
+        if isinstance(chart, _PlaneGridChart):
+            xy = chart.to_chart(uv)
+        elif not isinstance(domain, ParametricQuadDomain):
+            xy = domain.chart.to_chart(np.clip(uv.reshape(-1, 2), 0., 1.)).reshape(uv.shape)
+        else:
+            xy = uv @ np.asarray(domain.transform).T
+    if polygon:
+        from ..structured import MeshQualityPolicy
+        policy = MeshQualityPolicy()
     loops = []
     remaining = xy.shape[0]*xy.shape[1]
     crossings = defaultdict(list)
@@ -227,7 +236,13 @@ def _layout(geometry, domain, frame, axes, chart, stations, budget, check, *, re
                 i = np.arange(start, min(start+256, right))[:, None]+[0, 1, 1, 0]
                 y = j+np.array([0, 0, 1, 1])
                 cells = xyz[y, i]
-                if not physical_quads_ok(cells):
+                if polygon:
+                    # Nearly coincident cuts can introduce a narrow strip.
+                    # Decline the patch instead of propagating the smallest
+                    # interval as a global refinement across all neighbors.
+                    if not physical_quads_ok(cells) or any(quad_violation(q, policy) for q in xy[y, i]):
+                        return None
+                elif not physical_quads_ok(cells):
                     if refine is None:
                         return None
                     widths = (axes[0][i[:, 1]] - axes[0][i[:, 0]],
@@ -280,15 +295,20 @@ def _carry_targets(transverse, sizes, frames, charts, check):
 def local_transition(geometry, domains, field, budget, check):
     """Coordinate a connected panel patch without changing unrelated owners."""
     from .domain import CylindricalQuadDomain
-    if (len(domains) < 2 or field.beam_sizes
-            or any(r.ref.kind != "face" for r in field.overrides)
-            or (not field.zones and len({field.face_target(d.face_id) for d in domains}) < 2)):
+    if (not domains or field.beam_sizes
+            or any(r.ref.kind != "face" for r in field.overrides)):
+        return {}, {}
+    if len(domains) == 1:
+        if not needs_fitted_rows(domains[0]):
+            return {}, {}
+    elif not field.zones and len({field.face_target(d.face_id) for d in domains}) < 2:
         return {}, {}
     adjacent = defaultdict(set)
     owner = {}
     for d in domains:
         if (type(d) not in (PlanarQuadDomain, CylindricalQuadDomain)
-                or d.hole_edge_uses or len(d.edge_uses) != 4):
+                or d.hole_edge_uses or not 4 <= len(d.edge_uses) <= MAX_PANEL_EDGES
+                or (type(d) is CylindricalQuadDomain and len(d.edge_uses) != 4)):
             return {}, {}
         for edge, _ in d.edge_uses:
             other = owner.setdefault(edge, d.face_id)
@@ -302,10 +322,10 @@ def local_transition(geometry, domains, field, budget, check):
         pending.update(adjacent[face] - seen)
     if len(seen) != len(domains):
         return {}, {}
-    return surface_grid(geometry, domains, field, budget, check, aggregate=True)
+    return surface_grid(geometry, domains, field, budget, check, local_patch=True)
 
 
-def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5, aggregate=False):
+def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5, local_patch=False):
     """Coordinate whole axes or the intervals incident on a shared edge."""
     frames, charts, ownership = {}, {}, {}
     links, profiles, cuts = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -326,6 +346,12 @@ def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5, a
             if not np.isfinite(chart.span).all() or min(chart.span) <= 0.:
                 return {}, {}
             rings = [chart.parameters(ring) for ring in (d.outer_chart, *d.hole_charts)]
+            if local_patch and np.any((abs(rings[0]-np.roll(rings[0], -1, axis=0)) > 1.e-10).all(axis=1)):
+                layout = logical_outline(np.asarray(d.outer_chart))
+                if layout is None:
+                    return {}, {}
+                chart = charts[f] = PolygonChart(d, layout, check)
+                rings = [chart.uv]
             frame = np.zeros(2), np.ones(2), rings
         else:
             frame = _frame(d)
@@ -407,7 +433,7 @@ def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5, a
             axes.update(pieces)
         stations, grids = {}, {}
         if axes:
-            if aggregate and sum(len(axes[d.face_id, 0])*len(axes[d.face_id, 1])
+            if local_patch and sum(len(axes[d.face_id, 0])*len(axes[d.face_id, 1])
                                  for d in domains) > budget:
                 return {}, {}
             for d in domains:
@@ -417,8 +443,10 @@ def surface_grid(geometry, domains, field, budget, check, *, growth_limit=1.5, a
                     layout = _ring_layout(geometry, d, frames[f], values, charts[f],
                                           stations, budget, check, growth_limit)
                 else:
+                    polygon = local_patch and (isinstance(charts[f], PolygonChart)
+                                               or len(d.edge_uses) > 4)
                     layout = _layout(geometry, d, frames[f], values, charts[f], stations,
-                                     budget, check, refine=refine)
+                                     budget, check, refine=refine, polygon=polygon)
                 if layout is not None:
                     grids[f] = layout
                 elif not annular and (f, 0) not in refine and (f, 1) not in refine:
