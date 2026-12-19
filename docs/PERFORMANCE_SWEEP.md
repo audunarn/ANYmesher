@@ -36,6 +36,7 @@ option is for debugging.
 
 | Case | Work measured | Comparison |
 | --- | --- | --- |
+| `connectivity` | Deferred BVH snapshot of 10,000 quads | IDs, coordinates, connectivity and no tree build |
 | `quality` | Compatibility report on 4,096 nonplanar quads | Complete public report |
 | `s3` | Rejected refinement on protected triangle edges | Admission, attempts and unchanged triangles |
 | `mixed` | Physical growth repair of the deep planar spline fixture | UV bytes, trials, fixed nodes and growth |

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import batched
 
 import numpy as np
 
@@ -14,7 +15,7 @@ from ._runtime_counters import (
     add_operation_count,
 )
 from .errors import MeshError
-from .mesh import Mesh
+from .mesh import Mesh, _NATIVE_MESH_CLASS, _NATIVE_MESH_NAMESPACE
 
 __all__ = [
     "ElementHit",
@@ -289,6 +290,52 @@ def normalized_element_filter(
     return _NormalizedElementFilter(int(value) for value in element_ids)
 
 
+def _dense_shell_snapshot(mesh: Mesh):
+    """Gather homogeneous shells in bounded blocks on a dense, one-based mesh.
+
+    Accept only plain data with a known coordinate layout. Anything else goes
+    through the ordinary per-element checks, including missing nodes, mixed
+    widths, custom coercions and their original exception order.
+    """
+    if (type(mesh) is not _NATIVE_MESH_CLASS or Mesh is not _NATIVE_MESH_CLASS
+            or len(vars(Mesh)) != len(_NATIVE_MESH_NAMESPACE)
+            or any(vars(Mesh).get(k) is not v for k, v in _NATIVE_MESH_NAMESPACE)
+            or type(mesh.nodes) is not dict or type(mesh.quads) is not dict
+            or type(mesh.tris) is not dict or (mesh.quads and mesh.tris)):
+        return None
+    source = mesh.quads or mesh.tris
+    count = len(mesh.nodes)
+    if len(source) < 512 or not 0 < count <= 8 * len(source):
+        return None
+    first = next(iter(source.values()))
+    if type(first) is not tuple:
+        return None
+    width = len(first)
+    kinds = ({4: ElementType.Q4, 8: ElementType.Q8} if mesh.quads else
+             {3: ElementType.T3, 6: ElementType.T6})
+    if width not in kinds:
+        return None
+    kind = kinds[width]
+    for index, (key, point) in enumerate(mesh.nodes.items(), 1):
+        if (type(key) is not int or key != index or type(point) is not np.ndarray
+                or point.shape != (3,) or point.dtype != np.float64):
+            return None
+    shells = {}
+    for key, row in source.items():
+        if (type(key) is not int or type(row) is not tuple or len(row) != width
+                or not all(type(n) is int and 1 <= n <= count for n in row)):
+            return None
+        shells[key] = (kind, row)
+    # Advanced indexing makes a detached copy, including for repeated nodes.
+    xyz = np.asarray(list(mesh.nodes.values()), dtype=float)
+    coordinates = {}
+    for ids in batched(source, 2048):
+        indices = np.asarray([source[key] for key in ids], dtype=np.intp)
+        indices -= 1
+        coordinates.update(zip(ids, xyz[indices]))
+    return shells, coordinates
+
+
 class MeshElementBVH:
     """A static AABB hierarchy over shell elements with a mutable active mask.
 
@@ -352,6 +399,19 @@ class MeshElementBVH:
         overlap = set(mesh.quads).intersection(mesh.tris)
         if overlap:
             raise MeshError(f"shell element IDs occur as both quad and triangle: {sorted(overlap)}")
+        snapshot = _dense_shell_snapshot(mesh) if selected is None else None
+        if snapshot is None:
+            snapshot = self._snapshot_shells(mesh, selected)
+        shells, coordinates = snapshot
+        self._shells = shells
+        self._shell_coordinates = coordinates
+        self._records: dict[int, _Record] | None = None
+        self._active = set(shells)
+        self._root: _Node | None = None
+        self._leaf_size = int(leaf_size)
+
+    @staticmethod
+    def _snapshot_shells(mesh: Mesh, selected: set[int] | None):
         shells: dict[int, tuple[ElementType, tuple[int, ...]]] = {}
         coordinates: dict[int, np.ndarray] = {}
         for source, linear, quadratic in (
@@ -381,12 +441,7 @@ class MeshElementBVH:
                     [mesh.nodes[node] for node in node_ids], dtype=float
                 )
                 shells[int(element_id)] = (kind, node_ids)
-        self._shells = shells
-        self._shell_coordinates = coordinates
-        self._records: dict[int, _Record] | None = None
-        self._active = set(shells)
-        self._root: _Node | None = None
-        self._leaf_size = int(leaf_size)
+        return shells, coordinates
 
     def _ensure_built(self) -> dict[int, _Record]:
         """Build the element records and the AABB tree once, on first need."""

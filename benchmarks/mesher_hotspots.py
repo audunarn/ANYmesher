@@ -58,6 +58,21 @@ def _mapped(order):
     return lambda: generate_mesh(geometry, target_size=1./80, order=order), check
 
 
+def _connectivity():
+    from anymesher.mesh_bvh import MeshElementBVH
+
+    mesh = _shells(100)
+
+    def check(index):
+        if index._records is not None or len(index.active_elements) != 10000:
+            raise ValueError("connectivity snapshot unexpectedly built or lost shells")
+        return {"ids": _array_digest(index.element_ids),
+                "coordinates": _array_digest(list(index._shell_coordinates.values())),
+                "nodes": _array_digest([row for kind, row in index._shells.values()])}
+
+    return lambda: MeshElementBVH._connectivity_only(mesh), check
+
+
 def _quality():
     mesh = _shells(64)
     return lambda: verify_mesh_quality(mesh), lambda value: value.as_dict()
@@ -210,7 +225,7 @@ def _array_digest(value):
     return digest.hexdigest()
 
 
-CASES = {"quality": _quality, "s3": _s3, "mixed": _mixed, "smart": _smart,
+CASES = {"connectivity": _connectivity, "quality": _quality, "s3": _s3, "mixed": _mixed, "smart": _smart,
          "validation": _validate, "polish": _polish, "lattice": _lattice,
          "mapped_q4": lambda: _mapped("linear"), "mapped_q8": lambda: _mapped("quadratic")}
 
