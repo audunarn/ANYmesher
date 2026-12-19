@@ -56,12 +56,13 @@ TAPER = [(0., 0.), (2., 0.), (2., 2.), (.25, 2.2)]
 @pytest.mark.parametrize("strategy", ["smart_mapped", "native"])
 @pytest.mark.parametrize("outline,attached", [
     (NOTCH, False), (NOTCH, True), (BENT, True), (TAPER, True), (TAPER, False),
+    (NOTCH, "uniform"), (BENT, "uniform"), (TAPER, "uniform"),
     (NOTCH[4:] + NOTCH[:4], False), (list(reversed(NOTCH)), False),
 ])
 def test_material_and_edge_identity(outline, attached, strategy, unavailable_q5):
     g, first = _panel(outline, attached)
     before = to_dict(g)
-    controls = [size_override(EntityRef("face", first), .18)] if attached else []
+    controls = [size_override(EntityRef("face", first), .18)] if attached is True else []
     mesh = hybrid.generate_hybrid_mesh_result(
         g, target_size=.31, strategy=strategy, layout_policy="adaptive",
         refinements=controls, quality_options=POLICY, quad_options=QuadMeshingOptions()).mesh
@@ -100,6 +101,32 @@ def _registry(g, **options):
     return BoundaryStationRegistry.for_domains(
         g, domains, .3, size_field=SizeField(g, .3), _adaptive_independent_counts=True,
         _transition_budget=4096, **options)
+
+
+def test_uniform_public_budget_fits_only_the_nonaffine_owner(monkeypatch, unavailable_q5):
+    from anymesher.quad._polygon_chart import PolygonChart
+
+    g, first = _panel(BENT, attached=True)
+    fitted = set()
+    original = PolygonChart.__init__
+
+    def record(self, domain, layout, check):
+        fitted.add(domain.face_id)
+        original(self, domain, layout, check)
+
+    monkeypatch.setattr(PolygonChart, "__init__", record)
+    hybrid.generate_hybrid_mesh_result(
+        g, target_size=.31, strategy="native", layout_policy="adaptive",
+        quality_options=POLICY, quad_options=QuadMeshingOptions())
+    assert fitted == {first}
+
+
+def test_uniform_fit_declines_disconnected_selection():
+    g, _ = _panel(BENT, attached=True)
+    points = g.add_points([(10, 0, 0), (11, 0, 0), (11, 1, 0), (10, 1, 0)])
+    edges = tuple(g.add_line(a, b) for a, b in zip(points, points[1:]+points[:1]))
+    g.add_face(edges, surface=Plane((10, 0, 0), (1, 0, 0), (0, 1, 0)))
+    assert not _registry(g).cut_grids
 
 
 def test_polygon_controls_and_interruption():
@@ -195,11 +222,11 @@ def test_cancel_during_grid_assembly(phase, unavailable_q5):
     assert to_dict(g) == before
 
 
-def test_uniform_neighbors_and_explicit_pins_keep_ordinary_paths():
+def test_uniform_neighbors_coordinate_unless_pinned():
     from anymesher.recovery import _local_panel_rejection
 
     g, f = _panel(BENT, attached=True)
-    assert not _registry(g).cut_grids
+    assert set(_registry(g).cut_grids) == set(g.faces)
     error = MeshError("explicit quality rejection")
     error._requested_quality_rejection = True
     error._quality_report = {"growth_violation_count": 1}
@@ -207,5 +234,6 @@ def test_uniform_neighbors_and_explicit_pins_keep_ordinary_paths():
     assert _local_panel_rejection(g, options, error)
     assert _local_panel_rejection(g, dict(options, face_ids=(f,)), error)
     pin = g.faces[f].loop[0].edge
+    assert not _registry(g, overrides={pin: 8}).cut_grids
     assert not _local_panel_rejection(g, dict(options, overrides={pin: 8}), error)
     assert not _local_panel_rejection(g, dict(options, beam_edges=(pin,)), error)

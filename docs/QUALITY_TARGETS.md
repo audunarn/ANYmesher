@@ -234,8 +234,12 @@ shared seams, target changes, chart radius, refusal and publication reports.
 
 ### Tapers, split edges and reentrant corners
 
-A single tapered or multi-edge plane can also use fitted rows with a
-uniform target. A straight-sided outline may have 4 to 64 source edges.
+Tapered or multi-edge planes can also use fitted rows with a uniform
+target, either alone or in a connected patch. A turn on one panel may
+require matching stations on its neighbor. The planner coordinates the
+whole selection through shared source edges. Disconnected selections,
+holes and explicit station overrides retain their existing paths.
+A straight-sided outline may have 4 to 64 source edges.
 The limit bounds the pairwise direction fit and intersection checks.
 For a non-affine outline the planner chooses a source direction that
 minimizes total edge projection across the two preferred axes. Runs of
@@ -249,3 +253,36 @@ decline the grid. The ordinary seed remains available. A concave grid only
 reports cells inside the material as retained. Its bounding rectangle may
 contain additional empty cells. The [polygon tests](../tests/test_polygon_panel_grading.py)
 check area, incidence, winding, split rows, protected stations and cancellation.
+
+### Polynomial spline boundaries on a plane
+
+With an ANYgeometry owner that supports planar spline references, the
+material generation path requests curved boundary sampling for a Plane
+bounded by a Spline. The prepared region must retain its Bézier path.
+The owner checks degree, exact coplanarity, source lineage, chords and
+cells. A routing decision alone supplies no evidence for source transfer.
+Older owners keep their previous behavior. This does not enable strict
+joint admission or add a Quad First tensor chart. See the
+[owner routing tests](../tests/test_planar_spline_routing.py).
+
+### Skew plate junctions
+
+An adaptive linear request with an explicit quality policy can recognize
+a connected set of straight-sided planes with an oblique corner and an
+edge shared by at least three faces. The decision uses imprinted source
+edges. It requires a complete selection without holes, refinements,
+division overrides or canonical station lists.
+
+* On Smart Mapped quality recovery, a three-face branch reserves half a
+  background cell beside constrained edges on the affected patch before
+  fixing regular rectangles. At a crossing with four or more incident
+  faces, the retry requests 80% of nominal spacing across the connected
+  component. The existing grid limits apply to the whole proposal.
+* Both methods use nominal growth for the local transition search and
+  the assembled comparison. During recovery it checks all directions at
+  the first improving radius before moving to another node. The evaluation
+  budget, worker cap, protected stations and final quality gates still apply.
+
+The [junction tests](../tests/test_skew_junction_recovery.py) cover
+selection, ownership, cancellation and size bounds. ANYfem exercises
+publication with eccentric stiffeners in `tests/test_skew_frame_publication.py`.

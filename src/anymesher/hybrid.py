@@ -5700,16 +5700,25 @@ def _quad_first_execute_faces(
     except MeshError as exc:
         _preserve_stage_cancellation(exc)
         raise QuadPublicUnsupported(str(exc)) from exc
+    junction = None
+    if (reserve_transition and order == "linear" and layout_policy == "adaptive"
+            and not overrides and not _canonical_stations and not refinements
+            and not _all_quad_faces and not _chart_triangles):
+        from .quad.opening_sizes import skew_junction
+        junction = skew_junction(geometry, domains, cancellation_check)
     planned_sizes = {}
+    transition_options = {"skew_junction": True} if junction else {}
     if quality_retry is not None:
         from .quad.opening_sizes import plan_opening_sizes
         quad_size_field, planned_sizes = plan_opening_sizes(
-            geometry, domains, quad_size_field, quality_retry, cancellation_check)
+            geometry, domains, quad_size_field, quality_retry, cancellation_check,
+            crossing=smart_mapped is not None and junction == "crossing")
         opening_faces = frozenset(d.face_id for d in domains
                                   if d.hole_edge_uses and d.face_id in planned_sizes)
         quality_retry = replace(quality_retry, faces=quality_retry.faces | opening_faces)
         if smart_mapped is not None:
             smart_mapped.growth_faces = quality_retry.faces
+            smart_mapped.junction_band = junction == "branch"
     registry_overrides = overrides
     if smart_mapped is not None:
         # SmartMapped boundary profile: internally derived arc divisions enter
@@ -5722,7 +5731,7 @@ def _quad_first_execute_faces(
     transition_budget = 0
     from .quad._polygon_chart import needs_fitted_rows
     polygon = any(needs_fitted_rows(d) for d in domains)
-    if ((not quad_size_field.is_uniform or (polygon and len(domains) == 1))
+    if ((not quad_size_field.is_uniform or polygon)
             and not geometry.attachments
             and not registry_overrides and not planned_sizes):
         if smart_mapped is None and reserve_transition and quality_retry is None:
@@ -5962,6 +5971,7 @@ def _quad_first_execute_faces(
             # Both requested orders share this linear corner mesh; smoothing
             # precedes quadratic promotion and its unchanged mapping gates.
             linear_transition_quality=edge_aligned_record is None and not recover_face,
+            **transition_options,
         )
         q5_budget_remaining = max(0, q5_budget_remaining - q5_report.worker_calls)
         if recover_face and q5_budget_remaining > 0:
@@ -5975,7 +5985,8 @@ def _quad_first_execute_faces(
                     state, domain, budget=q5_budget_remaining,
                     cancellation_check=cancellation_check,
                     t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
-                    recovery_policy=quality_retry.options)
+                    recovery_policy=quality_retry.options,
+                    **transition_options)
                 transition["stage"] = "explicit_quality_recovery"
                 original = transition.pop("_original_positions", ())
                 q5_report = replace(q5_report, transition_quality=transition,
@@ -6142,7 +6153,8 @@ def _quad_first_execute_faces(
         from .quad.transition_smoothing import adjudicate_assembled_transition
         mesh.declared_plate_junction_edges = _topology_plate_junction_edges(mesh, geometry)
         transition_audit = adjudicate_assembled_transition(
-            mesh, transition_original_xyz, cancellation_check)
+            mesh, transition_original_xyz, cancellation_check,
+            **transition_options)
         if not transition_audit["accepted"]:
             # Restore only this pass. The saved coordinates are post-Q5, so
             # earlier TinyAD moves and every connectivity/owner record remain.
