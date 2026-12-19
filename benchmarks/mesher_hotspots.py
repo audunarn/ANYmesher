@@ -2,7 +2,8 @@
 
 Run this same script twice with PYTHONPATH pointing to each checkout's src and
 the same ANYgeometry provider. Keep setup, validation and hashing outside the
-timed region. Each repeat must reproduce the warmup's output. These probes
+timed region. With --reference, each warmup must reproduce its baseline before
+timed repeats. Each repeat must reproduce the warmup's output. These probes
 complement the application jobs and native-v2 development harness.
 """
 from __future__ import annotations
@@ -230,9 +231,33 @@ CASES = {"connectivity": _connectivity, "quality": _quality, "s3": _s3, "mixed":
          "mapped_q4": lambda: _mapped("linear"), "mapped_q8": lambda: _mapped("quadratic")}
 
 
-def measure(name, repeats):
+def _result_digest(result):
+    encoded = json.dumps(result, sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _reference(path, cases):
+    """Validate the control before starting any setup or measurements."""
+    expected = {}
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            name = row["case"]
+            if name in expected or row["digest"] != _result_digest(row["result"]):
+                raise ValueError(f"duplicate or inconsistent reference for {name}")
+            expected[name] = row["digest"]
+    for name in cases:
+        if name not in expected:
+            raise ValueError(f"reference missing {name}")
+    return expected
+
+
+def measure(name, repeats, reference=None):
     operation, check = CASES[name]()
     expected = check(operation())
+    digest = _result_digest(expected)
+    if reference is not None and digest != reference:
+        raise ValueError(f"{name} differs from reference at warmup ({digest} != {reference})")
     samples = []
     for _ in range(repeats):
         before = perf_counter()
@@ -241,9 +266,8 @@ def measure(name, repeats):
         if check(result) != expected:
             raise ValueError(f"{name} changed between repetitions")
         del result
-    encoded = json.dumps(expected, sort_keys=True, allow_nan=False).encode()
     return {"case": name, "source": str(anymesher.__file__), "seconds": samples,
-            "median_s": statistics.median(samples), "digest": hashlib.sha256(encoded).hexdigest(),
+            "median_s": statistics.median(samples), "digest": digest,
             "result": expected}
 
 
@@ -252,7 +276,11 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--repeats", type=int, choices=(1, 7), default=7)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, help="baseline JSONL for warmup checks")
     args = parser.parse_args()
+    if len(args.cases) != len(set(args.cases)):
+        parser.error("choose each case only once")
+    controls = _reference(args.reference, args.cases) if args.reference else {}
     from anymesher import native_cpp
     import anygeometry
 
@@ -260,7 +288,7 @@ def main():
     print("compiled quality", native_cpp.COMPILED_QUALITY_PIPELINE_AVAILABLE)
     with args.output.open("x", encoding="utf-8") as stream:
         for name in args.cases:
-            row = measure(name, args.repeats)
+            row = measure(name, args.repeats, controls.get(name))
             print(json.dumps(row, allow_nan=False), file=stream, flush=True)
             print(name, row["median_s"], row["digest"], flush=True)
 

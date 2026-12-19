@@ -24,8 +24,12 @@ $probe = Join-Path $after 'benchmarks/mesher_hotspots.py'
 $env:PYTHONPATH = "$before/src;$geometry/src"
 python -B $probe --output "$evidence/before.jsonl"
 $env:PYTHONPATH = "$after/src;$geometry/src"
-python -B $probe --output "$evidence/after.jsonl"
+python -B $probe --reference "$evidence/before.jsonl" --output "$evidence/after.jsonl"
 ```
+
+The script checks the reference file for duplicate, missing or inconsistent
+controls before starting. A changed warmup stops the comparison before any
+timed repeats of that case. Earlier completed rows remain on disk.
 
 The script takes one warmup and seven measurements per case. Setup, result
 validation and hashing are outside the timer. The output is opened exclusively
