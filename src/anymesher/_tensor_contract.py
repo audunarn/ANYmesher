@@ -75,6 +75,7 @@ PARAMETERS = {
     '_reserve_transition': ('neutral', 'controls adaptive panel seeding and Quad First worker allocation'),
     '_respect_native_growth_limit': ('neutral', 'the tensor enforces the growth gate itself'),
     '_independent_beams': ('neutral', 'beams are refused'),
+    '_beam_shell': ('neutral', 'shell reference for the separate beam pass only'),
     '_nurbs_tensor': ('neutral', 'route selector'),
     '_release_planar_on_infeasible': ('neutral', 'applies only to a refused native seeding'),
 }

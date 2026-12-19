@@ -7202,6 +7202,7 @@ def generate_hybrid_mesh_result(
     _reserve_transition: bool = False,
     _respect_native_growth_limit: bool = False,
     _independent_beams: bool = True,
+    _beam_shell: Mesh | None = None,
     _nurbs_tensor: str | None = None,
     _release_planar_on_infeasible: bool = True,
 ) -> HybridMeshResult | _HybridCandidateContext:
@@ -7964,6 +7965,7 @@ def generate_hybrid_mesh_result(
             _refine_declared_junction_transition=_refine_declared_junction_transition,
             # Own-size beams are rebuilt below, on the merged shell chains.
             _independent_beams=False,
+            _beam_shell=quad_result.mesh,
         )
         if scoped_curved_beams:
             beam_result = _promote_linear_beam_result_to_b3(
@@ -8502,6 +8504,7 @@ def generate_hybrid_mesh_result(
             # Own-size beams are built after the native faces, on the final
             # canonical chains.
             _independent_beams=False,
+            _beam_shell=_beam_shell,
         )
         _check_cancellation(cancellation_check, "mapped generation complete")
         phase_seconds["mapped_generation"] = perf_counter() - mapped_started

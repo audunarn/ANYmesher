@@ -40,3 +40,27 @@ def test_a_scalar_offset_follows_the_face_normal(points, size, order):
     assert stations
     for base, stood in stations:
         assert np.allclose(np.asarray(mesh.nodes[stood]) - mesh.nodes[base], (0, 0, 0.05), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("order", ["linear", "quadratic"])
+def test_beam_pass_uses_incident_cells_before_sharing_offset_nodes(order):
+    from anymesher.mapped import generate_mesh
+
+    model = GeometryModel()
+    a, b, c, d, e, f, g = model.add_points([
+        (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+        (0, -1, 0), (0, -1, 1), (0, 0, 1)])
+    deck = model.add_plate([a, b, c, d])
+    model.add_plate([a, e, f, g])
+    x, y = [model.faces[deck].loop[i].edge for i in (0, 3)]
+    shell = generate_mesh(model, target_size=.5, order=order)
+    beam = generate_mesh(model, target_size=.5, order=order, face_ids=(),
+                         beam_edges=[x, y], beam_offsets={x: -.05, y: (0., 0., -.05)},
+                         _beam_shell=shell, _independent_beams=False)
+    scalar, vector = (beam.offset_nodes_of_edge[k] for k in (x, y))
+    assert scalar[0] != vector[-1]
+    np.testing.assert_allclose(beam.nodes[scalar[0]], np.array([1., 0., -1.])*.05/np.sqrt(2), atol=1.e-12)
+    np.testing.assert_allclose(beam.nodes[vector[-1]], [0., 0., -.05], atol=1.e-12)
+    if order == "quadratic":
+        np.testing.assert_allclose(beam.nodes[scalar[1]],
+                                   .5*(beam.nodes[scalar[0]] + beam.nodes[scalar[2]]), atol=1.e-12)

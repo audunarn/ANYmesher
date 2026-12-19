@@ -432,6 +432,7 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
     current_other_admitted=score_details['other_admitted']
     current_valid=score_details['valid']
     changed = False
+    prefer_coupled = False
     phase='trial'
     while roots and used < limit:
         best, best_key = None, key
@@ -460,9 +461,13 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
                 if jac.shape!=(len(movable),3,2) or not np.isfinite(jac).all():
                     raise MeshError('mixed growth proposal requires finite (n, 3, 2) Jacobians')
                 descent={node:-(gradient[node]@matrix) for node,matrix in zip(movable,jac)}
-        # Constrained local patch before unconstrained directions. All probes
-        # and line trials consume this same remaining budget, including refusals.
-        if evaluate_jacobians is not None and current_valid:
+        # After a successful patch, a growth-only residual already has an
+        # analytic descent direction. Try it before spending four more probes
+        # per patch node on another linearization. Keep the first patch and
+        # the shared budget, including charges for refused line trials.
+        coupled_first = (prefer_coupled and current_other_admitted and len(components) == 1
+                         and not (roots & fixed) and bool(descent))
+        if evaluate_jacobians is not None and current_valid and not coupled_first:
             for comp in components:
                 root_nodes=sorted(comp-fixed)
                 ring=sorted(set().union(*(neighbours[n] for n in comp))-comp-fixed)
@@ -545,6 +550,10 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
             if best is not None:
                 current,key,roots,current_xyz=best,best_key,best_roots,best_xyz
                 current_other_admitted=best_other;current_valid=best_valid;changed=True
+                # Start descent only for multiple limiting pairs. Continue
+                # while improving the same free component, even down to its
+                # last pair. Isolated pairs keep the constrained solver.
+                prefer_coupled = current_other_admitted and key[1] > 2
                 if diagnostic is not None:diagnostic['commits']+=1
                 continue
         # A coupled proposal can reduce equal limiting ratios together. It is
@@ -584,6 +593,11 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
             current_other_admitted=best_other;current_valid=best_valid
             changed=True
             if diagnostic is not None:diagnostic['commits']+=1
+            continue
+        if coupled_first:
+            # No accepted move. Retry this state with constraints enabled,
+            # even if there were too few movable nodes for a coupled step.
+            prefer_coupled = False
             continue
         # Root cells first; one-ring nodes follow, with stable row ordering.
         root_only = sorted(roots-fixed)
