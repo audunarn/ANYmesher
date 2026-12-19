@@ -19,7 +19,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-from .mesh import Mesh
+from .mesh import Mesh, _NATIVE_MESH_CLASS, _NATIVE_MESH_NAMESPACE
 from .s3_quality import (
     DEFAULT_S3_QUALITY_POLICY,
     S3_TARGET_QUALITY_POLICY,
@@ -277,6 +277,41 @@ def _shell_incidence(mesh: Mesh) -> dict[tuple[int, int], list[tuple[str, int]]]
     return result
 
 
+def _plain_mesh(mesh: Mesh) -> bool:
+    return (type(mesh) is _NATIVE_MESH_CLASS and Mesh is _NATIVE_MESH_CLASS
+            and len(vars(Mesh)) == len(_NATIVE_MESH_NAMESPACE)
+            and all(vars(Mesh).get(k) is v for k, v in _NATIVE_MESH_NAMESPACE))
+
+
+class _RepairIncidence:
+    """Reuse one edge map while testing proposals on the same connectivity.
+
+    A proposal can be rejected after running arbitrary mesh copy hooks. Keep
+    the independent incidence check at each decision, rebuilding on any
+    change. Only immutable integer rows from the plain facade can be reused.
+    """
+
+    def __init__(self, mesh: Mesh):
+        self._snapshot = None
+        if (_plain_mesh(mesh) and type(mesh.quads) is dict and type(mesh.tris) is dict
+                and all(type(k) is int and type(body) is tuple
+                        and all(type(node) is int for node in body)
+                        for table in (mesh.quads, mesh.tris) for k, body in table.items())):
+            self._snapshot = (mesh.quads.copy(), mesh.tris.copy())
+        self.rows = _shell_incidence(mesh)
+
+    def current(self, mesh: Mesh):
+        if self._snapshot is not None and _plain_mesh(mesh):
+            for table, saved in zip((mesh.quads, mesh.tris), self._snapshot):
+                if (type(table) is not dict or len(table) != len(saved)
+                        or any(type(k) is not int or k not in saved or saved[k] is not body
+                               for k, body in table.items())):
+                    break
+            else:
+                return self.rows
+        return _shell_incidence(mesh)
+
+
 def _normal_tuple(value: np.ndarray) -> tuple[float, float, float]:
     return tuple(float(component) for component in value)  # type: ignore[return-value]
 
@@ -352,6 +387,7 @@ def _candidate_flip(
     element_ids: tuple[int, int],
     owners: Mapping[int, np.ndarray],
     minimum_owner_alignment: float,
+    topology: _RepairIncidence,
 ) -> tuple[dict[int, tuple[int, int, int]] | None, str]:
     first_id, second_id = element_ids
     if _membership_signature(mesh, first_id) != _membership_signature(mesh, second_id):
@@ -369,8 +405,7 @@ def _candidate_flip(
     if opposite_first is None or opposite_second is None or opposite_first == opposite_second:
         return None, "shared triangles do not form a four-node patch"
     new_edge = _edge(opposite_first, opposite_second)
-    incidence = _shell_incidence(mesh)
-    if incidence.get(new_edge):
+    if topology.current(mesh).get(new_edge):
         return None, f"replacement diagonal {new_edge} already exists"
 
     a, b = edge
@@ -469,6 +504,7 @@ def _candidate_bisection(
     owners: Mapping[int, np.ndarray],
     selected: frozenset[int],
     *,
+    topology: _RepairIncidence,
     next_node_id: int,
     next_element_id: int,
 ) -> tuple[
@@ -480,7 +516,7 @@ def _candidate_bisection(
 ]:
     if mesh.order != "linear":
         return None, None, None, 0, "local bisection is restricted to linear T3 meshes"
-    incidence = _shell_incidence(mesh).get(edge, ())
+    incidence = topology.current(mesh).get(edge, ())
     if not incidence or len(incidence) > 2:
         return None, None, None, 0, "edge incidence is missing or non-manifold"
     if any(kind != "tri" or element_id not in selected for kind, element_id in incidence):
@@ -709,7 +745,8 @@ def repair_s3_admission(
     for search_policy in phases:
         report = report_for(work, selected, owners)
         while not report.admitted:
-            incidence = _shell_incidence(work)
+            topology = _RepairIncidence(work)
+            incidence = topology.rows
             failing = {
                 item.element_id for item in report.elements if not item.admitted
             }
@@ -753,6 +790,7 @@ def repair_s3_admission(
                     ids,  # type: ignore[arg-type]
                     owners,
                     repair_policy.minimum_flip_owner_alignment,
+                    topology,
                 )
                 if replacement is None:
                     _record(attempts, "edge_flip", "rejected", ids, edge, detail)
@@ -794,7 +832,8 @@ def repair_s3_admission(
         while not report.admitted:
             failing = tuple(item.element_id for item in report.elements if not item.admitted)
             accepted = False
-            incidence = _shell_incidence(work)
+            topology = _RepairIncidence(work)
+            incidence = topology.rows
             candidates: list[tuple[float, tuple[int, int], int, tuple[int, ...]]] = []
             for element_id in sorted(failing):
                 connectivity = tuple(int(value) for value in work.tris[element_id])
@@ -868,6 +907,7 @@ def repair_s3_admission(
                     attached,
                     owners,
                     selected,
+                    topology=topology,
                     next_node_id=next_node_id,
                     next_element_id=next_element_id,
                 )

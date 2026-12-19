@@ -435,11 +435,11 @@ def _point_in_ring(
 def _proper_intersection(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
     first = orient2d(a, b, c)
     second = orient2d(a, b, d)
+    if not (first > 0. > second or second > 0. > first):
+        return False
     third = orient2d(c, d, a)
     fourth = orient2d(c, d, b)
-    return ((first > 0.0 and second < 0.0) or (first < 0.0 and second > 0.0)) and (
-        (third > 0.0 and fourth < 0.0) or (third < 0.0 and fourth > 0.0)
-    )
+    return third > 0. > fourth or fourth > 0. > third
 
 
 def _intersection(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> tuple[float, np.ndarray]:
@@ -1909,21 +1909,22 @@ def _strict_native_triangles(
             _, _, other_minimum_y, other_maximum_y, c, d = other
             if maximum_y < other_minimum_y - tolerance or other_maximum_y < minimum_y - tolerance:
                 continue
-            shared = {a, b}.intersection((c, d))
+            # A shared row gives an exactly zero orientation, so the edges
+            # cannot cross strictly. Touch checks apply only to disjoint IDs.
+            if a == c or a == d or b == c or b == d:
+                continue
             first, second = result_points[a], result_points[b]
             third, fourth = result_points[c], result_points[d]
             crossing = _proper_intersection(first, second, third, fourth)
-            touching = False
-            if not shared:
-                touching = any(
-                    _point_on_segment(point, start, end, tolerance)
-                    for point, start, end in (
-                        (first, third, fourth),
-                        (second, third, fourth),
-                        (third, first, second),
-                        (fourth, first, second),
-                    )
+            touching = any(
+                _point_on_segment(point, start, end, tolerance)
+                for point, start, end in (
+                    (first, third, fourth),
+                    (second, third, fourth),
+                    (third, first, second),
+                    (fourth, first, second),
                 )
+            )
             if crossing or touching:
                 raise MeshError(
                     f"native triangulation returned crossing or overlapping edges {(a, b)} and {(c, d)}"

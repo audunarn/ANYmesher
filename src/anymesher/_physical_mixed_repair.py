@@ -1,6 +1,23 @@
 """Detached owner-evaluated UV trials for a fixed mixed-cell partition."""
-from fractions import Fraction
+from math import isfinite
+
 import numpy as np
+
+from .triangulation import orient2d
+
+
+def _orientation_sign(points, cell):
+    """Only the exact sign of the binary64 determinant enters trial admission."""
+    a, b, c = (points[node] for node in cell)
+    # Source rows were checked at entry. A trial can still overflow. Retain
+    # the previous Fraction conversion errors for non-finite coordinates.
+    if not (isfinite(a[0]) and isfinite(a[1]) and isfinite(b[0]) and isfinite(b[1])
+            and isfinite(c[0]) and isfinite(c[1])):
+        for row in (a, b, c):
+            for value in row:
+                float(value).as_integer_ratio()
+    determinant = orient2d(a, b, c)
+    return (determinant > 0) - (determinant < 0)
 
 
 def _batch_chart(evaluate, cancellation_check):
@@ -311,13 +328,13 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
         from ._stage_cancellation import check_stage
         check_stage(cancellation_check,'physical mixed-cell UV repair')
 
-    def orientation(p, cell):
-        a,b,c = [[Fraction(float(v)) for v in p[node]] for node in cell]
-        return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
-
-    signs = [orientation(current, cell) > 0 for cell in triangles]
-    if any(orientation(current, cell) == 0 for cell in triangles):
+    signs = [_orientation_sign(current, cell) for cell in triangles]
+    if 0 in signs:
         raise MeshError('mixed UV repair requires nondegenerate source triangles')
+
+    def changed_orientation(proposed, rows):
+        # Source signs are nonzero, so this also rejects collapsed trials.
+        return any(_orientation_sign(proposed, triangles[row]) != signs[row] for row in rows)
 
     constraint_layout=None
     score_details={}
@@ -486,8 +503,7 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
                             used+=1;check();phase='constraint' if label=='derivative' else 'trial'
                             proposal_tag=('constrained_patch',label)
                             proposed=origin.copy();proposed[patch]+=vector.reshape(-1,2)*radii[:,None]
-                            if any((orientation(proposed,triangles[row])>0)!=signs[row]
-                                   or orientation(proposed,triangles[row])==0 for row in affected):
+                            if changed_orientation(proposed, affected):
                                 if diagnostic is not None:diagnostic['chart_refusals']+=1
                                 return None
                             if _trial_guard is not None and not trial_allowed(proposed):
@@ -575,8 +591,7 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
                     used+=1;check();proposal_tag=('coupled_growth',fraction);proposed=current.copy()
                     moving=sorted(comp_descent)
                     proposed[moving]+=fraction*displacement[moving]
-                    if any((orientation(proposed,triangles[row])>0)!=signs[row]
-                           or orientation(proposed,triangles[row])==0 for row in affected):
+                    if changed_orientation(proposed, affected):
                         if diagnostic is not None:diagnostic['chart_refusals']+=1
                         continue
                     if _trial_guard is not None and not trial_allowed(proposed):
@@ -630,8 +645,7 @@ def repair_mixed_core_coordinates(points, triangles, mesh, settings, evaluate,
                     proposal_tag=('node',node,direction_index,fraction)
                     proposed = current.copy()
                     proposed[node] += direction*fraction
-                    if any((orientation(proposed, triangles[row]) > 0) != signs[row]
-                           or orientation(proposed, triangles[row]) == 0 for row in incidence[node]):
+                    if changed_orientation(proposed, incidence[node]):
                         if diagnostic is not None:diagnostic['chart_refusals']+=1
                         continue
                     # A connected caller may require stricter mixed-cell
