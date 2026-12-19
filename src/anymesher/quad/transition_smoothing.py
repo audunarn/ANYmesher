@@ -122,7 +122,7 @@ def _characteristic_lengths(xyz, index, cells):
 
 
 def _common_evidence(positions, cells, pairs, domain, declared_edges=(), *,
-                     recovery_policy=None, requested=None):
+                     recovery_policy=None, requested=None, growth_limit=_GROWTH_LIMIT):
     """Authoritative physical quality_v2 arithmetic for the final decision."""
     from ..core import MeshCore
     from ..quality_v2 import mesh_quality
@@ -158,13 +158,14 @@ def _common_evidence(positions, cells, pairs, domain, declared_edges=(), *,
     characteristic = _characteristic_lengths(xyz, index, cells)
     for pair in pairs:
         a, b = (characteristic[cid] for cid in pair)
-        result[("pair", pair)] = (max(0., max(a, b)/min(a, b)/_GROWTH_LIMIT-1.),)
+        result[("pair", pair)] = (max(0., max(a, b)/min(a, b)/growth_limit-1.),)
         if recovery_policy is not None:
             requested[("pair", pair)] = (max(0., max(a, b)/min(a, b)-recovery_policy.max_element_growth),)
     return result
 
 
-def adjudicate_assembled_transition(mesh, original_positions, cancellation_check=None):
+def adjudicate_assembled_transition(mesh, original_positions, cancellation_check=None, *,
+                                    skew_junction=False):
     """Pure full-shell veto, including adjacency across resident face boundaries."""
     if cancellation_check is not None:
         cancellation_check("quad-first:assembled-transition-audit")
@@ -177,8 +178,9 @@ def adjudicate_assembled_transition(mesh, original_positions, cancellation_check
     before_positions = dict(mesh.nodes)
     before_positions.update(original_positions)
     declared = mesh.declared_plate_junction_edges
-    before = _common_evidence(before_positions, cells, pairs, None, declared)
-    after = _common_evidence(mesh.nodes, cells, pairs, None, declared)
+    limits = {"growth_limit": 1.5} if skew_junction else {}
+    before = _common_evidence(before_positions, cells, pairs, None, declared, **limits)
+    after = _common_evidence(mesh.nodes, cells, pairs, None, declared, **limits)
     initial = fsum(value for values in before.values() for value in values)
     final = fsum(value for values in after.values() for value in values)
     no_regression = all(new <= old for key in before for new, old in zip(after[key], before[key]))
@@ -192,7 +194,7 @@ def adjudicate_assembled_transition(mesh, original_positions, cancellation_check
 
 def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
                               t3_minimum_angle=15., t3_angle_action="error",
-                              recovery_policy=None):
+                              recovery_policy=None, skew_junction=False):
     """Only reduce existing common-policy excess; never create a new violation.
 
     Search lengths are geometric fractions of the shortest incident edge.
@@ -235,7 +237,9 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
     # Seek nominal spacing inside a complex opening chart. The full-shell
     # veto still uses its original chart-merge tolerance.
     from .opening_sizes import compound_web
-    growth_limit = 1.5 if domain.hole_edge_uses and compound_web(domain) else _GROWTH_LIMIT
+    # Use the same nominal spacing in the search, face proof and shell veto.
+    common_limit = 1.5 if skew_junction else _GROWTH_LIMIT
+    growth_limit = 1.5 if domain.hole_edge_uses and compound_web(domain) else common_limit
     if recovery_policy is not None:
         policy = recovery_policy.quality_policy
         max_angle = min(max_angle, policy.maximum_angle)
@@ -357,6 +361,11 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
                         score = (score, margin_score(affected, local_pairs, merged))
                     if score < before and (best is None or score < best[0]):
                         best = score, point, values, changes
+                # In a joint recovery the remaining budget must reach other
+                # cavities too. Finish the direction set at the first useful
+                # radius, leaving smaller radii for subsequent sweeps.
+                if skew_junction and recovery_policy is not None and best is not None:
+                    break
             if best is not None:
                 _, positions[node], values, changes = best
                 cache.update(values)
@@ -372,14 +381,17 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
     # The cheap chart search is only a proposal. Physical quality_v2 and the
     # exact common mean-edge arithmetic decide whether it may be published.
     requested_before, requested_after = {}, {}
+    limits = {"growth_limit": common_limit} if skew_junction else {}
     if recovery_policy is None:
-        before = _common_evidence(original, cells, pairs, domain)
-        after = _common_evidence(positions, cells, pairs, domain)
+        before = _common_evidence(original, cells, pairs, domain, **limits)
+        after = _common_evidence(positions, cells, pairs, domain, **limits)
     else:
         before = _common_evidence(original, cells, pairs, domain,
-                                  recovery_policy=recovery_policy, requested=requested_before)
+                                  recovery_policy=recovery_policy, requested=requested_before,
+                                  **limits)
         after = _common_evidence(positions, cells, pairs, domain,
-                                 recovery_policy=recovery_policy, requested=requested_after)
+                                 recovery_policy=recovery_policy, requested=requested_after,
+                                 **limits)
     if (any(new > old for key in requested_before
             for new, old in zip(requested_after[key], requested_before[key]))
             or any(new > old for key in before for new, old in zip(after[key], before[key]))

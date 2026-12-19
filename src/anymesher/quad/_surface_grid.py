@@ -298,10 +298,11 @@ def local_transition(geometry, domains, field, budget, check):
     if (not domains or field.beam_sizes
             or any(r.ref.kind != "face" for r in field.overrides)):
         return {}, {}
-    if len(domains) == 1:
-        if not needs_fitted_rows(domains[0]):
-            return {}, {}
-    elif not field.zones and len({field.face_target(d.face_id) for d in domains}) < 2:
+    # A turn in a uniform panel can introduce a mandatory row on the
+    # neighboring panel too. Fit all selected owners or keep ordinary seeds.
+    varied = len(domains) > 1 and (
+        field.zones or len({field.face_target(d.face_id) for d in domains}) > 1)
+    if not varied and not any(needs_fitted_rows(d) for d in domains):
         return {}, {}
     adjacent = defaultdict(set)
     owner = {}

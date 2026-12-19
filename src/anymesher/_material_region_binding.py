@@ -354,6 +354,12 @@ def polynomial_tensor_chart(geometry, face_id):
     return source_tensor_chart(geometry, face_id)
 
 
+def _spline_reference_available():
+    """Earlier geometry releases expose splines but cannot prove their cells."""
+    from anygeometry import plane_source_reference
+    return callable(getattr(plane_source_reference, "planar_spline_controls", None))
+
+
 def _existing_curvilinear_face(geometry, face_id):
     from anygeometry.nurbs import NurbsSurface, NurbsCurve
     from anygeometry import Plane, CoonsSurface
@@ -367,8 +373,10 @@ def _existing_curvilinear_face(geometry, face_id):
             isinstance(geometry.edges[use.edge].curve, NurbsCurve)
             for loop in (face.loop, *face.holes) for use in loop):
         return True
+    from anygeometry.curves import Spline
     return isinstance(face.surface, Plane) and any(
         isinstance(geometry.edges[use.edge].curve, PlaneNurbsCurve)
+        or (type(geometry.edges[use.edge].curve) is Spline and _spline_reference_available())
         for loop in (face.loop, *face.holes) for use in loop)
 
 
@@ -468,6 +476,11 @@ def region_requires_curvilinear(region, *, source_plane=False):
     from anygeometry import Plane
     from anygeometry.support_curves import PlaneNurbsCurve
     support = getattr(region, 'support', None)
+    if type(support) is Plane:
+        from anygeometry.arrangement_geometry import BezierPath
+        if (any(type(path.curve) is BezierPath for loop in region.boundaries for path in loop)
+                and _spline_reference_available()):
+            return True
     if type(support) is Plane and source_plane:
         from anygeometry.arrangement_geometry import LinePath
         if (len(region.faces) == 1 and not region.cancelled_seams and region.boundaries

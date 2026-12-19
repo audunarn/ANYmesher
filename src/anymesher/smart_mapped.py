@@ -661,6 +661,7 @@ class SmartMappedRun:
         self._affected_rims: set[int] = set()
         self._reseeded_rims: set[int] = set()
         self.growth_faces: frozenset[int] = frozenset()
+        self.junction_band = False
         self._faces: dict[int, _FaceRun] = {}
         self._stages: dict[str, dict[int, dict[str, int]]] = {}
         self._arc_requirements: dict[int, dict[str, Any]] = {}
@@ -869,6 +870,10 @@ class SmartMappedRun:
             from functools import partial
             near_hole = any(edge in self._reseeded_rims for edge, _ in domain.edge_uses)
             builder = partial(_growth_seed, neighbor=True, skew_only=not near_hole)
+        if self.junction_band and builder is not None:
+            # Leave room beside oblique seams before fixing background cells.
+            from functools import partial
+            builder = partial(builder, _opening_band=True)
         if registry is not None and face in registry.cut_grids and not self._options:
             from functools import partial
             from ._smart_mapped_prototype import build_smart_mapped

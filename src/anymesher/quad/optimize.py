@@ -267,6 +267,7 @@ def optimize_quad_state(
     worker_exe=None, worker_root=None, cancellation_check=None, size_field=None,
     domain=None, timeout: float = 30.0, t3_minimum_angle: float = 15.0,
     t3_angle_action: str = "error", linear_transition_quality: bool = False,
+    skew_junction: bool = False,
 ) -> QuadOptimizerReport:
     """Run Q5, then an opt-in planar pass on the shared linear seed stage.
 
@@ -283,6 +284,7 @@ def optimize_quad_state(
         from .transition_smoothing import smooth_planar_transitions
         transition = smooth_planar_transitions(state, domain,
             budget=max_local_optimizations, cancellation_check=cancellation_check,
+            skew_junction=skew_junction,
             t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action)
         original_positions = transition.pop("_original_positions", ())
         report = replace(report, transition_quality=transition,

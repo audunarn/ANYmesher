@@ -125,13 +125,52 @@ def _opening_pitch(geometry, domain, growth, rows):
     return pitch
 
 
-def plan_opening_sizes(geometry, domains, field, retry, check):
-    """Return a new scoped field. Never write to geometry or a station chain."""
-    from .._smart_mapped_prototype import _DEFAULT_MAX_GRID_CELLS
-    from ..smart_mapped import DEFAULT_MAX_CELLS
+def skew_junction(geometry, domains, check):
+    """Classify a complete connected planar patch by shared source edges."""
+    if len(domains) < 3 or len(domains) != len(geometry.faces):
+        return None
+    users = defaultdict(list)
+    oblique = False
+    for domain in domains:
+        check_stage(check, "quad-first:junction-plan")
+        face = geometry.faces[domain.face_id]
+        if (type(domain) is not PlanarQuadDomain or domain.hole_edge_uses
+                or type(face.surface) is not Plane or face.parameterization is not None):
+            return None
+        oblique |= has_oblique_corner(domain)
+        for edge, _ in domain.edge_uses:
+            if type(geometry.edges[edge].curve) is not Straight:
+                return None
+            users[edge].append(domain.face_id)
+    degree = max(map(len, users.values()), default=0)
+    if not oblique or degree < 3:
+        return None
+    # Connect a fan through its first owner without constructing all pairs.
+    neighbors = defaultdict(set)
+    for owners in users.values():
+        for face in owners[1:]:
+            neighbors[owners[0]].add(face)
+            neighbors[face].add(owners[0])
+    seen = set()
+    pending = {domains[0].face_id}
+    while pending:
+        face = pending.pop()
+        seen.add(face)
+        pending.update(neighbors[face] - seen)
+    if len(seen) != len(domains):
+        return None
+    return "crossing" if degree >= 4 else "branch"
 
+
+def plan_opening_sizes(geometry, domains, field, retry, check, *, crossing=False):
+    """Return a new scoped field. Never write to geometry or a station chain."""
     if not all(type(d) is PlanarQuadDomain for d in domains):
         return field, {}
+    if crossing:
+        # Crossing plates need the same finer pitch on both sides and
+        # along their common line. Use the existing 4/5 recovery spacing.
+        proposals = {d.face_id: .8 * field.face_target(d.face_id) for d in domains}
+        return _bounded_plan(geometry, domains, field, proposals, check)
     users = defaultdict(list)
     for domain in domains:
         for edge, _ in domain.edge_uses:
@@ -211,7 +250,6 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
                         connected.add(adjacent.face_id)
                         stack.append(adjacent.face_id)
         pending.update((connected - retry.completed_faces).intersection(patches))
-    cells = 0
     while pending:
         face_id = pending.pop()
         for opening in incident.pop(face_id, ()):
@@ -224,10 +262,21 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
                 if pitch >= field.face_target(face):
                     continue
                 proposals[face] = min(proposals.get(face, pitch), pitch)
+    return _bounded_plan(geometry, domains, field, proposals, check)
+
+
+def _bounded_plan(geometry, domains, field, proposals, check):
+    from .._smart_mapped_prototype import _DEFAULT_MAX_GRID_CELLS
+    from ..smart_mapped import DEFAULT_MAX_CELLS
+
     # Reject an oversized plan atomically before allocating any chains.
+    if not proposals:
+        return field, {}
+    cells = 0
     for owner in domains:
         if owner.face_id not in proposals:
             continue
+        check_stage(check, "quad-first:recovery-size")
         pitch = proposals[owner.face_id]
         spans = np.ptp(np.asarray(owner.outer_chart), axis=0)
         if min(spans) <= 0. or max(spans) > _DEFAULT_MAX_GRID_CELLS*pitch:
@@ -236,8 +285,6 @@ def plan_opening_sizes(geometry, domains, field, retry, check):
         cells += count
         if count > _DEFAULT_MAX_GRID_CELLS or cells > DEFAULT_MAX_CELLS:
             return field, {}
-    if not proposals:
-        return field, {}
     sizes = tuple(size_override(EntityRef("face", f), h) for f, h in sorted(proposals.items()))
     planned = SizeField(geometry, field.target_size, (*field.zones, *field.overrides, *sizes),
                         active_faces=tuple(d.face_id for d in domains))
