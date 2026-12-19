@@ -365,6 +365,8 @@ python -m pytest
 
 [Testing and CI scope](docs/TESTING.md) explains when the full cross-platform
 matrix runs and what the short development check covers.
+[Performance measurements](docs/PERFORMANCE_SWEEP.md) covers reproducible
+source comparisons, mesh equivalence and timing.
 
 To open the mesher straight from a checkout — including an IDE's Run button, with
 nothing installed — run [`run_gui.py`](run_gui.py) at the repository root.

@@ -45,24 +45,41 @@ class _Work:
             self.check(stage)
 
 
-def _on(point, a, b):
+def _in_box(point, a, b):
     return (min(a[0], b[0]) <= point[0] <= max(a[0], b[0])
-            and min(a[1], b[1]) <= point[1] <= max(a[1], b[1])
-            and orient2d(a, b, point) == 0.)
+            and min(a[1], b[1]) <= point[1] <= max(a[1], b[1]))
+
+
+def _on(point, a, b):
+    return _in_box(point, a, b) and orient2d(a, b, point) == 0.
 
 
 def _intersects(a, b, c, d):
-    ab_c, ab_d = orient2d(a,b,c), orient2d(a,b,d)
-    cd_a, cd_b = orient2d(c,d,a), orient2d(c,d,b)
+    # The caller still charges every pair and polls at the same work steps.
+    # Closed boxes are necessary even for a single collinear endpoint.
+    if a == c or a == d or b == c or b == d:
+        return True
+    if (max(a[0], b[0]) < min(c[0], d[0]) or max(c[0], d[0]) < min(a[0], b[0])
+            or max(a[1], b[1]) < min(c[1], d[1]) or max(c[1], d[1]) < min(a[1], b[1])):
+        return False
+    ab_c, ab_d = orient2d(a, b, c), orient2d(a, b, d)
+    if (ab_c == 0. and _in_box(c, a, b)) or (ab_d == 0. and _in_box(d, a, b)):
+        return True
+    if (ab_c > 0. and ab_d > 0.) or (ab_c < 0. and ab_d < 0.):
+        return False
+    cd_a, cd_b = orient2d(c, d, a), orient2d(c, d, b)
     return ((ab_c > 0. > ab_d or ab_d > 0. > ab_c)
             and (cd_a > 0. > cd_b or cd_b > 0. > cd_a)
-            or (ab_c == 0. and _on(c,a,b)) or (ab_d == 0. and _on(d,a,b))
-            or (cd_a == 0. and _on(a,c,d)) or (cd_b == 0. and _on(b,c,d)))
+            or (cd_a == 0. and _in_box(a, c, d)) or (cd_b == 0. and _in_box(b, c, d)))
 
 
-def _touch_only_at_shared_endpoint(a,b,c,d):
-    common = set((a,b)) & set((c,d))
-    return len(common) == 1 and len({p for p in (a,b,c,d) if _on(p,a,b) and _on(p,c,d)}) == 1
+def _touch_only_at_shared_endpoint(a, b, c, d):
+    common = {a, b} & {c, d}
+    # A shared endpoint is on both segments. An overlap must also contain
+    # one of the remaining endpoints, tested only against the other segment.
+    return (len(common) == 1
+            and not any(p not in common and _on(p, c, d) for p in (a, b))
+            and not any(p not in common and _on(p, a, b) for p in (c, d)))
 
 
 def _edges(loop):
@@ -103,6 +120,14 @@ def _ring(raw, name, remaining):
 def _area2(loop):
     points = tuple((Fraction(x),Fraction(y)) for x,y in loop)
     return sum((a[0]*b[1]-a[1]*b[0] for a,b in _edges(points)),Fraction())
+
+
+def _barrier_bounds(segments, tolerance):
+    # Enclose both the exact segment and the tolerance box used by
+    # _point_on_segment. Disjoint boxes rule out both kinds of hit.
+    for a, b in segments:
+        yield (a, b, min(a[0], b[0]) - tolerance, max(a[0], b[0]) + tolerance,
+               min(a[1], b[1]) - tolerance, max(a[1], b[1]) + tolerance)
 
 
 def _segment_hits_box(a,b,box):
@@ -276,7 +301,7 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
     grid = tuple((float(x),float(y)) for y in ys for x in xs)
     retained = []
     retained_indices = []
-    barriers = (*authored_edges,*segments)
+    barriers = tuple(_barrier_bounds((*authored_edges, *segments), cdt_epsilon))
     # Reserve a transition band before admitting any regular rectangles.
     # Include oblique outer edges so the last fixed row cannot pinch the
     # transition against a shared rim. No extra CDT constraints
@@ -295,8 +320,12 @@ def build_smart_mapped(outer, holes=(), constraints=(), *, target_size,
             if margin:
                 test_box = tuple((x+dx*margin, y+dy*margin)
                                  for (x,y),(dx,dy) in zip(box, ((-1,-1),(1,-1),(1,1),(-1,1))))
-            for a,b in barriers:
+            left, bottom = test_box[0]
+            right, top = test_box[2]
+            for a, b, xmin, xmax, ymin, ymax in barriers:
                 work.step()
+                if xmax < left or xmin > right or ymax < bottom or ymin > top:
+                    continue
                 if (_segment_hits_box(a,b,test_box)
                         or any(_point_on_segment(point,a,b,cdt_epsilon) for point in box)):
                     hit = True

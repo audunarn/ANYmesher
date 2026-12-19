@@ -267,19 +267,41 @@ def _inside(point: np.ndarray, ring: np.ndarray) -> bool:
         or array.shape[1] < 2
     ):
         return _inside_scalar(point, ring)
+    crossings = _ray_crossings(array, y)
+    return bool(len(crossings) and np.count_nonzero(crossings > x) % 2)
+
+
+def _ray_crossings(array: np.ndarray, y: float) -> np.ndarray:
+    """Abscissae of ring crossings on the horizontal line at y."""
     second = np.vstack((array[1:], array[:1]))
     crossing_rows = (array[:, 1] > y) != (second[:, 1] > y)
     if not crossing_rows.any():
-        return False
+        return array[:0, 0]
     # Divisions run only on crossing edges, with the original arithmetic
     # order and the original strict boundary inequalities.
-    crossings = (
+    return (
         array[crossing_rows, 0]
         + (y - array[crossing_rows, 1])
         * (second[crossing_rows, 0] - array[crossing_rows, 0])
         / (second[crossing_rows, 1] - array[crossing_rows, 1])
     )
-    return bool(np.count_nonzero(crossings > x) % 2)
+
+
+_LATTICE_INSIDE = _inside
+
+
+def _inside_row(xs, y, ring):
+    """Same strict even-odd test for a row, without a points-by-edges array."""
+    crossings = _ray_crossings(ring, y)
+    if len(crossings) > 8 and np.isfinite(crossings).all():
+        # Count strictly greater crossings. Non-finite values stay on the
+        # direct comparison path (NaN would otherwise sort after all x).
+        count = len(crossings) - np.searchsorted(np.sort(crossings), xs, side="right")
+        return (count & 1).astype(bool)
+    mask = np.zeros(len(xs), dtype=bool)
+    for crossing in crossings:
+        mask ^= crossing > xs
+    return mask
 
 
 def _segment_distance(point: np.ndarray, first: np.ndarray, second: np.ndarray) -> float:
@@ -971,6 +993,16 @@ def _target_points(
     values: list[np.ndarray] = []
     inspected = 0
     distance_checks = 0
+    plain_rings = all(type(ring) is np.ndarray and ring.dtype == np.float64
+                      and ring.ndim == 2 and ring.shape[1] == 2
+                      for ring in (local_outer, *local_holes))
+    hole_bounds = None
+    if (plain_rings and len(local_holes) >= 4
+            and all(len(hole) and np.isfinite(hole).all() for hole in local_holes)):
+        # A ring can straddle y only for min_y <= y < max_y. Keep the
+        # original order of the holes whose rays can reach this row.
+        hole_bounds = np.asarray([(hole[:, 1].min(), hole[:, 1].max())
+                                  for hole in local_holes]).T
     for row, y in enumerate(ys):
         if cancellation_check is not None and row % 256 == 0:
             _check_cancellation(cancellation_check, "native target lattice")
@@ -980,12 +1012,28 @@ def _target_points(
             maximum[0],
             x_spacing,
         )
+        inspected += len(xs)
+        # All points in a row have the same crossing abscissae. Keep row
+        # order, cancellation checkpoints and every clearance test unchanged.
+        batch = (_inside is _LATTICE_INSIDE and len(xs) >= 4
+                 and type(xs) is np.ndarray and xs.dtype == np.float64
+                 and type(y) is np.float64 and plain_rings)
+        if batch:
+            inside = _inside_row(xs, y, local_outer)
+            active = local_holes
+            if hole_bounds is not None:
+                low, high = hole_bounds
+                indices = np.flatnonzero((low <= y) & (y < high))
+                active = (local_holes[i] for i in indices)
+            for hole in active:
+                if not inside.any():
+                    break
+                inside &= ~_inside_row(xs, y, hole)
+            xs = xs[inside]
         for x in xs:
-            inspected += 1
             point = np.array((x, y), dtype=float)
-            if not _inside(point, local_outer) or any(
-                _inside(point, hole) for hole in local_holes
-            ):
+            if not batch and (not _inside(point, local_outer) or any(
+                    _inside(point, hole) for hole in local_holes)):
                 continue
             too_close, checks = segment_grid.within(point, clearance)
             distance_checks += checks
@@ -2021,6 +2069,39 @@ def _curvilinear_mixed_preview(best, triangulation, settings, evaluator, explici
         mesh_key=_mixed_preview_key(physical), quality=quality)
 
 
+def _fixed_quality_extrema(points, fixed):
+    """Fixed rows witnessing the full domain scale used for area tolerance."""
+    if (type(points) is not np.ndarray or points.dtype != np.float64
+            or points.ndim != 2 or points.shape[1] != 2 or len(points) < 256
+            or not fixed or min(fixed) < 0 or max(fixed) >= len(points)
+            or not np.all(np.isfinite(points))):
+        return None
+    rows = np.asarray(sorted(fixed), dtype=np.int64)
+    boundary = points[rows]
+    low = rows[boundary.argmin(axis=0)]
+    high = rows[boundary.argmax(axis=0)]
+    minimum = points.min(axis=0)
+    maximum = points.max(axis=0)
+    axes = np.arange(2)
+    if (not np.array_equal(points[low, axes], minimum)
+            or not np.array_equal(points[high, axes], maximum)):
+        return None
+    return np.concatenate((low, high)), minimum, maximum
+
+
+def _compact_quality_patch(rows, extrema):
+    """Local connectivity plus the extrema, in original point order.
+
+    Each trial changes only the moving node, which is in the patch. Including
+    the four fixed extrema therefore preserves the exact global ptp, even for
+    a trial beyond those bounds. Sorted remapping preserves edge order too.
+    """
+    indices = np.unique(np.concatenate((rows.ravel(), extrema)))
+    local = np.searchsorted(indices, rows).astype(np.int64, copy=False)
+    local.flags.writeable = False
+    return indices, local
+
+
 def _polish_quality_candidate(candidate, protected_edges, explicit_points, settings, statistics):
     """Bounded local target improvement with exact fixed-node preservation.
 
@@ -2056,6 +2137,14 @@ def _polish_quality_candidate(candidate, protected_edges, explicit_points, setti
         return (report["invalid_element_count"], report["quality_violation_count"],
                 sum(value*value for value in deficits))
 
+    # Avoid lifting the entire mesh to XYZ and rescanning its bounds for
+    # every star trial. Retain full reads for callbacks and unknown services.
+    bounds = None
+    if (movable and _triangle_quality is _REFERENCE_TRIANGLE_QUALITY
+            and type(rows) is np.ndarray and rows.dtype == np.int64
+            and type(policy) is SurfaceMeshOptions and _quality_patch_reuse_available()
+            and _quality_growth_bindings_available()):
+        bounds = _fixed_quality_extrema(points, fixed)
     for node in movable:
         star = sorted(incident[node])
         neighbours = sorted(set(map(int, rows[star].ravel())) - {node})
@@ -2069,13 +2158,17 @@ def _polish_quality_candidate(candidate, protected_edges, explicit_points, setti
             and _quality_patch_reuse_available()
         ) else None
         patch_rows = rows[patch] if quality_patch is not None else None
+        point_rows = None
         if patch_rows is not None:
             patch_rows.flags.writeable = False
+            if bounds is not None and patch_rows.size + 4 < len(points):
+                point_rows, patch_rows = _compact_quality_patch(patch_rows, bounds[0])
 
         def patch_quality():
             if (quality_patch is not None and _triangle_quality is _REFERENCE_TRIANGLE_QUALITY
                     and _quality_patch_reuse_available()):
-                return _triangle_quality(points, patch_rows, policy, _quality_patch=quality_patch)
+                trial_points = points if point_rows is None else points[point_rows]
+                return _triangle_quality(trial_points, patch_rows, policy, _quality_patch=quality_patch)
             return _triangle_quality(points, rows[patch], policy)
 
         best_score = objective(patch_quality()[0])
@@ -2102,6 +2195,10 @@ def _polish_quality_candidate(candidate, protected_edges, explicit_points, setti
         points[node] = best_position
         if not np.array_equal(best_position, original):
             moved.add(node)
+            if bounds is not None and not np.all(
+                    (bounds[1] <= best_position) & (best_position <= bounds[2])):
+                # A newly accepted extremum need not belong to later patches.
+                bounds = None
         if work > 64*len(rows):
             break
     if np.array_equal(points, candidate.points):

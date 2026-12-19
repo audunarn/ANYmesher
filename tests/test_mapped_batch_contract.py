@@ -10,9 +10,19 @@ from anymesher.mesh import Mesh
 from anymesher.serialize import mesh_to_dict
 
 
-@pytest.mark.parametrize("nu,nv", ((1, 1), (1, 7), (9, 1), (3, 5), (47, 53)))
+@pytest.mark.parametrize("nu,nv", ((1, 1), (1, 7), (9, 1), (3, 5), (32, 64), (3, 683), (47, 53)))
 def test_mapped_linear_batches_preserve_scalar_grid_and_ids(nu, nv):
-    mesh = Mesh()
+    _assert_scalar_grid(nu, nv, 1)
+
+
+@pytest.mark.parametrize("nu,nv", ((1, 1), (1, 7), (9, 1), (3, 5), (32, 64), (47, 53)))
+def test_mapped_quadratic_batches_preserve_scalar_grid_and_ids(nu, nv):
+    _assert_scalar_grid(nu, nv, 2)
+
+
+def _assert_scalar_grid(nu, nv, step, *, reject_fold=False):
+    mesh = Mesh(order="quadratic" if step == 2 else "linear")
+    u, v = step*nu, step*nv
     nodes, elements = mapped._Counter(), mapped._Counter()
     # Nonzero starting counters catch accidental per-face numbering resets.
     nodes.take(17)
@@ -22,7 +32,7 @@ def test_mapped_linear_batches_preserve_scalar_grid_and_ids(nu, nv):
     vertex_ids = [nodes.next() for _ in corners]
     mesh.nodes.update(zip(vertex_ids, corners.copy()))
     sequences = []
-    for edge, count in enumerate((nu, nv, nu, nv)):
+    for edge, count in enumerate((u, v, u, v)):
         a, b = corners[edge], corners[(edge + 1) % 4]
         ids = [vertex_ids[edge]]
         for index in range(1, count):
@@ -35,7 +45,7 @@ def test_mapped_linear_batches_preserve_scalar_grid_and_ids(nu, nv):
     protected = {n: p.tobytes() for n, p in mesh.nodes.items()}
     side_a, side_b = sequences[:2]
     side_c, side_d = sequences[2][::-1], sequences[3][::-1]
-    expected_grid = np.zeros((nu + 1, nv + 1), dtype=int)
+    expected_grid = np.zeros((u + 1, v + 1), dtype=int)
     expected_grid[:, 0], expected_grid[:, -1] = side_a, side_c
     expected_grid[0, :], expected_grid[-1, :] = side_d, side_b
     blended = mapped.coons_grid(*[
@@ -44,25 +54,43 @@ def test_mapped_linear_batches_preserve_scalar_grid_and_ids(nu, nv):
     ])
     next_node, next_element = nodes._value, elements._value
     expected_nodes = dict(mesh.nodes)
-    for i in range(1, nu):
-        for j in range(1, nv):
+    for i in range(1, u):
+        for j in range(1, v):
+            if step == 2 and i % 2 and j % 2:
+                continue
             next_node += 1
             expected_grid[i, j] = next_node
             expected_nodes[next_node] = blended[i, j]
     expected_quads = {}
-    for i in range(nu):
-        for j in range(nv):
+    for i in range(0, u, step):
+        for j in range(0, v, step):
             next_element += 1
             expected_quads[next_element] = tuple(map(int, (
-                expected_grid[i, j], expected_grid[i + 1, j],
-                expected_grid[i + 1, j + 1], expected_grid[i, j + 1],
+                expected_grid[i, j], expected_grid[i + step, j],
+                expected_grid[i + step, j + step], expected_grid[i, j + step],
             )))
+            if step == 2:
+                expected_quads[next_element] += tuple(map(int, (
+                    expected_grid[i + 1, j], expected_grid[i + 2, j + 1],
+                    expected_grid[i + 1, j + 2], expected_grid[i, j + 1],
+                )))
     face = SimpleNamespace(sides=lambda: tuple(
         (OrientedEdge(edge, True),) for edge in range(1, 5)))
-    mapped._build_face(SimpleNamespace(faces={7: face}), mesh, 7, nodes, elements)
+    geometry = SimpleNamespace(faces={7: face})
+    if reject_fold:
+        before = nodes._value, elements._value
+        with pytest.raises(mapped.MeshError, match="folds over"):
+            mapped._build_face(geometry, mesh, 7, nodes, elements)
+        assert (nodes._value, elements._value) == before
+        assert not mesh.quads and not mesh.grid_of_face and not mesh.elements_of_face
+        assert {k: p.tobytes() for k, p in mesh.nodes.items()} == protected
+        return
+    mapped._build_face(geometry, mesh, 7, nodes, elements)
     assert nodes._value == next_node and elements._value == next_element
+    assert mesh.grid_of_face[7].dtype == expected_grid.dtype
     np.testing.assert_array_equal(mesh.grid_of_face[7], expected_grid)
-    assert mesh.quads == expected_quads
+    assert list(mesh.quads.items()) == list(expected_quads.items())
+    assert all(type(n) is int for cell in mesh.quads.values() for n in cell)
     assert mesh.elements_of_face[7] == list(expected_quads)
     assert list(mesh.nodes) == list(expected_nodes)
     for identifier, point in mesh.nodes.items():
@@ -92,3 +120,46 @@ def test_serialized_array_subclass_retains_reference_iteration():
     mesh = Mesh()
     mesh.nodes[1] = np.array((1., 2., 3.)).view(CustomArray)
     assert mesh_to_dict(mesh)["nodes"]["1"] == [1., 2., 3.]
+
+
+@pytest.mark.parametrize("order,step", [("linear", 1), ("quadratic", 2)])
+def test_public_adjacent_faces_share_all_reversed_stations(order, step):
+    from anygeometry import GeometryModel
+
+    model = GeometryModel()
+    a, b, c, d, e, f = model.add_points(
+        [(0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.),
+         (2., 0., 0.), (2., 1., 0.)])
+    edge = model.add_line(b, c)
+
+    def face(loop, reverse=None):
+        return model.add_face_from_loop(
+            tuple(OrientedEdge(k, k != reverse) for k in loop),
+            corners=(0, 1, 2, 3))
+
+    left = face([model.add_line(a, b), edge, model.add_line(c, d), model.add_line(d, a)])
+    right = face([model.add_line(b, e), model.add_line(e, f), model.add_line(f, c), edge], reverse=edge)
+    mesh = mapped.generate_mesh(model, target_size=.125, order=order)
+    chain = mesh.nodes_of_edge[edge]
+    assert len(chain) == step*8 + 1
+    np.testing.assert_array_equal(mesh.grid_of_face[left][-1, :], chain)
+    np.testing.assert_array_equal(mesh.grid_of_face[right][0, :], chain)
+    used = [{n for k in mesh.elements_of_face[key] for n in mesh.quads[k]}
+            for key in (left, right)]
+    assert used[0] & used[1] == set(chain)
+    assert max(mesh.elements_of_face[left]) < min(mesh.elements_of_face[right])
+    assert list(mesh.quads) == list(range(1, 129))
+    assert set(mesh.nodes) == used[0] | used[1]
+    grid = mesh.grid_of_face[left]
+    interior = mesh.nodes[int(grid[step, step])]
+    neighbor = mesh.nodes[int(grid[step, step+1])]
+    assert not np.shares_memory(interior, neighbor)
+    saved = neighbor.tobytes()
+    interior[1] += 1.
+    assert neighbor.tobytes() == saved
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_fold_fails_before_reserving_ids_or_mutating_mesh(monkeypatch, step):
+    monkeypatch.setattr(mapped, "grid_folds", lambda _: True)
+    _assert_scalar_grid(4, 5, step, reject_fold=True)
