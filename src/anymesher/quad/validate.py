@@ -1,6 +1,7 @@
 """Independent O(N+E) validation for PQ-M1 planar quad results."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Sequence, Tuple
 
@@ -8,8 +9,9 @@ import numpy as np
 
 from ..errors import MeshError
 from ..triangulation import orient2d
+from ._corner_batch import GUARD, corners, quad_margin
 from .front import edge_key
-from .quality_gate import (RELATIVE_EPS, QUAD_FIRST_T3_MIN_ANGLE, corner_metrics,
+from .quality_gate import (RELATIVE_EPS, QUAD_FIRST_Q4_POLICY, QUAD_FIRST_T3_MIN_ANGLE, corner_metrics,
                            policy_record, quad_metrics_violation, triangle_metrics_violation,
                            validate_triangle_angle_rule)
 from .seed import PlanarQuadSeed
@@ -83,7 +85,7 @@ def _position(state, node: int) -> tuple[float, float]:
     if len(pos) != 2:
         raise MeshError(f"node {node} does not have two chart coordinates")
     x, y = float(pos[0]), float(pos[1])
-    if not (np.isfinite(x) and np.isfinite(y)):
+    if not (math.isfinite(x) and math.isfinite(y)):
         raise MeshError(f"node {node} has non-finite coordinates")
     return x, y
 
@@ -120,6 +122,59 @@ def _strict_ccw_quad(points: Sequence[Tuple[float, float]]) -> bool:
         > RELATIVE_EPS * lengths[i] * lengths[(i + 1) % 4]
         for i in range(4)
     )
+
+
+_FEWEST = 32  # cells of one kind for which a batch is worth its overhead
+_Point = Tuple[float, float]
+
+
+class _ClearCells:
+    """Cells that pass every shape test by a margin, found in one batch per kind.
+
+    The other cells, and every refusal, warning and tie, are left to the scalar
+    code.  ``area`` holds the exact values of :func:`_signed_area`.
+    """
+
+    def __init__(self, cells: Sequence[tuple[int, tuple[int, ...], str]],
+                 where: dict[int, _Point], t3_minimum_angle: float) -> None:
+        self.area: dict[int, float] = {}
+        self._near: dict[str, list[Sequence[_Point]]] = {"Q4": [], "T3": []}
+        for kind, count in (("Q4", 4), ("T3", 3)):
+            chosen = [(cid, body) for cid, body, found in cells
+                      if found == kind and len(body) == count and all(n in where for n in body)]
+            if len(chosen) >= _FEWEST:
+                corner = [[where[node] for node in body] for _cid, body in chosen]
+                with np.errstate(all="ignore"):
+                    self._decide(kind, [cid for cid, _body in chosen], corner, t3_minimum_angle)
+
+    def _decide(self, kind, ids, corner, t3_minimum_angle) -> None:
+        points = np.array(corner, dtype=np.float64)
+        found = corners(points)
+        x, y = (points - points[:, :1]).transpose(2, 0, 1)
+        area = x[:, 1] * y[:, 2] - x[:, 2] * y[:, 1]
+        if kind == "Q4":
+            area = area + (x[:, 2] * y[:, 3] - x[:, 3] * y[:, 2])
+            passed = quad_margin(found, QUAD_FIRST_Q4_POLICY) > GUARD
+        else:
+            # Smaller sines cost the arc cosine its digits.
+            passed = (found.sine > 1.0e-3) & (found.smallest - t3_minimum_angle > 360.0 * GUARD)
+        area = 0.5 * area
+        # Corners that all turn left by this much imply the tests for area and convexity.
+        clear = passed & found.sized
+        if not clear.any():
+            return
+        self.area.update(
+            (cid, value) for cid, value, good in zip(ids, area.tolist(), clear.tolist()) if good)
+        # The scalar code gives the published extremes, for the cells that can hold them.
+        near = found.smallest <= found.smallest[clear].min() + 360.0 * GUARD
+        if kind == "Q4":
+            near = ((found.sine <= found.sine[clear].min() + GUARD)
+                    | (found.largest >= found.largest[clear].max() - 360.0 * GUARD))
+        self._near[kind] = [corner[row] for row in np.flatnonzero(clear & near).tolist()]
+
+    def metrics(self, kind: str) -> list[tuple[float, float, float, float]]:
+        """Scalar metrics of clear cells, including all that hold a published extreme."""
+        return [corner_metrics(points) for points in self._near[kind]]
 
 
 class _CellSubset:
@@ -191,23 +246,22 @@ def validate_planar_quad_result(
     ):
         raise MeshError("reference_area must be positive and finite")
 
-    for node in state.nodes:
-        _position(state, int(node))
+    where = {int(node): _position(state, int(node)) for node in state.nodes}
 
     seen_bodies: set[tuple[int, ...]] = set()
     incidence: dict[tuple[int, int], int] = {}
     quad_count = tri_count = 0
     quad_area = tri_area = 0.0
     cell_areas: list[float] = []
-    worst_jacobian: float | None = None
-    worst_angle: float | None = None
-    thinnest: float | None = None
+    q4_metrics: list[tuple[float, float, float, float]] = []
+    t3_metrics: list[tuple[float, float, float, float]] = []
     angle_warning_count = 0
     angle_warning_cells: list[int] = []
 
-    for cid in sorted(int(item) for item in state.cells):
-        body = tuple(int(x) for x in state.cell(cid))
-        kind = state.cell_kind(cid)
+    cells = [(cid, tuple(int(x) for x in state.cell(cid)), state.cell_kind(cid))
+             for cid in sorted(int(item) for item in state.cells)]
+    clear = _ClearCells(cells, where, t3_minimum_angle)
+    for cid, body, kind in cells:
         expected = 4 if kind == "Q4" else 3 if kind == "T3" else 0
         if expected == 0:
             raise MeshError(f"cell {cid} has unsupported kind {kind!r}")
@@ -217,34 +271,36 @@ def validate_planar_quad_result(
         if signature in seen_bodies:
             raise MeshError(f"duplicate active cell body at cell {cid}")
         seen_bodies.add(signature)
-        points = [_position(state, node) for node in body]
-        signed = _signed_area(points)
+        points = None  # corners, for a cell that the batch left to the scalar code
+        signed = clear.area.get(cid)
+        if signed is None:
+            points = [where[node] if node in where else _position(state, node) for node in body]
+            signed = _signed_area(points)
         if kind == "Q4":
-            if not _strict_ccw_quad(points):
-                raise _cell_refusal(MeshError(f"Q4 cell {cid} is not a simple strictly-positive quad"), points)
-            metrics = corner_metrics(points)
-            reason = quad_metrics_violation(metrics)
-            if reason is not None:
-                raise _cell_refusal(QuadQualityRejected(f"Q4 cell {cid} {body!r}: {reason}"), points)
-            _min_angle, max_angle, jacobian, _aspect = metrics
-            worst_jacobian = jacobian if worst_jacobian is None else min(worst_jacobian, jacobian)
-            worst_angle = max_angle if worst_angle is None else max(worst_angle, max_angle)
+            if points is not None:
+                if not _strict_ccw_quad(points):
+                    raise _cell_refusal(MeshError(f"Q4 cell {cid} is not a simple strictly-positive quad"), points)
+                metrics = corner_metrics(points)
+                reason = quad_metrics_violation(metrics)
+                if reason is not None:
+                    raise _cell_refusal(QuadQualityRejected(f"Q4 cell {cid} {body!r}: {reason}"), points)
+                q4_metrics.append(metrics)
             quad_count += 1
             quad_area += signed
         else:
-            if not _positive_area(points):
-                raise _cell_refusal(MeshError(f"T3 cell {cid} is not positively oriented"), points)
-            metrics = corner_metrics(points)
-            reason = triangle_metrics_violation(metrics, t3_minimum_angle)
-            if reason is not None and (t3_angle_action == "error" or
-                                       reason == "triangle is not positively oriented"):
-                raise _cell_refusal(QuadQualityRejected(f"T3 cell {cid} {body!r}: {reason}"), points)
-            min_angle = metrics[0]
-            thinnest = min_angle if thinnest is None else min(thinnest, min_angle)
-            if reason is not None:
-                angle_warning_count += 1
-                if len(angle_warning_cells) < 20:
-                    angle_warning_cells.append(cid)
+            if points is not None:
+                if not _positive_area(points):
+                    raise _cell_refusal(MeshError(f"T3 cell {cid} is not positively oriented"), points)
+                metrics = corner_metrics(points)
+                reason = triangle_metrics_violation(metrics, t3_minimum_angle)
+                if reason is not None and (t3_angle_action == "error" or
+                                           reason == "triangle is not positively oriented"):
+                    raise _cell_refusal(QuadQualityRejected(f"T3 cell {cid} {body!r}: {reason}"), points)
+                t3_metrics.append(metrics)
+                if reason is not None:
+                    angle_warning_count += 1
+                    if len(angle_warning_cells) < 20:
+                        angle_warning_cells.append(cid)
             tri_count += 1
             tri_area += signed
         cell_areas.append(signed)
@@ -254,6 +310,8 @@ def validate_planar_quad_result(
 
     if not cell_areas:
         raise MeshError("face has no active cells")
+    q4_metrics += clear.metrics("Q4")
+    t3_metrics += clear.metrics("T3")
     for edge, count in incidence.items():
         if count not in (1, 2):
             raise MeshError(f"edge {edge} has nonmanifold active incidence {count}")
@@ -315,9 +373,9 @@ def validate_planar_quad_result(
         min_cell_area=float(min(cell_areas)),
         boundary_edge_count=boundary_count,
         interior_edge_count=len(incidence) - boundary_count,
-        min_q4_scaled_jacobian=worst_jacobian,
-        max_q4_angle=worst_angle,
-        min_t3_angle=thinnest,
+        min_q4_scaled_jacobian=min((found[2] for found in q4_metrics), default=None),
+        max_q4_angle=max((found[1] for found in q4_metrics), default=None),
+        min_t3_angle=min((found[0] for found in t3_metrics), default=None),
         t3_angle_warning_count=angle_warning_count,
         t3_angle_warning_cells=tuple(angle_warning_cells),
         t3_minimum_angle=t3_minimum_angle,

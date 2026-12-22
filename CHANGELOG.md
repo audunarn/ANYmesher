@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Planar validation decides cells that clearly pass every shape gate in batches. Cells near a limit, refusals and the
+  reported extremes still come from the scalar code. Reports are unchanged.
 - The guided front commits a plain "two triangles become one quad" step directly, and candidate reads of edge
   incidence no longer rebuild the map of all staged changes. Meshes, reports and refusals are unchanged.
 - The Q4 pair graph and the guided front share one batched test of which triangle pairs form an admissible quad.

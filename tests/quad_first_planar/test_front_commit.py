@@ -8,6 +8,7 @@ import pytest
 
 from anymesher.errors import MeshError
 from anymesher.quad import driver, guidance
+from anymesher.quad._pair_table import pair_table
 from anymesher.quad.journal import Transaction
 from anymesher.quad.options import QuadMeshingOptions
 from anymesher.quad.state import Delta, QuadMeshState, View
@@ -95,6 +96,16 @@ def test_a_plain_step_needs_no_transaction(transactions):
     assert _internals(direct) == _internals(general)
     assert direct.front == {(0, 1), (1, 2), (2, 3)}
     assert direct.generation == 1 and direct.next_cell_id == 6
+    # Both routes share the code that rebuilds the incidence, so its order is written out.
+    assert list(direct._edge_to_cells) == [
+        (0, 1), (1, 2), (2, 3), (1, 4), (0, 4), (1, 5), (2, 5), (2, 6), (3, 6), (0, 3)]
+    assert list(direct._cells) == [2, 3, 4, 5] and direct.cell(5) == (0, 1, 2, 3)
+
+
+def test_the_direct_step_keeps_the_pair_table():
+    state = _square()
+    table = pair_table(state)
+    assert _step(state) == (5, (0, 1, 2, 3)) and state._pair_table is table
 
 
 class _Other(QuadMeshState):
@@ -125,12 +136,12 @@ def test_steps_a_transaction_could_refuse_are_left_to_it(change):
 
 
 def test_a_refused_step_reads_the_same(transactions):
-    for change, text in ((_duplicate, "duplicate cell body shared by 9 and 5"),
-                         (_bit, "bit edge (0, 3) is not a front edge")):
+    for change, text in ((_duplicate, "MeshError: duplicate cell body shared by 9 and 5"),
+                         (_bit, "MeshError: bit edge (0, 3) is not a front edge")):
         state = _square()
         change(state)
         before = _internals(state)
-        assert text in _step(state)
+        assert _step(state) == text
         assert _internals(state) == before
 
 
