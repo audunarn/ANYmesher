@@ -300,14 +300,16 @@ class MeshAutomationSession:
                 }
             )
             result = select_entities(self.geometry, spec)
-            if result.next_cursor is not None:
-                raise _error("PAYLOAD_TOO_LARGE", "selection exceeds one bounded page", path=path)
         else:
             raise _error(
                 "MALFORMED_REQUEST",
                 "target requires exactly handles or selection",
                 path=path,
             )
+        # A target is the whole of what was asked for: no cut list, no later page.
+        if (result.next_cursor is not None or result.evidence["page_offset"]
+                or "matched_count" in result.evidence):
+            raise _error("PAYLOAD_TOO_LARGE", "selection exceeds one bounded page", path=path)
         handles = tuple(item.handle for item in result.entities)
         wrong = sorted({item.kind for item in handles if item.kind not in allowed})
         if wrong:

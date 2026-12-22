@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -177,3 +178,156 @@ def test_conforms_to_the_host_contract():
     from anymcp.check import check_target
 
     assert check_target("mesh", TARGET) == []
+
+
+def size(reply) -> int:
+    return len(json.dumps(reply, separators=(",", ":")).encode("utf-8"))
+
+
+def published(session, commands=GENERATE, path="plate.json"):
+    session.call("open", {"path": path, "discard_changes": True})
+    plan = session.call("plan", {"commands": commands})
+    session.call("apply", {"digest": plan["digest"]})
+
+
+def moved(tmp_path, name, shift):
+    """A copy of the plate with every point moved: same model id and revision."""
+
+    made = ag.read_geometry(tmp_path / "plate.json")
+    with made.transaction():
+        for vertex_id in sorted(made.vertices):
+            x, y, z = made.vertex_position(vertex_id)
+            made.move_point(vertex_id, x + shift, y, z)
+    ag.write_geometry(tmp_path / name, made)
+    return made
+
+
+def test_a_mesh_of_another_geometry_is_refused(session, tmp_path):
+    first, second = moved(tmp_path, "one.json", 1.0), moved(tmp_path, "two.json", 10.0)
+    assert (first.model_id, first.revision) == (second.model_id, second.revision)
+    published(session, path="one.json")
+    session.call("write", {"path": "mesh.json"})
+    assert refusal(session, "open", {"path": "two.json", "mesh_path": "mesh.json"}) == "MESH_MISMATCH"
+    good = session.call("open", {"path": "one.json", "mesh_path": "mesh.json"})
+    assert good["mesh_check"]["vertex_nodes"] == 4 and good["mesh_check"]["edge_nodes"] == 16
+    assert good["mesh_check"]["face_nodes"] == "not compared"
+
+    # A node inside an edge that is off the edge, the corners still in place.
+    data = json.loads((tmp_path / "mesh.json").read_text())
+    interior = next(node for node in data["nodes_of_edge"]["1"] if node not in data["node_of_vertex"].values())
+    data["nodes"][str(interior)][2] += 0.01
+    (tmp_path / "bent.json").write_text(json.dumps(data))
+    assert refusal(session, "open", {"path": "one.json", "mesh_path": "bent.json"}) == "MESH_MISMATCH"
+
+    # Nothing to compare is reported, not passed over.
+    data["node_of_vertex"], data["nodes_of_edge"] = {}, {}
+    (tmp_path / "bare.json").write_text(json.dumps(data))
+    bare = session.call("open", {"path": "one.json", "mesh_path": "bare.json"})
+    assert bare["mesh_check"]["nothing_compared"] is True
+
+
+@pytest.mark.parametrize("table, value", [
+    ("nodes", [123, 456]), ("nodes", [0, 0, "1"]), ("nodes", [0, 0, True]), ("nodes", [0, 0, float("nan")]),
+    ("quads", [1.75, 2, 7, 6]), ("quads", ["1", 2, 7, 6]), ("quads", [1, 2, 7]),
+    ("node_of_vertex", 1.75), ("nodes_of_edge", [1.75, 2]), ("elements_of_face", [1.75]),
+    ("couplings", {"beam_node": 1.5, "plate_nodes": [1], "weights": [1.0], "eccentricity": [0, 0, 0]}),
+])
+def test_a_malformed_mesh_is_refused(session, tmp_path, table, value):
+    published(session)
+    session.call("write", {"path": "mesh.json"})
+    data = json.loads((tmp_path / "mesh.json").read_text())
+    data[table][next(iter(data[table]), "999")] = value
+    (tmp_path / "bad.json").write_text(json.dumps(data))
+    assert refusal(session, "open", {"path": "plate.json", "mesh_path": "bad.json"}) == "INVALID_MESH"
+
+
+def lines(tmp_path, count):
+    made = ag.GeometryModel()
+    points = made.add_points([(i, 0, 0) for i in range(count + 1)])
+    for first, second in zip(points, points[1:]):
+        made.add_line(first, second)
+    ag.write_geometry(tmp_path / "lines.json", made)
+
+
+def divide(name, targets):
+    return command(name, "set_edge_divisions", targets=targets, divisions=2)
+
+
+def test_a_truncated_target_is_refused_and_paging_says_more(session, tmp_path):
+    lines(tmp_path, 1001)
+    session.call("open", {"path": "lines.json"})
+    where = {"kind": "edge"}
+    every = [{"kind": "edge", "id": i} for i in range(1, 1002)]
+    for target in ({"selection": {"where": where}}, {"handles": every},
+                   {"selection": {"where": where, "expected_cardinality": [1000, 1000]}}):
+        assert refusal(session, "plan", {"commands": [divide("d", target)]}) in (
+            "PAYLOAD_TOO_LARGE", "AMBIGUOUS_SELECTION")
+        assert refusal(session, "plan", {"commands": [
+            command("c", "clear_edge_divisions", targets=target)]}) in ("PAYLOAD_TOO_LARGE", "AMBIGUOUS_SELECTION")
+    page = session.call("select", {"where": where, "limit": 2})
+    assert (page["total"], page["more"], page["only_first_listable"]) == (1001, True, 1000)
+
+
+def test_a_later_page_of_a_selection_is_not_a_target(session, tmp_path):
+    session.call("open", {"path": "plate.json"})
+    geometry = session._owner.geometry  # noqa: SLF001
+    first = select_entities(geometry, {
+        "protocol_version": 1, "request_id": "t", "model_id": str(geometry.model_id),
+        "expected_revision": geometry.revision, "where": {"kind": "edge"}, "page_size": 3})
+    target = {"selection": {"where": {"kind": "edge"}, "page_size": 3, "cursor": first.next_cursor}}
+    assert refusal(session, "plan", {"commands": [divide("d", target)]}) == "PAYLOAD_TOO_LARGE"
+
+
+def test_replies_name_the_document_and_the_mesh(session):
+    published(session)
+    summary = session.call("summary", {})
+    identity = (summary["model_id"], summary["revision"])
+    digest = summary["mesh"]["mesh_digest"][:12]
+    queries = [{"operation": name} for name in ("quality", "diagnostics", "history", "nodes", "elements")]
+    queries.append({"operation": "associations", "handle": FACE})
+    replies = [summary, session.call("select", {"where": {"kind": "face"}})]
+    replies += [session.call("query", item) for item in queries]
+    for reply in replies:
+        keys = list(reply)
+        assert keys.index("model_id") < 2 and keys.index("revision") < 3
+        assert (reply["model_id"], reply["revision"]) == identity
+    for reply in replies[-3:]:
+        assert reply["mesh_digest"] == digest
+    assert "short handle" in provider().guide.lower() and len(provider().guide) <= 1500
+
+
+def test_large_previews_are_bounded_and_evicted_plans_named(session, tmp_path):
+    lines(tmp_path, 50)
+    session.call("open", {"path": "lines.json"})
+    fifty = {"handles": [{"kind": "edge", "id": i} for i in range(1, 51)]}
+    big = session.call("plan", {"commands": [divide(f"d{i}" + "x" * 50, fifty) for i in range(64)]})
+    assert size(big) <= 60_000
+    assert len(big["inputs"]) + big.get("inputs_omitted", 0) == 64 and "evicted_plans" not in big
+    refinements = session.call("plan", {"commands": [
+        command(f"r{i}", "upsert_refinement", name=f"{i}".rjust(64, "r"), size=m(0.5), center=m([i, 0, 0]))
+        for i in range(64)]})
+    assert size(refinements) <= 60_000
+    session.call("apply", {"digest": refinements["digest"]})
+    assert size(session.call("summary", {})) <= 60_000
+    plans = [session.call("plan", {"commands": [divide("d", {"handles": [{"kind": "edge", "id": i}]})]})
+             for i in range(1, 10)]
+    assert plans[-1]["evicted_plans"] == [plans[0]["digest"]]
+
+
+def test_a_large_structured_option_is_not_echoed(session):
+    session.call("open", {"path": "plate.json"})
+    plan = session.call("plan", {"commands": [
+        command("set", "configure", structural_preparation={"note": "n" * 70_000})]})
+    session.call("apply", {"digest": plan["digest"]})
+    assert size(plan) <= 60_000 and size(session.call("summary", {})) <= 60_000
+
+
+def test_structured_options_is_documented_as_the_owner_takes_it(session):
+    session.call("open", {"path": "plate.json"})
+    text = session.call("reference", {"names": ["configure"]})["commands"]["configure"]["arguments"]
+    assert "structured_options: object or null" in text
+    for value in (True, False):
+        with pytest.raises(Exception, match="mapping"):
+            session.call("plan", {"commands": [
+                command("set", "configure", target_size=m(0.5), strategy="mapped", structured_options=value),
+                command("mesh", "generate")]})

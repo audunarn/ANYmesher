@@ -18,11 +18,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from itertools import count
+from json import dumps
 
 _MAX_PLANS = 8
 _MAX_LISTED = 50
 _MAX_DIAGNOSTICS = 20_000
 _SELECT_CAP = 1000
+# The host refuses a reply over 60000 bytes, even for an edit that was done.
+_MAX_BLOCK = 20_000
+_MAX_OPTION = 4_000
 
 _OPERATIONS = (
     "configure", "set_scope", "set_edge_divisions", "clear_edge_divisions", "upsert_refinement",
@@ -76,6 +80,54 @@ def _check(value, schema, path="$"):
 
 def _capped(items):
     return {"total": len(items), "first": list(items[:_MAX_LISTED])}
+
+
+def _size(value) -> int:
+    return len(dumps(value, separators=(",", ":")))
+
+
+def _option(value):
+    """A free-form setting, replaced by its size when it is too large to echo."""
+
+    return value if _size(value) <= _MAX_OPTION else {"omitted_bytes": _size(value)}
+
+
+def _verify_pair(geometry, mesh):
+    """Refuse a mesh whose vertex and edge nodes are not on this geometry.
+
+    A mesh file names only a model id and a revision, which two copies of a
+    document edited apart can share.
+    """
+
+    from math import dist
+
+    limit = geometry.tolerance.merge_length
+
+    def refuse(what):
+        raise ProviderError("MESH_MISMATCH", f"the mesh is not of this geometry: {what}")
+
+    for name, table, store in (("face", mesh.elements_of_face, geometry.faces),
+                               ("member", mesh.nodes_of_member, geometry.members)):
+        if not set(table) <= set(store):
+            refuse(f"it names a {name} that is not there")
+    for vertex, node in mesh.node_of_vertex.items():
+        if vertex not in geometry.vertices or node not in mesh.nodes:
+            refuse(f"vertex {vertex} or its node {node} is not there")
+        if not dist(mesh.nodes[node], geometry.vertex_position(vertex)) <= limit:
+            refuse(f"node {node} is not at vertex {vertex}")
+    edge_nodes = 0
+    for edge, nodes in mesh.nodes_of_edge.items():
+        if edge not in geometry.edges:
+            refuse(f"edge {edge} is not there")
+        for node in nodes:
+            if node not in mesh.nodes or not geometry.closest_edge_point(edge, mesh.nodes[node])[2] <= limit:
+                refuse(f"node {node} is not on edge {edge}")
+        edge_nodes += len(nodes)
+    made = {"vertex_nodes": len(mesh.node_of_vertex), "edge_nodes": edge_nodes,
+            "face_nodes": "not compared", "tolerance_m": limit}
+    if not mesh.node_of_vertex and not edge_nodes:
+        made["nothing_compared"] = True
+    return made
 
 
 def _quality(quality):
@@ -157,7 +209,8 @@ _COMMANDS = {
     "configure": ((), _SETTINGS,
                   "target_size: length, needed before generate; strategy: auto|mapped|native; native_backend: "
                   "auto|python|native; order: linear|quadratic; recombine, qualified_s3: Boolean; "
-                  "structural_preparation, structured_options: object, Boolean or null. Initially auto, auto, "
+                  "structural_preparation: object, Boolean or null; structured_options: object or null (a Boolean "
+                  "is refused at generate). Initially auto, auto, "
                   "linear, recombine true, qualified_s3 false"),
     "set_scope": ((), ("faces", "members", "beam_edges"),
                   "each a target of faces, members or edges; null resets (all faces and members, no beam edges)"),
@@ -217,9 +270,12 @@ class Provider:
         "3) reference gives command fields. 4) plan [configure target_size, ..., generate]; read the "
         "candidate counts, quality and strategy; apply its digest. 5) query, then write the mesh.\n"
         "Every input length has a unit; all results are SI (m, deg). Geometry is read-only here: edit it "
-        "elsewhere, save and open again. Handles are {kind,id}.\n"
+        "elsewhere, save and open again. Handles are {kind,id}; a short handle means the document open "
+        "now: compare model_id and revision in replies, or add model_id to have it checked. A mesh file "
+        "is opened only if its vertex and edge nodes lie on the geometry (face nodes are not compared).\n"
         "Limits: geometry units must be m, 64 commands per plan, 8 kept plans, 8 undo states, 1000 entities "
-        "per selection. Each unapplied generate keeps its candidate in memory until the next open."
+        "per selection (a larger target is refused), long reply lists are cut with totals. Each unapplied "
+        "generate keeps its candidate in memory until the next open."
     )
     operations = tuple(
         {"name": name, "summary": _SUMMARIES[name][1], "effect": _SUMMARIES[name][0], "input_schema": _SCHEMAS[name]}
@@ -303,6 +359,24 @@ class Session:
             return [self._short(item) for item in value]
         return value
 
+    def _identity(self):
+        geometry = self._bound().geometry
+        return {"model_id": str(geometry.model_id), "revision": geometry.revision}
+
+    def _listed(self, key, groups):
+        """``{key: {name: {total, first}}}``, cut to fit the reply limit."""
+
+        groups = list(groups.items())
+        for entries, handles in ((len(groups), _MAX_LISTED), (len(groups), 8), (len(groups), 3), (0, 0)):
+            made = {
+                name: {"total": len(items), "first": self._short(items[:handles])}
+                for name, items in groups[:entries]
+            }
+            if _size(made) <= _MAX_BLOCK:
+                break
+        omitted = len(groups) - len(made)
+        return {key: made, **({f"{key}_omitted": omitted} if omitted else {})}
+
     def _mesh(self):
         mesh = self._bound().mesh_snapshot()
         if mesh is None:
@@ -321,12 +395,19 @@ class Session:
         geometry = read_geometry(self._context["resolve_read"](path))
         if geometry.units != "m":
             raise ProviderError("UNSUPPORTED_UNITS", f"mesh controls are in m; the geometry units are {geometry.units!r}")
-        mesh = None if mesh_path is None else load_mesh(self._context["resolve_read"](mesh_path))
+        mesh = None
+        if mesh_path is not None:
+            source = self._context["resolve_read"](mesh_path)
+            try:
+                mesh = load_mesh(source)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
+                raise ProviderError("INVALID_MESH", f"not a readable mesh: {error}") from error
         owner = MeshAutomationSession(geometry, mesh)
+        checked = None if mesh is None else _verify_pair(geometry, mesh)
         self._owner, self._path, self._mesh_path = owner, path, mesh_path
         self._digest = self._saved_digest = owner.summary()["mesh"]["mesh_digest"]
         self._plans.clear()
-        return self._summary()
+        return {**self._summary(), **({} if checked is None else {"mesh_check": checked})}
 
     def _summary(self):
         from anygeometry.automation import describe_model
@@ -336,6 +417,7 @@ class Session:
         made = owner.summary()
         history = made["history"]
         return {
+            **self._identity(),
             "geometry_path": self._path,
             "mesh_path": self._mesh_path,
             "unsaved_mesh": self._dirty(),
@@ -358,6 +440,10 @@ class Session:
                 made[key] = _capped(made[key])
         if len(made["seed_overrides"]) > _MAX_LISTED:
             made["seed_overrides"] = _capped(list(made["seed_overrides"].items()))
+        if len(made["refinements"]) > _MAX_LISTED:
+            made["refinements"] = _capped(list(made["refinements"].items()))
+        for key in ("structural_preparation", "structured_options"):
+            made[key] = _option(made[key])
         return made
 
     def _reference(self, names=None):
@@ -399,6 +485,7 @@ class Session:
                 "order_by": order_by, "descending": descending, "page_size": size,
             })
         entities = []
+        total = result.evidence.get("matched_count", result.total)
         for item in result.to_dict()["entities"][offset:offset + limit]:
             made = {"handle": self._short(item["handle"])}
             for key in ("groups", "tags", "geometry_type"):
@@ -408,10 +495,12 @@ class Session:
                 made["bbox_center" if key == "centroid" else key] = quantity["value"]
             entities.append(made)
         return {
+            **self._identity(),
             "units": {"length": "m", "area": "m^2", "frame": "model_local"},
-            "total": result.total,
-            "total_is_capped": result.total >= _SELECT_CAP,
+            "total": total,
             "offset": offset,
+            "more": offset + len(entities) < total,
+            **({"only_first_listable": result.total} if total > result.total else {}),
             "entities": entities,
         }
 
@@ -426,17 +515,21 @@ class Session:
         if extra:
             raise ProviderError("BAD_ARGUMENTS", f"{operation} does not take {extra}")
         limit, offset = 50 if limit is None else limit, 0 if offset is None else offset
+        identity = self._identity()
         if operation == "history":
-            return dict(owner.query("history", {}))
+            return {**identity, **owner.query("history", {})}
         if operation == "quality":
-            return {"angle_unit": "deg", **_quality(owner.query("quality", {}))}
+            return {**identity, "angle_unit": "deg", **_quality(owner.query("quality", {}))}
         if operation == "diagnostics":
-            return self._diagnostics(owner.query("diagnostics", {}), key)
+            return {**identity, **self._diagnostics(owner.query("diagnostics", {}), key)}
+        # Pages of one mesh carry the same digest.
+        identity["mesh_digest"] = None if self._digest is None else self._digest[:12]
         if operation == "associations":
             if handle is None:
                 raise ProviderError("BAD_ARGUMENTS", "associations requires handle")
             made = owner.query("associations", {"handle": self._full(handle)})
             return {
+                **identity,
                 "handle": self._short(made["handle"]),
                 "offset": offset,
                 **{
@@ -456,7 +549,7 @@ class Session:
             items = [{"id": i, "kind": kind, "connectivity": list(lookup[kind][i])}
                      for i, kind in keys[offset:offset + limit]]
             total = len(keys)
-        return {"units": {"length": "m"}, "total": total, "offset": offset, "items": items}
+        return {**identity, "units": {"length": "m"}, "total": total, "offset": offset, "items": items}
 
     @staticmethod
     def _diagnostics(made, key):
@@ -490,9 +583,12 @@ class Session:
         })
         controls = owner.summary()["controls"]
         plan = owner.plan(batch)
+        self._plans.pop(plan.digest, None)
         self._plans[plan.digest] = plan
+        evicted = []
         while len(self._plans) > _MAX_PLANS:
-            del self._plans[next(iter(self._plans))]
+            evicted.append(next(iter(self._plans)))
+            del self._plans[evicted[-1]]
         made = plan.to_dict()
         summary = made["candidate_summary"]
         result = {
@@ -523,12 +619,15 @@ class Session:
                 refinements.append(self._short(command["arguments"]))
         if plan.history_action == "commit":
             result["settings"] = {
-                "target_size_m" if name == "target_size" else name: controls[name] for name in _SETTINGS
+                "target_size_m" if name == "target_size" else name: _option(controls[name]) for name in _SETTINGS
             }
         if refinements:
-            result["refinements_m"] = refinements
-        inputs = made["resolved_inputs"]
-        result["inputs"] = {name: _capped(self._short(items)) for name, items in inputs.items()}
+            result["refinements_m"] = refinements[:_MAX_LISTED]
+            if len(refinements) > _MAX_LISTED:
+                result["refinements_total"] = len(refinements)
+        result.update(self._listed("inputs", made["resolved_inputs"]))
+        if evicted:
+            result["evicted_plans"] = evicted
         return result
 
     def _apply(self, digest):

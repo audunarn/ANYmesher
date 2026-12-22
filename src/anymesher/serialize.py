@@ -13,6 +13,8 @@ restraint or load named against geometry would have nothing to resolve against.
 from __future__ import annotations
 
 import json
+from itertools import chain
+from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Mapping
 
@@ -144,6 +146,28 @@ def mesh_to_dict(mesh: Mesh) -> Dict[str, Any]:
     }
 
 
+def _require_exact_numbers(data: Mapping[str, Any]) -> None:
+    """Refuse values that the conversions below would accept and change."""
+
+    nodes = data.get("nodes", {}).values()
+    if not (set(map(len, nodes)) <= {3} and set(map(type, chain.from_iterable(nodes))) <= {float, int}
+            and isfinite(sum(chain.from_iterable(nodes)))):  # NaN and inf carry into the sum
+        raise MeshError("every node needs three finite numbers")
+    for name, sizes in (("quads", {4, 8}), ("tris", {3, 6}), ("beams", {2, 3})):
+        rows = data.get(name, {}).values()
+        if not (set(map(len, rows)) <= sizes and set(map(type, chain.from_iterable(rows))) <= {int}):
+            raise MeshError(f"{name} need {sorted(sizes)} integer node ids each")
+    ids = chain(
+        data.get("node_of_vertex", {}).values(),
+        *(row for name in ("nodes_of_edge", "offset_nodes_of_edge", "nodes_of_member", "elements_of_face",
+                           "elements_of_edge", "elements_of_sheet", "elements_of_member")
+          for row in data.get(name, {}).values()),
+        *((record["beam_node"], *record["plate_nodes"]) for record in data.get("couplings", {}).values()),
+    )
+    if not set(map(type, ids)) <= {int}:
+        raise MeshError("associations and couplings need integer node and element ids")
+
+
 def mesh_from_dict(data: Mapping[str, Any]) -> Mesh:
     """Rebuild a mesh from :func:`mesh_to_dict` output.
 
@@ -201,12 +225,13 @@ def mesh_from_dict(data: Mapping[str, Any]) -> Mesh:
             _json_value(data.get("hybrid_diagnostics", {}), "hybrid_diagnostics")
         ),
     )
+    _require_exact_numbers(data)
     for node_id, position in data.get("nodes", {}).items():
         mesh.nodes[int(node_id)] = np.asarray(position, dtype=float)
     for name in ("quads", "tris", "beams"):
         target = getattr(mesh, name)
         for element_id, connectivity in data.get(name, {}).items():
-            target[int(element_id)] = tuple(int(node) for node in connectivity)
+            target[int(element_id)] = tuple(connectivity)  # exact ints, checked above
     for element_id, record in data.get("couplings", {}).items():
         mesh.couplings[int(element_id)] = Coupling(
             beam_node=int(record["beam_node"]),
