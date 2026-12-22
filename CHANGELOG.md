@@ -12,6 +12,10 @@
   validating the whole face after every move. Meshes and reports are unchanged.
 - Planar triangulation checks its domain, hull certificate and finished cells in batches, and decides exactly
   cocircular points in integers. Cells, order, refusals and cancellation polls are unchanged.
+- New `anymesher.mcp_provider`: the `mesh` domain for the `anymcp` host, registered as an
+  `anymcp.providers` entry point. It wraps `MeshAutomationSession`; no mesh changes.
+- `save_mesh` can store the hash of the geometry document (`geometry_sha256`). `mesh_from_dict` refuses ids and
+  coordinates that it used to convert: fractional or text ids, one id written twice, wrong node counts, NaN.
 - The adaptive quad-first interior seed and its reseed audit settle most distance decisions in batches and
   leave the rest to the original scalar code, so points, order, refusals and cancellation polls are unchanged for
   meshes built through the public mesher. Callbacks that change NumPy error settings during a mesh call are not

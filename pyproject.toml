@@ -60,6 +60,9 @@ anymesher = "anymesher.__main__:main"
 [project.gui-scripts]
 anymesher-gui = "anymesher.gui:main"
 
+[project.entry-points."anymcp.providers"]
+mesh = "anymesher.mcp_provider:provider"
+
 [project.urls]
 Homepage = "https://github.com/audunarn/ANYmesher"
 Repository = "https://github.com/audunarn/ANYmesher"

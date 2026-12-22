@@ -88,6 +88,29 @@ is intentionally unavailable because it would invalidate topology associations
 and deterministic numbering. Geometry edits remain in ANYgeometry's own
 automation protocol.
 
+### Use from an LLM (MCP)
+
+The `anymcp` host (distributed from the ANYgeometry-mcp repository) serves this
+package as the domain `mesh`; `anymesher.mcp_provider` imports neither MCP nor an
+LLM SDK. It offers `open` (a geometry file and optionally its mesh), `summary`,
+`reference`, `select`, `query`, `plan`, `apply` and `write`. A mesh is generated
+into a candidate by `plan` and published by `apply`. Files stay inside the server
+root, and writing needs `--allow-write`.
+
+Limits: geometry units must be m; geometry is not edited here (save it from the
+`geometry` domain and open it); 64 commands per plan, 8 kept plans, 8 undo
+states, 1000 entities per selection. Each unapplied generate keeps its candidate
+mesh in memory until the next `open`. A running generation cannot be cancelled.
+
+The file of a mesh generated here names its geometry document exactly
+(`geometry_sha256`) and opens only with that document. A mesh file without the hash is refused unless
+`accept_unverified` is set; replies then say `geometry_match: unverified`,
+because its associations may belong to another copy of the model. In both cases
+the vertex and edge nodes must lie on the geometry, and the free boundary of
+every meshed face must be that face's edges, holes included. Face interiors are
+not compared. A mesh file does not record the meshing scope, so faces and members without any mesh are named in the reply
+(`mesh_check`) rather than refused.
+
 `anymesher-gui` opens the mesher: enter a panel, plate or beam, watch it re-mesh
 as you type, read the quality report, and save the result. It is deliberately not
 a geometry editor — building a BRep interactively is an application's job, and
