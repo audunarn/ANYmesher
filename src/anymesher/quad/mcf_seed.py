@@ -135,7 +135,7 @@ def _pair_graph(state: QuadMeshState, check=None):
         for edge in body_edges(state.cell(cid)):
             edge_to_t3[edge].append(cid)
 
-    pair_table(state)
+    known, generation = pair_table(state), state.generation
     adjacency: dict[int, set[int]] = defaultdict(set)
     pair_data: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, ...]]] = {}
     for index, (_edge, incident) in enumerate(sorted(edge_to_t3.items())):
@@ -144,8 +144,8 @@ def _pair_graph(state: QuadMeshState, check=None):
         if len(incident) != 2:
             continue
         a, b = sorted(incident)
-        known = state._pair_table  # the live one: a poll may have moved a node
-        decided = known.get((a, b)) if known else None
+        # After a commit made during a poll, the scalar code reads the new state.
+        decided = known.get((a, b)) if state.generation == generation else None
         if decided is None:
             paired = _pair_quad(state, a, b)
             if paired is None:

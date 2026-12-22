@@ -11,6 +11,7 @@ import pytest
 import anymesher.quad._pair_table as table_module
 import anymesher.quad.front as front
 import anymesher.quad.mcf_seed as mcf_seed
+from anymesher.errors import MeshError
 from anymesher.quad import driver, guidance
 from anymesher.quad._pair_table import pair_table, starting_at
 from anymesher.quad.options import QuadMeshingOptions
@@ -122,8 +123,11 @@ def test_pairs_at_a_limit_are_left_to_the_scalar_code(shape, limit, inside):
 @pytest.mark.parametrize("scale", (1e-160, 1e-101, 1e101, 1e160))
 def test_extreme_lengths_are_left_to_the_scalar_code(scale):
     square = ((0, 0), (scale, 0), (scale, scale), (0, scale))
-    with np.errstate(all="raise"):  # set by the caller; the scalar code never reads it
-        assert pair_table(_pair(square)) == {}
+    calls = []
+    for mode in ("raise", "call"):  # set by the caller; the scalar code never reads it
+        with np.errstate(all=mode, call=lambda *seen: calls.append(seen)):
+            assert pair_table(_pair(square)) == {}
+    assert calls == []
 
 
 def test_a_clockwise_or_folded_pair_is_left_to_the_scalar_code():
@@ -262,6 +266,44 @@ def test_the_graph_reads_the_live_table(position):
     scalar = mcf_seed._pair_quad(_pair(((0, 0), position, (1, 1), (0, 1))), 4, 9)
     assert paired == (scalar is not None) == (position == (1.2, 0.1))
     assert polls[0] == "quad-first:pair-graph" and (len(polls) > 1) == bool(paired)
+
+
+def _commit(state, change):
+    with state.transaction() as tx:
+        if change == "move":
+            tx.move_node(1, (2.0, 0.9))
+        elif change == "protect":
+            tx.protect_edge(0, 2)
+        else:
+            tx.remove_cell(4)
+            tx.remove_cell(9)
+            if change == "replace":
+                tx.allocate_cell((0, 1, 2, 3), "Q4")
+        tx.commit()
+
+
+@pytest.mark.parametrize("change", ("move", "protect", "remove", "replace"))
+def test_a_commit_during_a_poll_leaves_the_rest_to_the_scalar_code(monkeypatch, change):
+    """Same outcome, refusal text and polls as without a table, whatever was committed."""
+    def run():
+        state, polls = _pair(((0, 0), (1, 0), (1, 1), (0, 1))), []
+
+        def check(label):
+            polls.append(label)
+            if len(polls) == 1:
+                _commit(state, change)
+
+        try:
+            outcome = mcf_seed.pair_complete_seed(state, check)
+        except MeshError as error:
+            outcome = f"{type(error).__name__}: {error}"
+        return outcome, polls, state.snapshot()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mcf_seed, "pair_table", lambda state: {})
+        scalar = run()
+    assert run() == scalar
+    assert ("cell 4 does not exist" in str(scalar[0])) == (change in ("remove", "replace"))
 
 
 def test_the_front_reads_the_live_table(monkeypatch):
