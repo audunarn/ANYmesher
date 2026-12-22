@@ -546,13 +546,16 @@ def front_step_guided(
     best_body = rank_bodies(state, report, [body for _, body in candidates])[0][1]
     best_partner = next(partner for partner, body in candidates if body == best_body)
 
+    new_id = state._merge_pair(source, best_partner, best_body)
+    if new_id is not None:
+        return new_id, best_body
+
     _s_body = tuple(int(x) for x in state.cell(source))
     _p_body = tuple(int(x) for x in state.cell(best_partner))
     touched = (
         set(body_edges(_s_body)) | set(body_edges(_p_body)) | set(body_edges(best_body))
     )
 
-    new_id = -1
     with state.transaction() as tx:
         tx.remove_cell(source)
         tx.remove_cell(best_partner)
