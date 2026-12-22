@@ -10,7 +10,7 @@ import pytest
 import anymesher.quad.validate as validate
 from anymesher.errors import MeshError
 from anymesher.quad.quality_gate import QUAD_FIRST_Q4_POLICY, corner_metrics
-from anymesher.quad.state import QuadMeshState
+from anymesher.quad.state import Delta, QuadMeshState, View
 
 
 def _decided(state, minimum=15.0):
@@ -191,6 +191,45 @@ def test_the_batch_does_not_use_the_callers_error_settings(monkeypatch):
         with pytest.raises(MeshError, match="cell 100 "):
             validate.validate_planar_quad_result(_strip([*plain, [(0, 0)] * 3, [(1, 1)] * 4]))
     assert calls == []
+
+
+def _portable_hypot(x, y):
+    """NumPy's own fallback, used by builds without a usable C ``hypot``."""
+    x, y = np.abs(np.float64(x)), np.abs(np.float64(y))
+    x, y = np.maximum(x, y), np.minimum(x, y)
+    if x == 0.0:
+        return x
+    ratio = y / x
+    return x * np.sqrt(1.0 + ratio * ratio)
+
+
+@pytest.mark.parametrize("lift", (0.0, 5e-324, 1e-320, 1e-200, 1e-99, 1e-17))
+def test_an_edge_that_can_underflow_in_hypot_is_left_to_the_scalar_code(monkeypatch, lift):
+    """The caller may have asked NumPy to raise; some builds underflow for such edges."""
+    state = _strip([[(0, 0), (3, lift), (3, 3), (0, 3)]] * validate._FEWEST)
+    assert _decided(state) == (set(state.cells) if lift in (0.0, 1e-99, 1e-17) else set())
+    monkeypatch.setattr(validate.np, "hypot", _portable_hypot)
+    with np.errstate(all="raise"):
+        if lift in (5e-324, 1e-320, 1e-200):
+            with pytest.raises(FloatingPointError):
+                validate._lengths([state.position(node) for node in state.cell(0)])
+        else:
+            validate._lengths([state.position(node) for node in state.cell(0)])
+
+
+def test_refusals_keep_the_order_of_the_cells():
+    state = _strip(_random_shapes(7, count=80, spread=0.02))
+    delta = Delta(remove_nodes={state.cell(5)[0]})
+    delta.add_cells[90] = state.cell(6)
+    delta.add_cell_kinds[90] = "Q9"
+    with pytest.raises(MeshError, match=f"^cell references unknown node {state.cell(5)[0]}$"):
+        validate.validate_planar_quad_result(View(state, delta))
+    delta.remove_nodes.clear()
+    with pytest.raises(MeshError, match="^cell 90 has unsupported kind 'Q9'$"):
+        validate.validate_planar_quad_result(View(state, delta))
+    delta.add_cell_kinds[90] = state.cell_kind(6)
+    with pytest.raises(MeshError, match="^duplicate active cell body at cell 90$"):
+        validate.validate_planar_quad_result(View(state, delta))
 
 
 def test_few_cells_are_not_worth_a_batch(monkeypatch):
