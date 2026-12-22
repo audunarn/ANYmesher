@@ -170,33 +170,25 @@ def _optimize_quad_state_q5(
 
     candidates: list[tuple[float, int]] = []
     eligible_count = 0
-    worker: Path | None = None
-    unavailable = False
     for node in sorted(state.nodes):
         if not _eligible(state, node):
             continue
         eligible_count += 1
-        local_h = _local_h(state, node, h, size_field, domain)  # may refuse; read at every node
-        if unavailable and local_h * local_h > 0.0:
-            continue  # the score is no longer reported, and only a zero square can refuse it
+        local_h = _local_h(state, node, h, size_field, domain)
         spec = _patch_spec(state, node, local_h)
         e0 = _patch_energy(spec)
         if math.isfinite(e0) and e0 > _ENERGY_EPS:
             candidates.append((e0, node))
-            if worker is None:
-                try:
-                    if os.environ.get("ANYMESH_Q5_DISABLE_WORKER") == "1":
-                        unavailable = True
-                    else:
-                        worker = _resolve_worker(worker_exe, worker_root)
-                except WorkerNotFoundQ5:
-                    unavailable = True
     candidates.sort(key=lambda item: (-item[0], item[1]))
     if eligible_count == 0:
         return _report("NO_ELIGIBLE", eligible=0, budget=budget)
     if not candidates:
         return _report("NOIMPROVE", eligible=eligible_count, budget=budget)
-    if unavailable:
+    if os.environ.get("ANYMESH_Q5_DISABLE_WORKER") == "1":
+        return _report("UNAVAILABLE_SKIPPED", eligible=eligible_count, budget=budget)
+    try:
+        worker = _resolve_worker(worker_exe, worker_root)
+    except WorkerNotFoundQ5:
         return _report("UNAVAILABLE_SKIPPED", eligible=eligible_count, budget=budget)
 
     attempts = applied = calls = 0

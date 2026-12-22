@@ -3,8 +3,7 @@
 ## Unreleased
 
 - The quad optimizer checks each node move on the cells around that node once the whole face has passed, instead of
-  validating the whole face after every move. Without the optional worker it stops scoring nodes as soon as the
-  report is decided. Meshes and reports are unchanged.
+  validating the whole face after every move. Meshes and reports are unchanged.
 - Planar triangulation checks its domain, hull certificate and finished cells in batches, and decides exactly
   cocircular points in integers. Cells, order, refusals and cancellation polls are unchanged.
 - The adaptive quad-first interior seed and its reseed audit settle most distance decisions in batches and
