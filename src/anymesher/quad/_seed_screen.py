@@ -12,8 +12,14 @@ The screen declines (and the scalar code runs) for custom domains or size
 fields, for magnitudes whose squares could overflow or underflow, and whenever
 batched work fails in any way: it runs ahead of the scalar code, which must be
 the one to report an error, after its own cancellation polls.
-A cancellation callback may cancel or change the source geometry, which the
-bound domain detects; changing the size field from inside it is unsupported.
+
+Scope of the guarantee (owner decision, 2026-12-22): identical points, order,
+refusals and cancellation polls for well-formed inputs as the public mesher
+builds them, including cancellation, source geometry changed by a callback,
+extreme magnitudes and NaN.  Not covered: subnormal coordinates with underflow
+set to raise, size fields changed during the call or with replaced internals,
+overridden geometry methods, malformed point, triangle or ring rows, and
+non-numeric sizes.
 """
 from __future__ import annotations
 
