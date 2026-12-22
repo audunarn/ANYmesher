@@ -350,6 +350,14 @@ def test_the_size_field_is_still_read_at_every_eligible_node(monkeypatch, refuse
         assert read == expected[:refuse_at]
 
 
+def test_a_size_too_small_to_score_is_still_refused_without_a_worker(monkeypatch):
+    monkeypatch.setenv("ANYMESH_Q5_DISABLE_WORKER", "1")
+    sizes = iter([0.4, 1e-165])
+    monkeypatch.setattr(optimize, "_local_h", lambda *_: next(sizes, 0.4))
+    with pytest.raises(ZeroDivisionError):  # its square is zero
+        optimize.optimize_quad_state(_state(), target_size=0.4, max_local_optimizations=8)
+
+
 def test_a_missing_worker_is_not_reported_when_nothing_could_improve(monkeypatch):
     monkeypatch.setenv("ANYMESH_Q5_DISABLE_WORKER", "1")
     monkeypatch.setattr(optimize, "_patch_energy", lambda spec: 0.0)

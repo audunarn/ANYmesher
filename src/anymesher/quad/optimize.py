@@ -177,8 +177,8 @@ def _optimize_quad_state_q5(
             continue
         eligible_count += 1
         local_h = _local_h(state, node, h, size_field, domain)  # may refuse; read at every node
-        if unavailable:
-            continue  # the score is no longer reported
+        if unavailable and local_h * local_h > 0.0:
+            continue  # the score is no longer reported, and only a zero square can refuse it
         spec = _patch_spec(state, node, local_h)
         e0 = _patch_energy(spec)
         if math.isfinite(e0) and e0 > _ENERGY_EPS:
