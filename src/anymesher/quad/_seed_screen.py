@@ -1,0 +1,242 @@
+"""Decision-identical screening for the adaptive interior seed.
+
+The seed publishes chart coordinates only.  Physical positions and local sizes
+decide whether a candidate is kept, through a few distance thresholds.  The
+screen evaluates those distances in batches and settles a candidate only when
+every deciding comparison is outside a guard band that covers the rounding
+differences between batched and one-row evaluation.  Anything closer is
+reported as undecided and the caller replays its original scalar predicate, so
+the accepted points and their order do not depend on this module.
+"""
+from __future__ import annotations
+
+from math import floor
+
+import numpy as np
+from anygeometry.surfaces import Cylinder
+
+from ..errors import MeshError
+from ..refinement import SizeField
+from .domain import CylindricalQuadDomain, PlanarQuadDomain
+
+_RELATIVE_BAND = 1.0e-9   # of the largest local size
+_ABSOLUTE_BAND = 1.0e-12  # of the coordinate scale (several thousand ulps)
+_PAIR_CHUNK = 1_000_000
+_CELL_LIMIT = 4_000_000
+
+REJECT, KEEP, UNDECIDED = 0, 1, 2
+
+
+def lift_rows(domain, uv):
+    """``(positions, valid, scale)`` for chart rows, or ``None`` when unsupported.
+
+    ``valid`` is false for rows outside a cylinder's bound patch, the only
+    lift refusal the seed skips.  Every other refusal returns ``None`` so the
+    scalar call reports it.
+    """
+    uv = np.asarray(uv, dtype=float).reshape((-1, 2))
+    if type(domain) is PlanarQuadDomain:
+        axes = [np.asarray(row, dtype=float) for row in (domain.origin, domain.x_hat, domain.y_hat)]
+        with np.errstate(all="ignore"):
+            xyz = axes[0] + uv[:, :1] * axes[1] + uv[:, 1:] * axes[2]
+        valid = np.ones(len(uv), dtype=bool)
+        extra = float(np.abs(axes[0]).max()) + (float(np.abs(uv).max()) if len(uv) else 0.0)
+    elif type(domain) is CylindricalQuadDomain:
+        chart = domain.chart
+        try:
+            chart._current()
+            with np.errstate(all="ignore"):
+                parameters = uv / (chart.circumferential_length, chart.axial_length)
+            valid = ((parameters >= 0.0) & (parameters <= 1.0)).all(axis=1)
+            geometry = chart.face_chart.geometry
+            owner = geometry.source if callable(getattr(geometry, "assert_current", None)) else geometry
+            surface = owner.faces[chart.face_chart.face_id].surface
+            if type(surface) is not Cylinder:
+                return None
+            extra = (float(np.abs(surface.origin).max()) + abs(float(surface.radius))
+                     + abs(float(surface.height)))
+            xyz = np.zeros((len(uv), 3))
+            if valid.any():
+                xyz[valid] = chart.evaluate(uv[valid])
+        except (MeshError, AttributeError, KeyError, TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not np.isfinite(uv).all() or not np.isfinite(xyz).all() or not np.isfinite(extra):
+        return None
+    return xyz, valid, extra
+
+
+def _cells(low, high, base, shape):
+    """Flat cell keys of every box, with the box row each belongs to."""
+    first = np.clip(low - base, 0, shape - 1)
+    last = np.clip(high - base, 0, shape - 1)
+    spans = last - first + 1
+    counts = spans.prod(axis=1)
+    if int(counts.sum()) > _CELL_LIMIT:
+        return None
+    rows = np.repeat(np.arange(len(low)), counts)
+    offset = np.arange(len(rows)) - np.repeat(np.cumsum(counts) - counts, counts)
+    keys = np.zeros(len(rows), dtype=np.int64)
+    for axis in range(3):
+        span = spans[rows, axis]
+        keys = keys * shape[axis] + first[rows, axis] + offset % span
+        offset = offset // span
+    return keys, rows
+
+
+class SeedScreen:
+    """Boundary clearance in batches, then sequential spacing in plain floats."""
+
+    def __init__(self, domain, rings, target_size, size_field, field_scale, clearance):
+        self.domain = domain
+        self.target = float(target_size)
+        self.field = size_field
+        self.field_scale = field_scale
+        self.clearance = clearance
+        self.cells: dict[tuple[int, int, int], list[tuple[float, float, float, float]]] = {}
+        self.ready = False
+        if size_field is not None and type(size_field) is not SizeField:
+            return
+        rows = [np.asarray(ring, dtype=float).reshape((-1, 2)) for ring in rings]
+        made = lift_rows(domain, np.concatenate(rows))
+        if made is None or not made[1].all():
+            return
+        xyz, _, extra = made
+        cuts = np.cumsum([len(row) for row in rows])[:-1]
+        self.start = xyz
+        self.end = np.concatenate([np.roll(ring, -1, axis=0) for ring in np.split(xyz, cuts)])
+        self.scale = extra + float(np.abs(xyz).max())
+        # Local sizes never exceed this, so one reach serves every candidate.
+        self.largest = max(self.target, (field_scale * float(size_field.target_size)
+                                         if size_field is not None else 0.0))
+        self.band = _RELATIVE_BAND * self.largest + _ABSOLUTE_BAND * self.scale
+        # A band that is not small against the sizes would decide nothing.
+        self.ready = np.isfinite(self.band) and self.band < 1.0e-3 * self.largest
+
+    def current(self):
+        """The source check each scalar lift makes."""
+        if type(self.domain) is CylindricalQuadDomain:
+            self.domain.chart._current()
+
+    def prepare(self, uv):
+        """Rows ``(x, y, z, size, state)`` for candidates, or ``None``."""
+        if not self.ready:
+            return None
+        made = lift_rows(self.domain, uv)
+        if made is None:
+            return None
+        xyz, valid, extra = made
+        if len(xyz) and extra + float(np.abs(xyz).max()) > 4.0 * self.scale:
+            return None
+        sizes = np.full(len(xyz), self.target)
+        if self.field is not None and len(xyz):
+            for at in range(0, len(xyz), 4096):
+                sizes[at:at + 4096] = self.field_scale * self.field.size_at(xyz[at:at + 4096])
+        if not np.isfinite(sizes).all() or (len(sizes) and float(sizes.max()) > self.largest * 1.000001):
+            return None
+        state = self._boundary_state(xyz, sizes, valid)
+        if state is None:
+            return None
+        return list(zip(*xyz.T.tolist(), sizes.tolist(), state.tolist())) if len(xyz) else []
+
+    def _boundary_state(self, xyz, sizes, valid):
+        state = np.where(valid, KEEP, REJECT)
+        live = np.flatnonzero(valid)
+        if not len(live):
+            return state
+        reach = 1.000002 * self.clearance * self.largest + 2.0 * self.band
+        cell = 2.0 * reach
+        points = np.floor(xyz[live] / cell)
+        low = np.floor((np.minimum(self.start, self.end) - reach) / cell)
+        high = np.floor((np.maximum(self.start, self.end) + reach) / cell)
+        base = points.min(axis=0)
+        shape = points.max(axis=0) - base + 1
+        if float(shape.prod()) > 2.0 ** 60 or max(np.abs(low).max(), np.abs(high).max()) > 2.0 ** 60:
+            return None
+        base, shape = base.astype(np.int64), shape.astype(np.int64)
+        low, high, points = (value.astype(np.int64) for value in (low, high, points))
+        # Boxes that miss the candidates' extent altogether cannot matter.
+        meets = ((high >= base) & (low < base + shape)).all(axis=1)
+        segments = np.flatnonzero(meets)
+        if not len(segments):
+            return state
+        made = _cells(low[segments], high[segments], base, shape)
+        if made is None:
+            return None
+        keys, owner = made
+        order = np.argsort(keys, kind="stable")
+        keys, owner = keys[order], segments[owner[order]]
+        relative = points - base
+        wanted = (relative[:, 0] * shape[1] + relative[:, 1]) * shape[2] + relative[:, 2]
+        first = np.searchsorted(keys, wanted, side="left")
+        counts = np.searchsorted(keys, wanted, side="right") - first
+        ends = np.cumsum(counts)
+        begin = 0
+        while begin < len(live):
+            stop = max(begin + 1, int(np.searchsorted(
+                ends, (ends[begin - 1] if begin else 0) + _PAIR_CHUNK, side="right")))
+            many = counts[begin:stop]
+            row = np.repeat(np.arange(begin, stop), many)
+            if len(row):
+                offset = np.arange(len(row)) - np.repeat(np.cumsum(many) - many, many)
+                segment = owner[first[row] + offset]
+                candidate = live[row]
+                start = self.start[segment]
+                direction = self.end[segment] - start
+                away = xyz[candidate] - start
+                length = np.einsum("ij,ij->i", direction, direction)
+                at = np.einsum("ij,ij->i", away, direction)
+                at = np.clip(np.divide(at, length, out=np.zeros_like(at), where=length > 0.0), 0.0, 1.0)
+                away -= at[:, None] * direction
+                gap = np.sqrt(np.einsum("ij,ij->i", away, away)) - self.clearance * sizes[candidate]
+                state[candidate[np.abs(gap) <= self.band]] = UNDECIDED
+                state[candidate[gap < -self.band]] = REJECT
+            begin = stop
+        return state
+
+    def decide(self, row, *, coarse):
+        """``REJECT``, ``KEEP`` or ``UNDECIDED`` against the points kept so far."""
+        x, y, z, size, state = row
+        if state == REJECT:
+            return REJECT
+        separation = 0.65
+        if not coarse:
+            margin = size - 0.999999 * self.target
+            if abs(margin) <= _RELATIVE_BAND * self.target:
+                return UNDECIDED
+            if margin > 0.0:
+                separation = 0.85
+        cell, band = 1.75 * self.largest, self.band
+        for ox, oy, oz, other in self.cells.get(
+                (floor(x / cell), floor(y / cell), floor(z / cell)), ()):
+            limit = separation * (size if size < other else other)
+            squared = (x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2
+            low, high = limit - band, limit + band
+            if low > 0.0 and squared < low * low:
+                return REJECT
+            if squared <= high * high:
+                state = UNDECIDED
+        return state
+
+    def keep(self, row):
+        """Register an accepted candidate in every cell within reach of it."""
+        x, y, z, size, _ = row
+        cell, reach = 1.75 * self.largest, 0.86 * self.largest
+        spans = [range(floor((value - reach) / cell), floor((value + reach) / cell) + 1)
+                 for value in (x, y, z)]
+        entry = (x, y, z, size)
+        for i in spans[0]:
+            for j in spans[1]:
+                for k in spans[2]:
+                    self.cells.setdefault((i, j, k), []).append(entry)
+
+
+def suspect_triangles(xyz, triangles, aspect):
+    """Rows whose longest-edge aspect may exceed ``aspect`` (a safe superset)."""
+    p, q, r = (xyz[triangles[:, k]] for k in range(3))
+    longest = np.max([np.einsum("ij,ij->i", d, d) for d in (q - p, r - q, p - r)], axis=0)
+    double_area = np.linalg.norm(np.cross(q - p, r - p), axis=1)
+    # The cross product loses up to coordinate-rounding times the edge length.
+    slack = 1.0e-12 * (float(np.abs(xyz).max()) * np.sqrt(longest) + longest)
+    return np.flatnonzero(~(longest < (1.0 - 1.0e-9) * aspect * (double_area - slack)))
