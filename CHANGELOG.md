@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Q4 pair graph and the guided front share one batched test of which triangle pairs form an admissible quad.
+  Pairs close to a quality limit still use the scalar test. Meshes, reports and refusals are unchanged.
 - The quad optimizer checks each node move on the cells around that node once the whole face has passed, instead of
   validating the whole face after every move. Meshes and reports are unchanged.
 - Planar triangulation checks its domain, hull certificate and finished cells in batches, and decides exactly

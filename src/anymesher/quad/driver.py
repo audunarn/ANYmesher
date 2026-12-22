@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
 from ..errors import MeshError
+from ._pair_table import pair_table
 from .front import FrontNoCandidate, FrontRejected, body_edges, edge_key, front_step
 from .guidance import GuidanceRejected, build_cross_field, front_step_guided
 from .options import QuadMeshingOptions
@@ -224,6 +225,7 @@ def run_planar_quad_driver(
     if cancellation_check is not None:
         cancellation_check("quad-first:driver-start")
     field = build_cross_field(state, mode=options.orientation)
+    pair_table(state)
     queue: deque[EdgeKey] = deque(sorted(state.front))
     queued: set[EdgeKey] = set(queue)
     initial_t3 = _count_kind(state, "T3")
@@ -250,7 +252,8 @@ def run_planar_quad_driver(
         if field_has_edge:
             try:
                 _cid, accepted_body = front_step_guided(
-                    state, edge, report=field, options=options
+                    state, edge, report=field, options=options,
+                    pairs=state._pair_table,  # the live one: a commit may have dropped it
                 )
                 guided_accepts += 1
             except GuidanceRejected:
@@ -313,6 +316,7 @@ def run_planar_quad_driver(
         queue_pushes += _prioritize_local(queue, queued, state, child_edges)
         queue_pushes += _enqueue_local(queue, queued, state, q4_edges)
 
+    state._pair_table = None  # the front no longer needs it
     final_t3 = _count_kind(state, "T3")
     final_q4 = _count_kind(state, "Q4")
     exhausted = attempts >= options.max_front_iterations and final_t3 > 0
