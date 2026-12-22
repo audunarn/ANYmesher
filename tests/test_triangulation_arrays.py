@@ -361,6 +361,19 @@ def test_a_point_within_tolerance_of_a_hole_corner_is_kept():
     assert 10 not in prepared.holes[0] and len(prepared.points) == 11
 
 
+def test_nested_holes_are_refused_for_their_lost_segments():
+    # Vertices of the inner hole lie in the outer one: exempt from the domain
+    # refusal, so the finished cells report the segments they lost.
+    points = [(0, 0), (8, 0), (8, 8), (0, 8)]
+    for low, high in ((1, 3), (1.5, 2.5)):
+        points += [(low, low), (low, high), (high, high), (high, low)]
+    with pytest.raises(MeshError) as caught:
+        constrained_planar_triangulation(points, [0, 1, 2, 3], holes=[[4, 5, 6, 7], [8, 9, 10, 11]],
+                                         backend="python")
+    assert str(caught.value) == "triangulation lost mandatory segments: [(8, 9), (8, 11), (9, 10)]"
+    assert caught.value.segment_uv == ((1.5, 1.5), (1.5, 2.5), (1.5, 1.5), (2.5, 1.5), (1.5, 2.5), (2.5, 2.5))
+
+
 def test_a_segment_missing_from_the_seed_is_still_recovered():
     points = np.array([(x, y) for x in range(5) for y in range(5)] + [(.5, 1.75), (3.5, 2.25)], dtype=float)
     outer = [0, 5, 10, 15, 20, 21, 22, 23, 24, 19, 14, 9, 4, 3, 2, 1]
