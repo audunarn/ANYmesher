@@ -130,6 +130,15 @@ def test_extreme_lengths_are_left_to_the_scalar_code(scale):
     assert calls == []
 
 
+@pytest.mark.parametrize("lift", (1e-100, 1e-320))
+def test_a_nearly_level_edge_is_still_decided(lift):
+    """The scalar pair test uses ``math.hypot``, which reports no underflow."""
+    for length, admissible in ((2.0, True), (12.0, False)):
+        state = _pair(((0, 0), (length, lift), (length, 1), (0, 1)))
+        assert (pair_table(state)[4, 9][1] is not None) == admissible
+        assert (_scalar(state, 4, 9) is not None) == admissible
+
+
 def test_a_clockwise_or_folded_pair_is_left_to_the_scalar_code():
     square = ((0, 0), (1, 0), (1, 1), (0, 1))
     assert pair_table(_pair(square[::-1])) == {}

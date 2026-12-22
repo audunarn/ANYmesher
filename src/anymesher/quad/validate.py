@@ -160,7 +160,9 @@ class _ClearCells:
             passed = (found.sine > 1.0e-3) & (found.smallest - t3_minimum_angle > 360.0 * GUARD)
         area = 0.5 * area
         # Corners that all turn left by this much imply the tests for area and convexity.
-        clear = passed & found.sized
+        # Some NumPy builds divide and square the components in ``hypot``; the
+        # caller may have asked for an error where the scalar call underflows.
+        clear = passed & found.sized & found.quiet
         if not clear.any():
             return
         self.area.update(

@@ -195,26 +195,27 @@ def test_the_batch_does_not_use_the_callers_error_settings(monkeypatch):
 
 def _portable_hypot(x, y):
     """NumPy's own fallback, used by builds without a usable C ``hypot``."""
-    x, y = np.abs(np.float64(x)), np.abs(np.float64(y))
+    x, y = np.abs(x, dtype=np.float64), np.abs(y, dtype=np.float64)
     x, y = np.maximum(x, y), np.minimum(x, y)
-    if x == 0.0:
-        return x
-    ratio = y / x
+    ratio = np.divide(y, x, out=np.zeros(np.shape(x)), where=x != 0.0)
     return x * np.sqrt(1.0 + ratio * ratio)
 
 
 @pytest.mark.parametrize("lift", (0.0, 5e-324, 1e-320, 1e-200, 1e-99, 1e-17))
 def test_an_edge_that_can_underflow_in_hypot_is_left_to_the_scalar_code(monkeypatch, lift):
     """The caller may have asked NumPy to raise; some builds underflow for such edges."""
+    monkeypatch.setattr(np, "hypot", _portable_hypot)
     state = _strip([[(0, 0), (3, lift), (3, 3), (0, 3)]] * validate._FEWEST)
-    assert _decided(state) == (set(state.cells) if lift in (0.0, 1e-99, 1e-17) else set())
-    monkeypatch.setattr(validate.np, "hypot", _portable_hypot)
-    with np.errstate(all="raise"):
-        if lift in (5e-324, 1e-320, 1e-200):
-            with pytest.raises(FloatingPointError):
-                validate._lengths([state.position(node) for node in state.cell(0)])
-        else:
-            validate._lengths([state.position(node) for node in state.cell(0)])
+    safe = lift in (0.0, 1e-99, 1e-17)
+    assert _decided(state) == (set(state.cells) if safe else set())
+    for fewest in (validate._FEWEST, 10**9):
+        monkeypatch.setattr(validate, "_FEWEST", fewest)
+        with np.errstate(all="raise"):
+            if safe:
+                validate.validate_planar_quad_result(state)
+            else:
+                with pytest.raises(FloatingPointError, match="underflow"):
+                    validate.validate_planar_quad_result(state)
 
 
 def test_refusals_keep_the_order_of_the_cells():

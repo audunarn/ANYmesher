@@ -20,7 +20,8 @@ class Corners(NamedTuple):
     largest: np.ndarray
     shortest: np.ndarray  # edge lengths
     longest: np.ndarray
-    sized: np.ndarray  # lengths and their components are in the range that this module decides
+    sized: np.ndarray  # lengths within the range that this module decides
+    quiet: np.ndarray  # no edge component so small that ``np.hypot`` can underflow
 
 
 def corners(points: np.ndarray) -> Corners:
@@ -33,12 +34,10 @@ def corners(points: np.ndarray) -> Corners:
     cosine = -(before[..., 0] * after[..., 0] + before[..., 1] * after[..., 1]) / products
     angle = np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
     shortest, longest = lengths.min(axis=1), lengths.max(axis=1)
-    # Some NumPy builds divide and square the components in ``hypot``, which can
-    # underflow where the caller's scalar call would report it.
     size = np.abs(after)
-    level = ((size == 0.0) | (size > SHORTEST * longest[:, None, None])).all(axis=(1, 2))
+    quiet = ((size == 0.0) | (size > SHORTEST * longest[:, None, None])).all(axis=(1, 2))
     return Corners(sine.min(axis=1), angle.min(axis=1), angle.max(axis=1), shortest, longest,
-                   (shortest > SHORTEST) & (longest < LONGEST) & level)
+                   (shortest > SHORTEST) & (longest < LONGEST), quiet)
 
 
 def quad_margin(found: Corners, policy) -> np.ndarray:
