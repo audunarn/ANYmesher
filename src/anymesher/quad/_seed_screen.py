@@ -43,9 +43,19 @@ REJECT, KEEP, UNDECIDED = 0, 1, 2
 
 
 def _strict_arithmetic():
-    """Raise where scalar code could warn, raise or call back under the caller's settings."""
-    return np.errstate(divide="raise", over="raise", invalid="raise",
-                       under="ignore" if np.geterr()["under"] == "ignore" else "raise")
+    """Raise where scalar code could warn; only used under ``_plain_errors``."""
+    return np.errstate(divide="raise", over="raise", invalid="raise", under="ignore")
+
+
+def error_state():
+    return np.geterr(), np.geterrcall()
+
+
+def _plain_errors():
+    """Whether skipped scalar arithmetic could not have been noticed by the caller."""
+    settings = np.geterr()
+    return settings["under"] == "ignore" and all(
+        value in ("ignore", "warn") for value in settings.values())
 
 
 def _bound_face(domain):
@@ -63,7 +73,7 @@ def _source_state(domain):
     A staged topology transaction can replace a face without advancing the
     revision, so the (immutable) face and surface objects are compared too.
     """
-    errors = (np.geterr(), np.geterrcall())
+    errors = error_state()
     if type(domain) is PlanarQuadDomain:
         return errors  # an immutable frame: it never reads the source again
     face = _bound_face(domain)
@@ -99,7 +109,11 @@ def lift_rows(domain, uv):
     elif type(domain) is CylindricalQuadDomain:
         chart = domain.chart
         try:
-            surface = _bound_face(domain).surface
+            face = _bound_face(domain)
+            surface = face.surface
+            if (chart.support_view is None and face.parameterization is not None
+                    and face.parameterization is not surface):
+                return None  # lifts follow the parameterization, not the support
             with _strict_arithmetic():
                 parameters = uv / (chart.circumferential_length, chart.axial_length)
             valid = ((parameters >= 0.0) & (parameters <= 1.0)).all(axis=1)
@@ -119,6 +133,24 @@ def lift_rows(domain, uv):
     if not (extra < _LARGEST and (np.abs(uv) < _LARGEST).all() and (np.abs(xyz) < _LARGEST).all()):
         return None
     return xyz, valid, extra
+
+
+def bound_lift(domain):
+    """``domain.lift`` bit for bit, on the surface as it is now.
+
+    Only for a domain ``lift_rows`` accepted, so a cylinder chart evaluates
+    its support surface, which is immutable.
+    """
+    if type(domain) is PlanarQuadDomain:
+        return domain.lift
+    surface = _bound_face(domain).surface
+    lengths = domain.chart.circumferential_length, domain.chart.axial_length
+
+    def lift(point):
+        parameters = np.asarray([[float(point[0]), float(point[1])]], dtype=float) / lengths
+        return np.array(_evaluate_surface_many(surface, parameters)[0], dtype=float)
+
+    return lift
 
 
 def _cells(low, high, base, shape):
@@ -152,6 +184,8 @@ class SeedScreen:
         self.ready = False
         try:
             self.state = _source_state(domain)
+            if not _plain_errors():
+                return
             with _strict_arithmetic():
                 self._bind(domain, rings, size_field, field_scale)
         except Exception:  # speculative: the scalar code reports its own error
@@ -168,6 +202,7 @@ class SeedScreen:
             return
         xyz, _, extra = made
         cuts = np.cumsum([len(row) for row in rows])[:-1]
+        self.original_lift = bound_lift(domain)
         self.start = xyz
         self.end = np.concatenate([np.roll(ring, -1, axis=0) for ring in np.split(xyz, cuts)])
         self.scale = extra + float(np.abs(xyz).max())
@@ -190,15 +225,6 @@ class SeedScreen:
         """The floating-point settings the screen was bound under."""
         settings = self.state[0] if type(self.domain) is PlanarQuadDomain else self.state[0][0]
         return np.errstate(**settings)
-
-    def original_lift(self, point):
-        """``domain.lift`` bit for bit, on the surface as it was when bound."""
-        if type(self.domain) is PlanarQuadDomain:
-            return np.asarray(self.domain.lift(point), dtype=float)
-        chart = self.domain.chart
-        parameters = np.asarray([[float(point[0]), float(point[1])]], dtype=float) / (
-            chart.circumferential_length, chart.axial_length)
-        return np.array(_evaluate_surface_many(self.state[2], parameters)[0], dtype=float)
 
     def prepare(self, uv):
         """Rows ``(x, y, z, size, state)`` for candidates, or ``None``."""
@@ -322,6 +348,8 @@ class SeedScreen:
 
 def screen_audit(domain, uv, triangles, target_size, aspect):
     """``(positions, suspect rows, distance band)`` for the reseed audit, or ``None``."""
+    if not _plain_errors():
+        return None
     try:
         with _strict_arithmetic():
             made = lift_rows(domain, uv)

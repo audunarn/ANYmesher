@@ -284,7 +284,7 @@ def test_original_positions_match_scalar_lifts_bit_for_bit():
         made = screen.SeedScreen(domain, (outer, *holes), size, field, 1.0, 0.28)
         assert made.ready
         for point in outer:
-            assert made.original_lift(point).tobytes() == np.asarray(domain.lift(point)).tobytes()
+            assert np.asarray(made.original_lift(point)).tobytes() == np.asarray(domain.lift(point)).tobytes()
 
 
 @pytest.mark.parametrize("restore", (False, True))
@@ -322,21 +322,77 @@ def test_a_staged_face_edit_during_a_poll_is_seen_like_the_scalar_code(monkeypat
     assert _scalar(monkeypatch, call) == changed
 
 
-def test_error_settings_changed_by_a_poll_apply_to_the_next_points():
-    from anymesher.refinement import SizeField
-    geometry = GeometryModel()
-    corners = ((0, 0), (9, 1), (11, 7), (4, 8), (-1, 5))
-    face = geometry.add_face(geometry.add_polyline(geometry.add_points(tuple(
-        (x, y, 1.0e-200) for x, y in corners)), close=True), surface=None)
+def test_a_parameterization_present_when_binding_is_not_screened(monkeypatch):
+    from dataclasses import replace
+    geometry, face, (domain, outer, holes, size, field, *_) = _seed_domain(_cylinder)
+    original = geometry.faces[face]
+    staged = replace(original, parameterization=Cylinder(
+        (0, 0, -3), (0, 0, 1), (1, 0, 0), 2.0, 20, start_angle=-1, sweep_angle=4))
+    plain = seed._adaptive_interior_points(domain, outer, holes, size, field, None).tobytes()
+
+    def call():
+        polls = []
+
+        def poll(label):
+            polls.append(label)
+            if "fine" in label:
+                geometry._faces[face] = original
+
+        geometry._faces[face] = staged
+        try:
+            return seed._adaptive_interior_points(
+                domain, outer, holes, size, field, poll).tobytes(), tuple(polls)
+        finally:
+            geometry._faces[face] = original
+
+    made = call()
+    assert made[0] != plain
+    assert _scalar(monkeypatch, call) == made
+
+
+def _tilted():
+    """Normal coordinates whose products underflow in the scalar distances."""
     from anymesher.quad.domain import PlanarQuadDomain
-    domain = PlanarQuadDomain.from_geometry(geometry, face)
-    field = SizeField(geometry, 0.5, (refine_at((5, 4, 0), 0.25, 0.3, growth=1.1),))
+    e = 2.0 ** -570
+    geometry = GeometryModel()
+    face = geometry.add_face(geometry.add_polyline(geometry.add_points(tuple(
+        (e * (u + v), v + e * u, u) for u, v in ((0, 0), (8, 0), (11, 7), (4, 8), (-1, 5)))),
+        close=True), surface=None)
+    return PlanarQuadDomain.from_geometry(geometry, face)
 
-    def poll(label):
-        np.seterr(under="raise")
 
-    with np.errstate(under="ignore"), pytest.raises(FloatingPointError):
-        seed._adaptive_interior_points(domain, domain.outer_chart, (), 0.5, field, poll)
+@pytest.mark.parametrize("initial, at", (("raise", 0), ("ignore", 1), ("ignore", 3)))
+def test_error_settings_reach_the_scalar_code(monkeypatch, initial, at):
+    """Set before the call, or by the ``at``-th poll and restored by the next one."""
+    from types import SimpleNamespace
+    domain = _tilted()
+
+    def outcome(function):
+        polls = []
+
+        def poll(label):
+            polls.append(label)
+            np.seterr(under="raise" if initial == "raise" or len(polls) == at else "ignore")
+
+        with np.errstate(under=initial):
+            try:
+                made = function(poll).tobytes()
+            except FloatingPointError:
+                made = "refused"
+        return made, tuple(polls)
+
+    points = np.asarray([(i, j) for j in range(24) for i in range(24)], dtype=float) / 8 + (1, 1)
+    cells = np.asarray([(24*j + i, 24*j + i + 1, 24*j + i + 24)
+                        for j in range(23) for i in range(23)])
+    for call in (
+        lambda: outcome(lambda poll: seed._adaptive_interior_points(
+            domain, domain.outer_chart, (), 1.0, None, poll)),
+        lambda: outcome(lambda poll: seed._targeted_reseed(
+            domain, SimpleNamespace(points=points, triangles=cells), 1.0, None, poll)),
+    ):
+        made = call()
+        assert made[0] == "refused"
+        assert _scalar(monkeypatch, call) == made
 
 
 def test_polls_once_before_every_grid_row():
