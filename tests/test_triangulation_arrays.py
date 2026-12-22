@@ -285,22 +285,31 @@ def test_finished_cells_match_the_scalar_scan():
     assert kept == 2
 
 
-def test_rows_edited_by_a_callback_are_read_after_the_poll():
+class _Rows(np.ndarray):
+    """An array type the batches must not mistake for a plain one."""
+
+
+@pytest.mark.parametrize("kind", (np.ndarray, _Rows))
+@pytest.mark.parametrize("shrink", (False, True))
+def test_rows_edited_by_a_callback_are_read_after_the_poll(kind, shrink):
     base = np.array([(x, y) for x in range(10) for y in range(10)], dtype=float)
     prepared = _prepare_pslg(base, [0, 90, 99, 9], (), (), None)
     cells = _bowyer_watson(base)
 
     def edited(function, at):
-        points, polls = base.copy(), []
+        points, polls = np.ndarray.__new__(kind, base.shape), []
+        points[...] = base
 
         def check(label):
             polls.append(label)
-            if len(polls) == at:
+            if len(polls) == at and shrink:
+                points.resize((40, 2), refcheck=False)
+            elif len(polls) == at:
                 points[44] = (30.0, 4.0)
 
         try:
             made = function(points, check)
-        except MeshError as error:
+        except (MeshError, IndexError) as error:
             made = str(error)
         return made.tolist() if isinstance(made, np.ndarray) else made, polls
 

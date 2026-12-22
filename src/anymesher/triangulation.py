@@ -1093,10 +1093,11 @@ def _certified_signs(first: np.ndarray, second: np.ndarray, third: np.ndarray) -
 def _may_change(points: np.ndarray, cancellation_check: Callable[[str], None] | None) -> bool:
     """Whether a callback could edit the rows between two decisions.
 
-    A prepared PSLG is read-only.  For a writable array each decision is made
-    from the live rows after its own poll, as the scalar code does.
+    A prepared PSLG is read-only.  For any other input each decision is made
+    from the caller's own object after its own poll, as the scalar code does:
+    a callback may edit it or change its shape.
     """
-    return cancellation_check is not None and points.flags.writeable
+    return cancellation_check is not None and (type(points) is not np.ndarray or points.flags.writeable)
 
 
 def _cell_signs(points: np.ndarray, cells: np.ndarray,
@@ -1104,6 +1105,7 @@ def _cell_signs(points: np.ndarray, cells: np.ndarray,
     """Certified orientation of each cell; 0 leaves the decision to ``orient2d``."""
     if _may_change(points, cancellation_check):
         return np.zeros(len(cells), dtype=np.int64)
+    points = np.asarray(points, dtype=float)
     return _certified_signs(*(points[cells[:, side]] for side in range(3)))
 
 
@@ -1176,12 +1178,13 @@ def _convex_hull(points: np.ndarray, *, retain_collinear: bool = False,
     arithmetic overflows, rational fallback arithmetic supplies the screening
     decision and the fraction; the orientation predicate is never approximated.
     """
-    points = np.asarray(points, dtype=float)
-    order = np.lexsort((points[:, 1], points[:, 0])).tolist()  # stable: ties by row
+    rows = np.asarray(points, dtype=float)
+    order = np.lexsort((rows[:, 1], rows[:, 0])).tolist()  # stable: ties by row
+    del rows
     if _may_change(points, cancellation_check):
         vertices = _hull_chains(points, order, cancellation_check)
     else:
-        vertices = _hull_chains(points, _hull_candidates(points, order))
+        vertices = _hull_chains(points, _hull_candidates(np.asarray(points, dtype=float), order))
         if cancellation_check is not None:
             for _ in range(2 * len(points)):  # one poll per row and chain
                 cancellation_check("python triangulation convex hull")
@@ -1231,7 +1234,6 @@ def _complete_hull_seed(points: np.ndarray, triangles: Sequence[tuple[int, int, 
     hull = _convex_hull(points, retain_collinear=True, cancellation_check=cancellation_check)
     if not triangles or len(set(hull)) != len(hull):
         return False
-    points = np.asarray(points, dtype=float)
     cells = np.asarray(triangles, dtype=np.int64)
     edges = EdgeRows(cells, len(points))
     sharing = edges.stop - edges.start
@@ -1751,7 +1753,6 @@ def _finish_triangles(
     if raw.ndim != 2 or raw.shape[1] != 3:
         raise MeshError("triangulation must contain three-node triangles")
     count = len(points)
-    points = np.asarray(points, dtype=float)
     valid = ((raw >= 0) & (raw < count)).all(axis=1) & (
         (raw[:, 0] != raw[:, 1]) & (raw[:, 1] != raw[:, 2]) & (raw[:, 2] != raw[:, 0]))
     signs = np.zeros(len(raw), dtype=np.int64)
@@ -1762,9 +1763,10 @@ def _finish_triangles(
         if cancellation_check is not None:
             cancellation_check("python triangulation domain cells")
         if row in unsettled:
-            if not valid[row]:
+            if not valid[row] or raw[row].max() >= len(points):
                 raise MeshError("triangulation contains invalid connectivity")
-            determinant = orient2d(*points[raw[row]])
+            a, b, c = raw[row].tolist()
+            determinant = orient2d(points[a], points[b], points[c])
             if determinant == 0.0:
                 raise MeshError("triangulation contains a zero-area triangle")
             signs[row] = 1 if determinant > 0.0 else -1
