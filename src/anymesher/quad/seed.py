@@ -511,15 +511,15 @@ def _adaptive_interior_points(
     boundary_clearance = 0.45 if isinstance(domain, PlanarQuadDomain) else 0.28
     screen = SeedScreen(domain, rings, target_size, size_field, field_scale, boundary_clearance)
 
-    def lifted_boundary():
+    def lifted_boundary(lift):
         return [
-            (np.asarray(domain.lift(a), dtype=float),
-             np.asarray(domain.lift(ring[(i + 1) % len(ring)]), dtype=float))
+            (np.asarray(lift(a), dtype=float),
+             np.asarray(lift(ring[(i + 1) % len(ring)]), dtype=float))
             for ring in rings for i, a in enumerate(ring)
         ]
 
     # The screen lifted the same stations; its scalar replay lifts them on demand.
-    boundary = [] if screen.ready and (len(outer) != 4 or holes) else lifted_boundary()
+    boundary = [] if screen.ready and (len(outer) != 4 or holes) else lifted_boundary(domain.lift)
     # A small four-station patch needs no interior seed. Adding its centre
     # turns one admissible quadrilateral into a four-triangle star that the
     # front cannot collapse without removing that otherwise unused node.
@@ -594,15 +594,21 @@ def _adaptive_interior_points(
     made: list[tuple[float, float]] = []
 
     def replay(point: tuple[float, float], *, coarse: bool) -> bool:
-        """The original predicate, on the original state of every kept point."""
-        if not boundary:
-            boundary.extend(lifted_boundary())
-            index_boundary()
-        for kept in made[len(accepted_uv):]:
-            xyz = np.asarray(domain.lift(kept), dtype=float)
-            accepted_grid.insert(len(accepted_xyz), xyz, xyz)
-            accepted_uv.append(kept)
-            accepted_xyz.append((xyz, local_size(xyz)))
+        """The original predicate, on the original state of every kept point.
+
+        Earlier points and stations keep the positions they had when they were
+        decided, even if a poll has changed the source since.
+        """
+        if not boundary or len(accepted_uv) < len(made):
+            with screen.errors():
+                if not boundary:
+                    boundary.extend(lifted_boundary(screen.original_lift))
+                    index_boundary()
+                for kept in made[len(accepted_uv):]:
+                    xyz = screen.original_lift(kept)
+                    accepted_grid.insert(len(accepted_xyz), xyz, xyz)
+                    accepted_uv.append(kept)
+                    accepted_xyz.append((xyz, local_size(xyz)))
         offer(point, coarse=coarse)
         return len(accepted_uv) > len(made)
 
@@ -617,13 +623,13 @@ def _adaptive_interior_points(
             if cancellation_check is not None:
                 cancellation_check(label)
             first, last = stops[start], stops[min(start + width, len(points))]
+            if first < last and screened is not None and not screen.unchanged():
+                screened, screen.ready = None, False
             if screened is None:
                 for point in rows[first:last]:
                     if replay(point, coarse=coarse):
                         made.append(point)
                 continue
-            if first < last:
-                screen.current()
             for index in range(first, last):
                 verdict = screen.decide(screened[index], coarse=coarse)
                 if verdict == UNDECIDED:

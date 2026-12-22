@@ -265,6 +265,87 @@ def test_stale_source_is_refused_after_a_poll(monkeypatch):
     assert len(polls) == 5
 
 
+def _seed_domain(make):
+    """A public mesh run's own domain, boundary and size for its seed call."""
+    geometry, face = make()
+    seen = []
+    original = seed._adaptive_interior_points
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(seed, "_adaptive_interior_points",
+                      lambda *args, **kwargs: (seen.append(args), original(*args, **kwargs))[1])
+        generate_hybrid_mesh_result(geometry, target_size=0.3, face_ids=(face,),
+                                    quad_options=QuadMeshingOptions(), layout_policy="adaptive")
+    return geometry, face, seen[0]
+
+
+def test_original_positions_match_scalar_lifts_bit_for_bit():
+    for make in (_planar, _cylinder):
+        _, _, (domain, outer, holes, size, field, *_) = _seed_domain(make)
+        made = screen.SeedScreen(domain, (outer, *holes), size, field, 1.0, 0.28)
+        assert made.ready
+        for point in outer:
+            assert made.original_lift(point).tobytes() == np.asarray(domain.lift(point)).tobytes()
+
+
+@pytest.mark.parametrize("restore", (False, True))
+@pytest.mark.parametrize("stage", ("adaptive-coarse-seed", "adaptive-fine-seed"))
+def test_a_staged_face_edit_during_a_poll_is_seen_like_the_scalar_code(monkeypatch, stage, restore):
+    """The support is replaced without advancing the revision, as a transaction stages it."""
+    from dataclasses import replace
+    geometry, face, (domain, outer, holes, size, field, *_) = _seed_domain(_cylinder)
+    original = geometry.faces[face]
+    assert original.surface.height == 10
+    staged = replace(original, surface=Cylinder(
+        (0, 0, -2), (0, 0, 1), (1, 0, 0), 2.0, 20, start_angle=-0.1, sweep_angle=2.2))
+
+    def call():
+        polls = []
+
+        def poll(label):
+            polls.append(label)
+            here = sum(stage in item for item in polls)
+            if here == 3:
+                geometry._faces[face] = staged
+            elif restore and here == 12:
+                geometry._faces[face] = original
+
+        try:
+            made = seed._adaptive_interior_points(domain, outer, holes, size, field, poll)
+        finally:
+            geometry._faces[face] = original
+        return made.tobytes(), tuple(polls)
+
+    plain = seed._adaptive_interior_points(domain, outer, holes, size, field, None).tobytes()
+    changed = call()
+    if not (restore and "fine" in stage):  # there, too few fine points are kept to differ
+        assert changed[0] != plain  # the edit matters, so a missed one cannot pass
+    assert _scalar(monkeypatch, call) == changed
+
+
+def test_error_settings_changed_by_a_poll_apply_to_the_next_points():
+    from anymesher.refinement import SizeField
+    geometry = GeometryModel()
+    corners = ((0, 0), (9, 1), (11, 7), (4, 8), (-1, 5))
+    face = geometry.add_face(geometry.add_polyline(geometry.add_points(tuple(
+        (x, y, 1.0e-200) for x, y in corners)), close=True), surface=None)
+    from anymesher.quad.domain import PlanarQuadDomain
+    domain = PlanarQuadDomain.from_geometry(geometry, face)
+    field = SizeField(geometry, 0.5, (refine_at((5, 4, 0), 0.25, 0.3, growth=1.1),))
+
+    def poll(label):
+        np.seterr(under="raise")
+
+    with np.errstate(under="ignore"), pytest.raises(FloatingPointError):
+        seed._adaptive_interior_points(domain, domain.outer_chart, (), 0.5, field, poll)
+
+
+def test_polls_once_before_every_grid_row():
+    _, domain = _square(4.0, 3.0)
+    outer = ((0, 0), (2, 0), (4, 0), (4, 3), (0, 3))
+    _, _, polls = _direct(domain, outer, 1.0)
+    assert polls == (("quad-first:adaptive-coarse-seed",) * 3 + ("quad-first:adaptive-fine-seed",) * 6)
+
+
 def test_suspect_triangles_never_miss_a_poor_one():
     rng = np.random.default_rng(7)
     xyz = rng.normal(size=(900, 3)) * (1.0, 1.0, 1.0e-3) + 1.0e3
