@@ -287,6 +287,8 @@ class QuadMeshState:
                 raise MeshError(f"protected edge {k} is not resident")
             self._prot_edges.add(k)
 
+        # Owned by ``_pair_table``: facts about pairs of resident T3 cells.
+        self._pair_table: Any = None
         self._is_cancelled = is_cancelled
         self._generation = 0
         self._next_node_id = (max(pos) + 1) if pos else 0
@@ -679,6 +681,15 @@ class QuadMeshState:
         self._prot_nodes.update(delta.add_prot_nodes)
         self._prot_edges.difference_update(delta.remove_prot_edges)
         self._prot_edges.update(delta.add_prot_edges)
+        # New ids are unknown to the pair table and removed cells are never
+        # looked up, so only moved nodes and reused ids (which can also move a node)
+        # make it stale.
+        if self._pair_table is not None and (
+            delta.move_nodes
+            or any(node < self._next_node_id for node in delta.add_nodes)
+            or any(cell < self._next_cell_id for cell in delta.add_cells)
+        ):
+            self._pair_table = None
         if delta.add_nodes:
             self._next_node_id = max(self._next_node_id, max(delta.add_nodes) + 1)
         if delta.add_cells:

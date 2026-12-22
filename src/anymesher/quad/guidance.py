@@ -63,6 +63,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from ..errors import MeshError
+from ._pair_table import PairTable, starting_at
 from .front import (
     FrontNoCandidate,
     FrontRejected,
@@ -464,6 +465,7 @@ def front_step_guided(
     report: CrossFieldReport,
     min_confidence: float = 0.0,
     options: QuadMeshingOptions | Mapping[str, Any] | None = None,
+    pairs: PairTable | None = None,
 ) -> tuple[int, tuple[int, int, int, int]]:
     """Advance the front at ``edge`` ranking admissible candidates by cross-field.
 
@@ -476,6 +478,9 @@ def front_step_guided(
       every candidate rejected (same rules as unguided).
     * :class:`LowConfidenceError` — the source's front-edge endpoint confidence
       (or any kept candidate endpoint) falls below ``min_confidence``.
+
+    ``pairs`` is the current :func:`~._pair_table.pair_table` of ``state``; the
+    pairs it decides skip :func:`classify`.
     """
     if options is not None and not isinstance(options, (QuadMeshingOptions, Mapping)):
         raise MeshError("options must be None, QuadMeshingOptions or a mapping")
@@ -507,11 +512,20 @@ def front_step_guided(
     candidates: list[tuple[int, tuple[int, int, int, int]]] = []
     last_reject: str | None = None
     for partner in partners:
-        try:
-            body = classify(state, fe, source, partner)
-        except FrontRejected as exc:
-            last_reject = str(exc)
-            continue
+        decided = None if pairs is None else pairs.get(
+            (source, partner) if source < partner else (partner, source))
+        if decided is not None:
+            shared, quad = decided
+            if quad is None or state.is_protected_edge(shared):
+                last_reject = "the pair does not form an admissible quad"
+                continue
+            body = starting_at(quad, fe[0])
+        else:
+            try:
+                body = classify(state, fe, source, partner)
+            except FrontRejected as exc:
+                last_reject = str(exc)
+                continue
         # Confidence gate on candidate endpoints.
         ok = True
         for n in body:

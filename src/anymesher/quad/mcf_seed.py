@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from ._pair_table import pair_table, starting_at
 from .count_mcf import CountInfeasible, SolveReport
 from .count_model import CountInstance
 from .front import FrontRejected, body_edges, make_quad
@@ -134,6 +135,7 @@ def _pair_graph(state: QuadMeshState, check=None):
         for edge in body_edges(state.cell(cid)):
             edge_to_t3[edge].append(cid)
 
+    known = pair_table(state)
     adjacency: dict[int, set[int]] = defaultdict(set)
     pair_data: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, ...]]] = {}
     for index, (_edge, incident) in enumerate(sorted(edge_to_t3.items())):
@@ -142,10 +144,17 @@ def _pair_graph(state: QuadMeshState, check=None):
         if len(incident) != 2:
             continue
         a, b = sorted(incident)
-        paired = _pair_quad(state, a, b)
-        if paired is None:
-            continue
-        shared, quad = paired
+        decided = known.get((a, b))
+        if decided is None:
+            paired = _pair_quad(state, a, b)
+            if paired is None:
+                continue
+            shared, quad = paired
+        else:
+            shared, quad = decided
+            if quad is None or state.is_protected_edge(shared):
+                continue
+            quad = starting_at(quad, min(quad))
         adjacency[a].add(b)
         adjacency[b].add(a)
         pair_data[(a, b)] = (shared, quad)
