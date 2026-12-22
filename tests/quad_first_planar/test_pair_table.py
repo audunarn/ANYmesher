@@ -5,6 +5,7 @@ import math
 import random
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import anymesher.quad._pair_table as table_module
@@ -121,7 +122,8 @@ def test_pairs_at_a_limit_are_left_to_the_scalar_code(shape, limit, inside):
 @pytest.mark.parametrize("scale", (1e-160, 1e-101, 1e101, 1e160))
 def test_extreme_lengths_are_left_to_the_scalar_code(scale):
     square = ((0, 0), (scale, 0), (scale, scale), (0, scale))
-    assert pair_table(_pair(square)) == {}
+    with np.errstate(all="raise"):  # set by the caller; the scalar code never reads it
+        assert pair_table(_pair(square)) == {}
 
 
 def test_a_clockwise_or_folded_pair_is_left_to_the_scalar_code():
@@ -215,28 +217,51 @@ def test_only_commits_that_can_change_a_known_pair_drop_the_table():
     assert state._pair_table is None
 
 
-def _front(monkeypatch, state):
+def _front(monkeypatch, state, check=None):
     monkeypatch.setattr(driver, "PlanarQuadSeed", SimpleNamespace)
-    result = driver.run_planar_quad_driver(SimpleNamespace(state=state), QuadMeshingOptions())
+    result = driver.run_planar_quad_driver(SimpleNamespace(state=state), QuadMeshingOptions(cancellation_interval=4),
+                                           cancellation_check=check)
     return result.report, state.snapshot()
 
 
 @pytest.mark.parametrize("seed", range(4))
 def test_graph_and_front_match_the_scalar_code(monkeypatch, seed):
     def run():
-        state = _grid(9, seed, 0.3)
-        adjacency, pairs = mcf_seed._pair_graph(state)
+        state, polls = _grid(9, seed, 0.3), []
+        adjacency, pairs = mcf_seed._pair_graph(state, polls.append)
         return ({key: sorted(value) for key, value in adjacency.items()}, list(adjacency),
-                list(pairs.items()), *_front(monkeypatch, state))
+                list(pairs.items()), *_front(monkeypatch, state, polls.append), polls)
 
     calls = _counting(monkeypatch)
-    batched, used = run(), len(calls)
+    with np.errstate(all="raise"):  # the caller's choice must not reach the batch
+        batched = run()
+    used = len(calls)
+    assert batched[-1].count("quad-first:driver-iteration") > 2
     calls.clear()
     with monkeypatch.context() as patch:
         for module in (mcf_seed, driver):
             patch.setattr(module, "pair_table", lambda state: {})
         assert run() == batched
     assert used * 4 < len(calls)
+
+
+@pytest.mark.parametrize("position", ((2.0, 0.9), (1.2, 0.1)))
+def test_the_graph_reads_the_live_table(position):
+    """A node moved from a cancellation poll is judged where it is now."""
+    state = _pair(((0, 0), (1, 0), (1, 1), (0, 1)))
+    polls = []
+
+    def move(label):
+        polls.append(label)
+        if label == "quad-first:pair-graph":
+            with state.transaction() as tx:
+                tx.move_node(1, position)
+                tx.commit()
+
+    paired = mcf_seed.pair_complete_seed(state, move)
+    scalar = mcf_seed._pair_quad(_pair(((0, 0), position, (1, 1), (0, 1))), 4, 9)
+    assert paired == (scalar is not None) == (position == (1.2, 0.1))
+    assert polls[0] == "quad-first:pair-graph" and (len(polls) > 1) == bool(paired)
 
 
 def test_the_front_reads_the_live_table(monkeypatch):
