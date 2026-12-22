@@ -10,7 +10,7 @@ from typing import Any, Callable
 from .patch_energy import PatchSpec, energy, is_valid_patch, ObjectiveRegression
 from .quad_tinyad_worker import WorkerNotFoundQ5, find_worker, solve_q5_patch
 from .state import QuadMeshState
-from .validate import validate_planar_quad_result
+from .validate import PlanarMoveCheck
 from ..errors import MeshError
 
 _BUDGET_CAP = 8
@@ -155,8 +155,12 @@ def _optimize_quad_state_q5(
     timeout: float = 30.0,
     t3_minimum_angle: float = 15.0,
     t3_angle_action: str = "error",
+    move_check: PlanarMoveCheck | None = None,
 ) -> QuadOptimizerReport:
     """Optimize a bounded set of real Q4 interior nodes in-place."""
+    if move_check is None:
+        move_check = PlanarMoveCheck(state, t3_minimum_angle=t3_minimum_angle,
+                                     t3_angle_action=t3_angle_action)
     h = float(target_size)
     if not math.isfinite(h) or h <= 0.0:
         raise ValueError("target_size must be positive and finite")
@@ -166,25 +170,33 @@ def _optimize_quad_state_q5(
 
     candidates: list[tuple[float, int]] = []
     eligible_count = 0
+    worker: Path | None = None
+    unavailable = False
     for node in sorted(state.nodes):
         if not _eligible(state, node):
             continue
         eligible_count += 1
+        if unavailable:
+            continue  # only the count is still reported
         local_h = _local_h(state, node, h, size_field, domain)
         spec = _patch_spec(state, node, local_h)
         e0 = _patch_energy(spec)
         if math.isfinite(e0) and e0 > _ENERGY_EPS:
             candidates.append((e0, node))
+            if worker is None:
+                try:
+                    if os.environ.get("ANYMESH_Q5_DISABLE_WORKER") == "1":
+                        unavailable = True
+                    else:
+                        worker = _resolve_worker(worker_exe, worker_root)
+                except WorkerNotFoundQ5:
+                    unavailable = True
     candidates.sort(key=lambda item: (-item[0], item[1]))
     if eligible_count == 0:
         return _report("NO_ELIGIBLE", eligible=0, budget=budget)
     if not candidates:
         return _report("NOIMPROVE", eligible=eligible_count, budget=budget)
-    if os.environ.get("ANYMESH_Q5_DISABLE_WORKER") == "1":
-        return _report("UNAVAILABLE_SKIPPED", eligible=eligible_count, budget=budget)
-    try:
-        worker = _resolve_worker(worker_exe, worker_root)
-    except WorkerNotFoundQ5:
+    if unavailable:
         return _report("UNAVAILABLE_SKIPPED", eligible=eligible_count, budget=budget)
 
     attempts = applied = calls = 0
@@ -229,10 +241,7 @@ def _optimize_quad_state_q5(
             tx.rollback()
             continue
         try:
-            validate_planar_quad_result(
-                candidate, t3_minimum_angle=t3_minimum_angle,
-                t3_angle_action=t3_angle_action,
-            )
+            move_check(candidate)
         except MeshError:
             # The two-diagonal worker guard permits some concave Q4s. The
             # public quad route requires every four consecutive orientants
@@ -242,6 +251,7 @@ def _optimize_quad_state_q5(
             continue
         _cancel(cancellation_check, "quad-first:q5-commit")
         tx.commit()
+        move_check.committed()
         applied += 1
         moved.append(node)
         max_disp = max(max_disp, math.hypot(new_pos[0] - old_pos[0], new_pos[1] - old_pos[1]))
@@ -274,17 +284,20 @@ def optimize_quad_state(
     The caller may subsequently promote that stage to quadratic order; this
     flag describes the state being optimized, not the requested final order.
     """
+    move_check = PlanarMoveCheck(state, t3_minimum_angle=t3_minimum_angle,
+                                 t3_angle_action=t3_angle_action)
     report = _optimize_quad_state_q5(state, target_size=target_size,
         max_local_optimizations=max_local_optimizations, worker_exe=worker_exe,
         worker_root=worker_root, cancellation_check=cancellation_check,
         size_field=size_field, domain=domain, timeout=timeout,
-        t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action)
+        t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action,
+        move_check=move_check)
     if (linear_transition_quality and report.status != "UNAVAILABLE_SKIPPED"
             and os.environ.get("ANYMESH_Q5_DISABLE_WORKER") != "1"):
         from .transition_smoothing import smooth_planar_transitions
         transition = smooth_planar_transitions(state, domain,
             budget=max_local_optimizations, cancellation_check=cancellation_check,
-            skew_junction=skew_junction,
+            skew_junction=skew_junction, move_check=move_check,
             t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action)
         original_positions = transition.pop("_original_positions", ())
         report = replace(report, transition_quality=transition,

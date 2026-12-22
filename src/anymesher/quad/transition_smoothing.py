@@ -194,7 +194,7 @@ def adjudicate_assembled_transition(mesh, original_positions, cancellation_check
 
 def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
                               t3_minimum_angle=15., t3_angle_action="error",
-                              recovery_policy=None, skew_junction=False):
+                              recovery_policy=None, skew_junction=False, move_check=None):
     """Only reduce existing common-policy excess; never create a new violation.
 
     Search lengths are geometric fractions of the shortest incident edge.
@@ -403,8 +403,11 @@ def smooth_planar_transitions(state, domain, *, budget, cancellation_check=None,
     for node in sorted(moved):
         tx.move_node(node, positions[node])
     try:
-        validate_planar_quad_result(tx.view, t3_minimum_angle=t3_minimum_angle,
-                                   t3_angle_action=t3_angle_action)
+        if move_check is None:
+            validate_planar_quad_result(tx.view, t3_minimum_angle=t3_minimum_angle,
+                                       t3_angle_action=t3_angle_action)
+        else:
+            move_check(tx.view)
     except MeshError:
         tx.rollback()
         report["status"] = "REJECTED_VALIDATION"

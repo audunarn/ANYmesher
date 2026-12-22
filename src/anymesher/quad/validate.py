@@ -13,6 +13,7 @@ from .quality_gate import (RELATIVE_EPS, QUAD_FIRST_T3_MIN_ANGLE, corner_metrics
                            policy_record, quad_metrics_violation, triangle_metrics_violation,
                            validate_triangle_angle_rule)
 from .seed import PlanarQuadSeed
+from .state import QuadMeshState, View
 
 __all__ = ["QuadQualityRejected", "QuadValidationReport", "validate_planar_quad_result"]
 
@@ -119,6 +120,57 @@ def _strict_ccw_quad(points: Sequence[Tuple[float, float]]) -> bool:
         > RELATIVE_EPS * lengths[i] * lengths[(i + 1) % 4]
         for i in range(4)
     )
+
+
+class _CellSubset:
+    """The part of a candidate that a coordinate-only edit can invalidate."""
+
+    def __init__(self, view: View, cells: Sequence[int]) -> None:
+        self.cells = cells
+        self.nodes = sorted({node for cell in cells for node in view.cell(cell)})
+        self.position, self.cell, self.cell_kind = view.position, view.cell, view.cell_kind
+
+
+class PlanarMoveCheck:
+    """Pass or fail of the full validation for successive candidates of one state.
+
+    Every per-cell test reads only that cell's corners, and moving nodes leaves
+    connectivity alone.  Once the resident mesh is known to pass, a candidate
+    that only moves nodes can therefore fail only at the cells around them.
+    Anything else gets the full validation.  Report values are not provided,
+    and the first refusal may name another cell than the full validation would.
+    """
+
+    def __init__(self, state: Any, *, t3_minimum_angle: float, t3_angle_action: str) -> None:
+        self._state = state
+        self._rule = dict(t3_minimum_angle=t3_minimum_angle, t3_angle_action=t3_angle_action)
+        self._passed: int | None = None  # generation at which the resident mesh passed
+        self._checked: int | None = None  # generation under the last passing candidate
+
+    def __call__(self, view: View) -> None:
+        """Raise as the full validation does unless the candidate is valid."""
+        state = self._state
+        self._checked = None
+        candidate: Any = view
+        if type(state) is QuadMeshState and type(view) is View and view.base is state:
+            delta = view.delta
+            if self._passed == state.generation and not (
+                delta.add_nodes or delta.remove_nodes or delta.add_cells or delta.remove_cells
+            ):
+                cells = sorted({cell for node in delta.move_nodes for cell in state.cells_at(node)})
+                candidate = _CellSubset(view, cells) if cells else None
+            if candidate is not None:
+                validate_planar_quad_result(candidate, **self._rule)
+            self._checked = state.generation
+        else:
+            validate_planar_quad_result(candidate, **self._rule)
+
+    def committed(self) -> None:
+        """Record that the candidate which just passed is now the resident mesh."""
+        generation = self._state.generation
+        known = self._checked is not None and generation == self._checked + 1
+        self._passed = generation if known else None
+        self._checked = None
 
 
 def validate_planar_quad_result(
