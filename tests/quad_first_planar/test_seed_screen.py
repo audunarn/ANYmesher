@@ -361,22 +361,16 @@ def _tilted():
     return PlanarQuadDomain.from_geometry(geometry, face)
 
 
-@pytest.mark.parametrize("initial, at", (("raise", 0), ("ignore", 1), ("ignore", 3)))
-def test_error_settings_reach_the_scalar_code(monkeypatch, initial, at):
-    """Set before the call, or by the ``at``-th poll and restored by the next one."""
+def test_error_settings_made_before_the_call_reach_the_scalar_code(monkeypatch):
     from types import SimpleNamespace
     domain = _tilted()
 
     def outcome(function):
         polls = []
 
-        def poll(label):
-            polls.append(label)
-            np.seterr(under="raise" if initial == "raise" or len(polls) == at else "ignore")
-
-        with np.errstate(under=initial):
+        with np.errstate(under="raise"):
             try:
-                made = function(poll).tobytes()
+                made = function(polls.append).tobytes()
             except FloatingPointError:
                 made = "refused"
         return made, tuple(polls)

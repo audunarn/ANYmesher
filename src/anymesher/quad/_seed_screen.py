@@ -16,7 +16,8 @@ the one to report an error, after its own cancellation polls.
 Scope of the guarantee (owner decision, 2026-12-22): identical points, order,
 refusals and cancellation polls for well-formed inputs as the public mesher
 builds them, including cancellation, source geometry changed by a callback,
-extreme magnitudes and NaN.  Not covered: subnormal coordinates with underflow
+extreme magnitudes, NaN and NumPy error settings made before the call.  Not
+covered: NumPy error settings or handlers changed during the call, subnormal coordinates with underflow
 set to raise, size fields changed during the call or with replaced internals,
 overridden geometry methods, malformed point, triangle or ring rows, and
 non-numeric sizes.
@@ -47,10 +48,6 @@ def _strict_arithmetic():
     return np.errstate(divide="raise", over="raise", invalid="raise", under="ignore")
 
 
-def error_state():
-    return np.geterr(), np.geterrcall()
-
-
 def _plain_errors():
     """Whether skipped scalar arithmetic could not have been noticed by the caller."""
     settings = np.geterr()
@@ -73,20 +70,10 @@ def _source_state(domain):
     A staged topology transaction can replace a face without advancing the
     revision, so the (immutable) face and surface objects are compared too.
     """
-    errors = error_state()
     if type(domain) is PlanarQuadDomain:
-        return errors  # an immutable frame: it never reads the source again
+        return ()  # an immutable frame: it never reads the source again
     face = _bound_face(domain)
-    return errors, face, face.surface, face.parameterization
-
-
-def _same_state(first, second):
-    if type(first) is not type(second) or len(first) != len(second):
-        return False
-    if len(first) == 2:
-        return first[0] == second[0] and first[1] is second[1]
-    return _same_state(first[0], second[0]) and all(
-        a is b for a, b in zip(first[1:], second[1:]))
+    return face, face.surface, face.parameterization
 
 
 def lift_rows(domain, uv):
@@ -217,14 +204,9 @@ class SeedScreen:
     def unchanged(self):
         """Whether the source is still the one every screened position came from."""
         try:
-            return _same_state(self.state, _source_state(self.domain))
+            return all(a is b for a, b in zip(self.state, _source_state(self.domain), strict=True))
         except Exception:  # stale binding: the scalar lift refuses it
             return False
-
-    def errors(self):
-        """The floating-point settings the screen was bound under."""
-        settings = self.state[0] if type(self.domain) is PlanarQuadDomain else self.state[0][0]
-        return np.errstate(**settings)
 
     def prepare(self, uv):
         """Rows ``(x, y, z, size, state)`` for candidates, or ``None``."""

@@ -15,7 +15,7 @@ from .domain import CylindricalQuadDomain, PlanarQuadDomain, Vec2, face_query_fr
 from .state import QuadMeshState
 from .rectangle_seed import rectangle_seed_data
 from .edge_aligned_seed import edge_aligned_seed_data
-from ._seed_screen import KEEP, UNDECIDED, SeedScreen, bound_lift, error_state, screen_audit
+from ._seed_screen import KEEP, UNDECIDED, SeedScreen, screen_audit
 from .ring_stations import exceeds_ring_budget, ring_constraints, ring_interior_points
 
 _FINE_CANDIDATE_BUDGET = 250000
@@ -599,16 +599,14 @@ def _adaptive_interior_points(
         Earlier points and stations keep the positions they had when they were
         decided, even if a poll has changed the source since.
         """
-        if not boundary or len(accepted_uv) < len(made):
-            with screen.errors():
-                if not boundary:
-                    boundary.extend(lifted_boundary(screen.original_lift))
-                    index_boundary()
-                for kept in made[len(accepted_uv):]:
-                    xyz = np.asarray(screen.original_lift(kept), dtype=float)
-                    accepted_grid.insert(len(accepted_xyz), xyz, xyz)
-                    accepted_uv.append(kept)
-                    accepted_xyz.append((xyz, local_size(xyz)))
+        if not boundary:
+            boundary.extend(lifted_boundary(screen.original_lift))
+            index_boundary()
+        for kept in made[len(accepted_uv):]:
+            xyz = np.asarray(screen.original_lift(kept), dtype=float)
+            accepted_grid.insert(len(accepted_xyz), xyz, xyz)
+            accepted_uv.append(kept)
+            accepted_xyz.append((xyz, local_size(xyz)))
         offer(point, coarse=coarse)
         return len(accepted_uv) > len(made)
 
@@ -707,30 +705,23 @@ def _targeted_reseed(
     # Batched positions only rule triangles and distances out; whatever may
     # matter is decided on scalar lifts.
     screened = screen_audit(domain, uv, triangles, target_size, 12.0)
-    near, lift, audited, errors = None, domain.lift, -1, error_state()
+    near = None
     if screened is not None:
         near, suspects, band = screened
         if not suspects:
-            lift = bound_lift(domain)
-            for audited in range(0, len(triangles), 256) if cancellation_check is not None else ():
-                cancellation_check("quad-first:adaptive-reseed-audit")
-                if error_state() != errors:
-                    break  # skipped arithmetic could be noticed: audit the rest
-            else:
-                return np.empty((0, 2), dtype=float)
-            near = None
-    with np.errstate(**errors[0]):  # positions precede the first poll
-        xyz = np.asarray([lift(point) for point in uv], dtype=float)
+            if cancellation_check is not None:
+                for _ in range(0, len(triangles), 256):
+                    cancellation_check("quad-first:adaptive-reseed-audit")
+            return np.empty((0, 2), dtype=float)
+    xyz = np.asarray([domain.lift(point) for point in uv], dtype=float)
     incident: dict[tuple[int, int], list[int]] = {}
     defects: list[tuple[float, int]] = []
     for row, (a, b, c) in enumerate(triangles):
-        if cancellation_check is not None and row % 256 == 0 and row > audited:
+        if cancellation_check is not None and row % 256 == 0:
             cancellation_check("quad-first:adaptive-reseed-audit")
-            if error_state() != errors:
-                near = None
         for u, v in ((a, b), (b, c), (c, a)):
             incident.setdefault(tuple(sorted((int(u), int(v)))), []).append(row)
-        if row < audited or (near is not None and row not in suspects):
+        if near is not None and row not in suspects:
             continue
         p, q, r = xyz[[a, b, c]]
         edges = (float(np.linalg.norm(q-p)), float(np.linalg.norm(r-q)),
@@ -753,8 +744,6 @@ def _targeted_reseed(
     for row in sorted(affected):
         if cancellation_check is not None:
             cancellation_check("quad-first:adaptive-reseed")
-            if error_state() != errors:
-                near = None
         point = np.mean(uv[triangles[row]], axis=0)
         try:
             position = np.asarray(domain.lift(point), dtype=float)
