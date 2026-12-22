@@ -93,10 +93,13 @@ def _option(value):
 
 
 def _verify_pair(geometry, mesh):
-    """Refuse a mesh whose vertex and edge nodes are not on this geometry.
+    """Refuse a mesh that does not fit this geometry, in either direction.
 
     A mesh file names only a model id and a revision, which two copies of a
-    document edited apart can share.
+    document edited apart can share.  The mesh's vertex and edge nodes must be
+    on the geometry, and the geometry's boundaries must be in the mesh.  A face
+    or member without any mesh may be outside the meshing scope, which the file
+    does not record: those are named, not refused.
     """
 
     from math import dist
@@ -123,11 +126,99 @@ def _verify_pair(geometry, mesh):
             if node not in mesh.nodes or not geometry.closest_edge_point(edge, mesh.nodes[node])[2] <= limit:
                 refuse(f"node {node} is not on edge {edge}")
         edge_nodes += len(nodes)
+    faces = [face for face in sorted(geometry.faces) if mesh.elements_of_face.get(face)]
+    _verify_boundaries(geometry, mesh, faces, limit, refuse)
     made = {"vertex_nodes": len(mesh.node_of_vertex), "edge_nodes": edge_nodes,
-            "face_nodes": "not compared", "tolerance_m": limit}
-    if not mesh.node_of_vertex and not edge_nodes:
+            "face_boundaries": len(faces), "face_nodes": "not compared", "tolerance_m": limit}
+    for name, store, table in (("faces", geometry.faces, mesh.elements_of_face),
+                               ("members", geometry.members, mesh.nodes_of_member)):
+        absent = [key for key in sorted(store) if not table.get(key)]
+        if absent:
+            made[f"{name}_not_meshed"] = _capped(absent)
+    if not mesh.node_of_vertex and not edge_nodes and not faces:
         made["nothing_compared"] = True
     return made
+
+
+def _verify_boundaries(geometry, mesh, faces, limit, refuse):
+    """The free boundary of every meshed face is that face's loops.
+
+    Compared by position where ids do not suffice: structural preparation
+    publishes only one of two coincident edges or vertices.
+    """
+
+    from functools import cache
+    from math import dist
+
+    import numpy as np
+
+    @cache
+    def on(node, edge):
+        return geometry.closest_edge_point(edge, mesh.nodes[node])[2] <= limit
+
+    @cache
+    def middle(edge):
+        return geometry.sample_edge(edge, np.array([0.5]))[0]
+
+    def coincides(edge, others):
+        """Whether ``edge`` lies along one of ``others``."""
+
+        record = geometry.edges[edge]
+        points = (geometry.vertex_position(record.start), middle(edge), geometry.vertex_position(record.end))
+        return any(all(geometry.closest_edge_point(other, point)[2] <= limit for point in points)
+                   for other in others if other != edge)
+
+    chains: dict[int, set[int]] = {}
+    for edge, nodes in mesh.nodes_of_edge.items():
+        for node in nodes:
+            chains.setdefault(node, set()).add(edge)
+
+    for face in faces:
+        record = geometry.faces[face]
+        uses = [use.edge for loop in (record.loop, *record.holes) for use in loop]
+        loops = set(uses)
+        # Element sides by their corner nodes; a side used once is free.
+        sides: dict[tuple[int, int], int] = {}
+        for element in mesh.elements_of_face[face]:
+            row = mesh.quads.get(element) or mesh.tris.get(element)
+            if row is None:
+                refuse(f"face {face} names element {element}, which is no shell element")
+            corners = row[:len(row) // 2] if len(row) in (6, 8) else row
+            previous = corners[-1]
+            for node in corners:
+                side = (previous, node) if previous < node else (node, previous)
+                sides[side] = sides.get(side, 0) + 1
+                previous = node
+        free = [side for side, uses_of_side in sides.items() if uses_of_side == 1]
+        covered: set[int] = set()
+        for first, second in free:
+            shared = loops.intersection(chains.get(first, ())).intersection(chains.get(second, ()))
+            if not shared:
+                shared = next(({edge} for edge in loops if on(first, edge) and on(second, edge)), None)
+            if not shared:
+                refuse(f"face {face}: the element side {first}-{second} is a free boundary "
+                       "that is on none of its edges")
+            covered.update(shared)
+        for edge in sorted(loops - covered):
+            # A seam is used twice and has elements on both sides.
+            if uses.count(edge) > 1 or any(on(first, edge) and on(second, edge) for first, second in free):
+                continue
+            if geometry.edge_length(edge) <= limit or coincides(edge, loops):
+                continue
+            refuse(f"face {face}: edge {edge} has no mesh boundary (a hole or an edge that the mesh lacks)")
+        ends = {node for side in free for node in side}
+        for vertex in sorted({v for edge in loops for v in (geometry.edges[edge].start, geometry.edges[edge].end)}):
+            if vertex in mesh.node_of_vertex:
+                continue
+            position = geometry.vertex_position(vertex)
+            if not any(dist(mesh.nodes[node], position) <= limit for node in ends):
+                refuse(f"face {face}: vertex {vertex} has no node")
+
+    for member in sorted(mesh.nodes_of_member):
+        for use in geometry.members[member].edge_use_ids:
+            edge = geometry.member_edge_uses[use].edge_id
+            if edge not in mesh.nodes_of_edge and not coincides(edge, mesh.nodes_of_edge):
+                refuse(f"member {member}: edge {edge} is not in the mesh")
 
 
 def _quality(quality):
@@ -272,7 +363,8 @@ class Provider:
         "Every input length has a unit; all results are SI (m, deg). Geometry is read-only here: edit it "
         "elsewhere, save and open again. Handles are {kind,id}; a short handle means the document open "
         "now: compare model_id and revision in replies, or add model_id to have it checked. A mesh file "
-        "is opened only if its vertex and edge nodes lie on the geometry (face nodes are not compared).\n"
+        "is opened only if its nodes and face boundaries (holes included) fit the geometry; face interiors are "
+        "not compared, faces without mesh are only named.\n"
         "Limits: geometry units must be m, 64 commands per plan, 8 kept plans, 8 undo states, 1000 entities "
         "per selection (a larger target is refused), long reply lists are cut with totals. Each unapplied "
         "generate keeps its candidate in memory until the next open."
@@ -464,7 +556,9 @@ class Session:
         }
 
     def _select(self, where=None, handles=None, order_by="handle", descending=False, limit=50, offset=0):
-        from anygeometry.automation import describe_entities, select_entities
+        from anygeometry.automation import SelectionSpec, describe_entities, select_entities
+
+        from .automation.session import selection_is_cut
 
         geometry = self._bound().geometry
         if (where is None) == (handles is None):
@@ -477,13 +571,16 @@ class Session:
             "model_id": str(geometry.model_id),
             "expected_revision": geometry.revision,
         }
+        cut = False
         if handles is not None:
             result = describe_entities(geometry, self._full(handles), page_size=size, **header)
         else:
-            result = select_entities(geometry, {
+            spec = SelectionSpec.from_dict({
                 "protocol_version": 1, **header, "where": self._full(where),
                 "order_by": order_by, "descending": descending, "page_size": size,
             })
+            result = select_entities(geometry, spec)
+            cut = selection_is_cut(geometry, spec, result)
         entities = []
         total = result.evidence.get("matched_count", result.total)
         for item in result.to_dict()["entities"][offset:offset + limit]:
@@ -494,13 +591,16 @@ class Session:
             for key, quantity in item["measurements"].items():
                 made["bbox_center" if key == "centroid" else key] = quantity["value"]
             entities.append(made)
+        # Without the owner's match count the total of a cut list is a floor.
+        floor = cut and "matched_count" not in result.evidence
         return {
             **self._identity(),
             "units": {"length": "m", "area": "m^2", "frame": "model_local"},
             "total": total,
             "offset": offset,
-            "more": offset + len(entities) < total,
-            **({"only_first_listable": result.total} if total > result.total else {}),
+            "more": floor or offset + len(entities) < total,
+            **({"only_first_listable": result.total} if cut else {}),
+            **({"total_is_at_least": True} if floor else {}),
             "entities": entities,
         }
 

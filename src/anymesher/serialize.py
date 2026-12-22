@@ -151,7 +151,7 @@ def _require_exact_numbers(data: Mapping[str, Any]) -> None:
 
     nodes = data.get("nodes", {}).values()
     if not (set(map(len, nodes)) <= {3} and set(map(type, chain.from_iterable(nodes))) <= {float, int}
-            and isfinite(sum(chain.from_iterable(nodes)))):  # NaN and inf carry into the sum
+            and all(map(isfinite, chain.from_iterable(nodes)))):
         raise MeshError("every node needs three finite numbers")
     for name, sizes in (("quads", {4, 8}), ("tris", {3, 6}), ("beams", {2, 3})):
         rows = data.get(name, {}).values()
@@ -163,6 +163,9 @@ def _require_exact_numbers(data: Mapping[str, Any]) -> None:
                            "elements_of_edge", "elements_of_sheet", "elements_of_member")
           for row in data.get(name, {}).values()),
         *((record["beam_node"], *record["plate_nodes"]) for record in data.get("couplings", {}).values()),
+        *data.get("declared_plate_junction_edges", ()),
+        *(row for grid in data.get("grid_of_face", {}).values() for row in grid),
+        *(row for grids in data.get("block_grids_of_face", {}).values() for grid in grids for row in grid),
     )
     if not set(map(type, ids)) <= {int}:
         raise MeshError("associations and couplings need integer node and element ids")

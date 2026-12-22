@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import json
 from math import isfinite
@@ -52,6 +52,29 @@ _LENGTH_SCALE = {
 
 def _error(code: str, message: str, *, path: str = "$", **details: object) -> AutomationError:
     return AutomationError(code, message, path=path, details=details)
+
+
+# ``select_entities`` lists at most this many matches, and ANYgeometry 0.4.7 as
+# released does not say whether there were more.
+_SELECTION_CAP = 1000
+
+
+def selection_is_cut(geometry: GeometryModel, spec: SelectionSpec, result) -> bool:
+    """Whether matches are missing from the listable ones of ``result``."""
+
+    if "matched_count" in result.evidence:
+        return True
+    if result.total < _SELECTION_CAP:
+        return False
+    # A cut list from the lowest handle differs from one from the highest.
+    ends = [
+        {item.handle for item in select_entities(geometry, replace(
+            spec, order_by="handle", descending=descending, page_size=_SELECTION_CAP,
+            cursor=None, expected_cardinality=None,
+        )).entities}
+        for descending in (False, True)
+    ]
+    return ends[0] != ends[1]
 
 
 def _strict(
@@ -276,6 +299,11 @@ class MeshAutomationSession:
                 expected_revision=self.geometry.revision,
                 page_size=1000,
             )
+            named = {
+                (item.kind, item.id) if isinstance(item, EntityHandle) else (item["kind"], item["id"])
+                for item in raw
+            }
+            cut = len(named) > len(result.entities)
         elif set(made) == {"selection"}:
             selection = _strict(
                 made["selection"],
@@ -300,6 +328,7 @@ class MeshAutomationSession:
                 }
             )
             result = select_entities(self.geometry, spec)
+            cut = selection_is_cut(self.geometry, spec, result)
         else:
             raise _error(
                 "MALFORMED_REQUEST",
@@ -307,8 +336,7 @@ class MeshAutomationSession:
                 path=path,
             )
         # A target is the whole of what was asked for: no cut list, no later page.
-        if (result.next_cursor is not None or result.evidence["page_offset"]
-                or "matched_count" in result.evidence):
+        if cut or result.next_cursor is not None or result.evidence["page_offset"]:
             raise _error("PAYLOAD_TOO_LARGE", "selection exceeds one bounded page", path=path)
         handles = tuple(item.handle for item in result.entities)
         wrong = sorted({item.kind for item in handles if item.kind not in allowed})

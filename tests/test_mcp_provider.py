@@ -219,8 +219,13 @@ def test_a_mesh_of_another_geometry_is_refused(session, tmp_path):
     (tmp_path / "bent.json").write_text(json.dumps(data))
     assert refusal(session, "open", {"path": "one.json", "mesh_path": "bent.json"}) == "MESH_MISMATCH"
 
-    # Nothing to compare is reported, not passed over.
+    # Face boundaries are compared by position, so the bent node is still seen.
     data["node_of_vertex"], data["nodes_of_edge"] = {}, {}
+    (tmp_path / "bare.json").write_text(json.dumps(data))
+    assert refusal(session, "open", {"path": "one.json", "mesh_path": "bare.json"}) == "MESH_MISMATCH"
+
+    # Nothing to compare is reported, not passed over.
+    data["elements_of_face"] = {}
     (tmp_path / "bare.json").write_text(json.dumps(data))
     bare = session.call("open", {"path": "one.json", "mesh_path": "bare.json"})
     assert bare["mesh_check"]["nothing_compared"] is True
@@ -265,7 +270,9 @@ def test_a_truncated_target_is_refused_and_paging_says_more(session, tmp_path):
         assert refusal(session, "plan", {"commands": [
             command("c", "clear_edge_divisions", targets=target)]}) in ("PAYLOAD_TOO_LARGE", "AMBIGUOUS_SELECTION")
     page = session.call("select", {"where": where, "limit": 2})
-    assert (page["total"], page["more"], page["only_first_listable"]) == (1001, True, 1000)
+    assert (page["more"], page["only_first_listable"]) == (True, 1000)
+    # ANYgeometry 0.4.7 as released counts no further than the cap, and the reply says so.
+    assert (page["total"], page.get("total_is_at_least", False)) in ((1001, False), (1000, True))
 
 
 def test_a_later_page_of_a_selection_is_not_a_target(session, tmp_path):
@@ -331,3 +338,144 @@ def test_structured_options_is_documented_as_the_owner_takes_it(session):
             session.call("plan", {"commands": [
                 command("set", "configure", target_size=m(0.5), strategy="mapped", structured_options=value),
                 command("mesh", "generate")]})
+
+
+def holed(tmp_path):
+    """Two copies of a plate edited apart: one with a hole, same id and revision."""
+
+    ag.write_geometry(tmp_path / "base.json", model())
+    for name, hole in (("solid.json", False), ("holed.json", True)):
+        made = ag.read_geometry(tmp_path / "base.json")
+        if hole:
+            ag.punch_hole(made, 1, (1.0, 0.5, 0.0), 0.25)
+        else:
+            made.add_to_group("plates", [ag.EntityRef("face", 1)])
+        ag.write_geometry(tmp_path / name, made)
+    return [ag.read_geometry(tmp_path / name) for name in ("solid.json", "holed.json")]
+
+
+def test_a_mesh_without_the_hole_of_the_geometry_is_refused(session, tmp_path):
+    solid, holey = holed(tmp_path)
+    assert solid.model_id == holey.model_id
+    for name, other in (("solid", "holed"), ("holed", "solid")):
+        published(session, commands=[GENERATE[0], GENERATE[1]] if name == "solid" else
+                  [command("set", "configure", target_size=m(0.2)), command("mesh", "generate")],
+                  path=f"{name}.json")
+        session.call("write", {"path": f"{name}-mesh.json"})
+        opened = session.call("open", {"path": f"{name}.json", "mesh_path": f"{name}-mesh.json"})
+        assert opened["mesh_check"]["face_boundaries"] == 1
+        # The revisions differ only where the edit counts do; make them agree.
+        data = json.loads((tmp_path / f"{name}-mesh.json").read_text())
+        data["geometry_revision"] = ag.read_geometry(tmp_path / f"{other}.json").revision
+        (tmp_path / f"{name}-as-other.json").write_text(json.dumps(data))
+        assert refusal(session, "open", {
+            "path": f"{other}.json", "mesh_path": f"{name}-as-other.json"}) == "MESH_MISMATCH"
+
+
+def two_plates(made):
+    """Two plates that meet on coincident but separate edges and vertices."""
+
+    for corners in (((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)), ((1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0))):
+        made.add_plate(made.add_points(corners))
+
+
+def part_shared(made):
+    for corners in (((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)),
+                    ((1, .25, 0), (2, .25, 0), (2, .75, 0), (1, .75, 0))):
+        made.add_plate(made.add_points(corners))
+
+
+def crossing(made):
+    made.add_plate(made.add_points(((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0))))
+    made.add_plate(made.add_points(((1, -.5, -.5), (1, 1.5, -.5), (1, 1.5, .5), (1, -.5, .5))))
+
+
+def stiffened(made):
+    ag.punch_hole(made, made.add_plate(made.add_points(((0, 0, 0), (4, 0, 0), (4, 1, 0), (0, 1, 0)))),
+                  (1, .5, 0), .2)
+    ag.punch_hole(made, 1, (3, .5, 0), .2)
+    made.add_member([1])
+    made.add_member([made.add_line(*made.add_points(((0, .5, 1), (4, .5, 1))))])
+
+
+def tube(made):
+    a, b, c, d = made.add_points(((1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)))
+    made.extrude([made.add_arc(a, b, c), made.add_arc(c, d, a)], (0, 0, 1))
+
+
+@pytest.mark.parametrize("build", [two_plates, part_shared, crossing, stiffened, tube])
+@pytest.mark.parametrize("order", ["linear", "quadratic"])
+def test_meshes_of_the_mesher_are_opened(session, tmp_path, build, order):
+    made = ag.GeometryModel()
+    build(made)
+    ag.write_geometry(tmp_path / "made.json", made)
+    published(session, path="made.json", commands=[
+        command("set", "configure", target_size=m(0.3), order=order), command("mesh", "generate")])
+    session.call("write", {"path": "mesh.json"})
+    checked = session.call("open", {"path": "made.json", "mesh_path": "mesh.json"})["mesh_check"]
+    assert checked["face_boundaries"] == len(made.faces) and "faces_not_meshed" not in checked
+
+
+def test_faces_outside_the_scope_are_named_not_refused(session, tmp_path):
+    made = ag.GeometryModel()
+    two_plates(made)
+    ag.write_geometry(tmp_path / "made.json", made)
+    published(session, path="made.json", commands=[
+        command("scope", "set_scope", faces={"handles": [{"kind": "face", "id": 2}]}), *GENERATE])
+    session.call("write", {"path": "mesh.json"})
+    checked = session.call("open", {"path": "made.json", "mesh_path": "mesh.json"})["mesh_check"]
+    assert checked["faces_not_meshed"] == {"total": 1, "first": [1]}
+
+
+@pytest.mark.parametrize("targets", ["selection", "handles"])
+def test_a_cut_is_seen_without_the_match_count(session, tmp_path, monkeypatch, targets):
+    """ANYgeometry 0.4.7 as released reports a cut result as exactly 1000 matches."""
+
+    from dataclasses import replace
+
+    from anymesher.automation import session as owner
+
+    for name in ("select_entities", "describe_entities"):
+        real = getattr(owner, name)
+
+        def released(*args, _real=real, **kwargs):
+            result = _real(*args, **kwargs)
+            evidence = {key: value for key, value in result.evidence.items() if key != "matched_count"}
+            return replace(result, evidence=evidence)
+
+        monkeypatch.setattr(owner, name, released)
+    lines(tmp_path, 1001)
+    session.call("open", {"path": "lines.json"})
+    target = {"selection": {"selection": {"where": {"kind": "edge"}}},
+              "handles": {"handles": [{"kind": "edge", "id": i} for i in range(1, 1002)]}}[targets]
+    assert refusal(session, "plan", {"commands": [divide("d", target)]}) == "PAYLOAD_TOO_LARGE"
+    # Exactly the cap, with repeats, is not a cut.
+    every = {"handles": [{"kind": "edge", "id": i} for i in range(1, 1001)] + [{"kind": "edge", "id": 1}]}
+    assert session.call("plan", {"commands": [divide("d", every)]})["inputs"]["d"]["total"] == 1000
+    exact = {"selection": {"where": {"handles": [
+        {"model_id": str(session._owner.geometry.model_id), **item} for item in every["handles"][:-1]]},  # noqa: SLF001
+        "page_size": 1000}}
+    assert session.call("plan", {"commands": [divide("d", exact)]})["inputs"]["d"]["total"] == 1000
+
+
+@pytest.mark.parametrize("table, value", [
+    ("grid_of_face", [[1.75, 2], [3, 4]]), ("block_grids_of_face", [[[1, 2], [3, 4.5]]]),
+    ("grid_of_face", [["1", 2], [3, 4]]), ("declared_plate_junction_edges", [[1.75, 2]]),
+])
+def test_fractional_ids_in_grids_and_junctions_are_refused(session, tmp_path, table, value):
+    published(session)
+    session.call("write", {"path": "mesh.json"})
+    data = json.loads((tmp_path / "mesh.json").read_text())
+    if table.startswith("declared"):
+        data[table] = value
+    else:
+        data[table] = {"1": value}
+    (tmp_path / "bad.json").write_text(json.dumps(data))
+    assert refusal(session, "open", {"path": "plate.json", "mesh_path": "bad.json"}) == "INVALID_MESH"
+
+
+def test_large_finite_coordinates_are_read():
+    from anymesher.serialize import mesh_from_dict
+
+    made = mesh_from_dict({"format": "anymesher.mesh", "version": 3, "nodes": {"1": [1e308, 1e308, 0]}})
+    assert made.nodes[1][0] == 1e308

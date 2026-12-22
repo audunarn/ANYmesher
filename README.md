@@ -102,6 +102,12 @@ Limits: geometry units must be m; geometry is not edited here (save it from the
 states, 1000 entities per selection. Each unapplied generate keeps its candidate
 mesh in memory until the next `open`. A running generation cannot be cancelled.
 
+A mesh file given to `open` must fit the geometry: its vertex and edge nodes lie
+on it, and the free boundary of every meshed face is that face's edges, holes
+included. Face interiors are not compared. A mesh file does not record the
+meshing scope, so faces and members without any mesh are named in the reply
+(`mesh_check`) rather than refused.
+
 `anymesher-gui` opens the mesher: enter a panel, plate or beam, watch it re-mesh
 as you type, read the quality report, and save the result. It is deliberately not
 a geometry editor — building a BRep interactively is an application's job, and
