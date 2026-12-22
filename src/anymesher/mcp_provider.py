@@ -1,0 +1,555 @@
+"""The ``mesh`` domain of the ``anymcp`` provider contract (version 1).
+
+It binds one geometry document (and optionally a mesh of it): inspect and
+select geometry, plan mesh controls and generation, publish a planned result,
+inspect the mesh and save it.  Commands, revisions and generation are those of
+:class:`anymesher.automation.MeshAutomationSession`; geometry is not edited.
+
+The module is transport-neutral data: operation records (name, summary, effect,
+JSON Schema) and a session with ``call(name, arguments)``.  It imports no MCP,
+``anymcp`` or LLM package, and runs no supplied code.
+
+The session fills the protocol header (protocol version, request id, session
+id, model id, expected revisions) and the ``model_id`` of a handle written as
+``{"kind": ..., "id": ...}``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from itertools import count
+
+_MAX_PLANS = 8
+_MAX_LISTED = 50
+_MAX_DIAGNOSTICS = 20_000
+_SELECT_CAP = 1000
+
+_OPERATIONS = (
+    "configure", "set_scope", "set_edge_divisions", "clear_edge_divisions", "upsert_refinement",
+    "remove_refinement", "clear_refinements", "generate", "undo", "redo",
+)
+_SETTINGS = (
+    "target_size", "strategy", "native_backend", "order", "recombine", "qualified_s3",
+    "structural_preparation", "structured_options",
+)
+
+
+class ProviderError(Exception):
+    """A refusal with a stable code."""
+
+    def __init__(self, code: str, message: str, *, path: str | None = None, details: Mapping[str, object] | None = None) -> None:
+        super().__init__(message)
+        self.code, self.message, self.path = code, message, path
+        self.details = {} if details is None else dict(details)
+
+
+def _schema(properties=None, required=()):
+    return {"type": "object", "additionalProperties": False, "properties": dict(properties or {}), "required": list(required)}
+
+
+def _check(value, schema, path="$"):
+    """Validate the schema subset used here (strict: a Boolean is not a number)."""
+
+    kind = schema.get("type")
+    types = {"object": Mapping, "array": (list, tuple), "string": str, "integer": int, "boolean": bool}
+    if kind is not None and (not isinstance(value, types[kind]) or (kind == "integer" and isinstance(value, bool))):
+        raise ProviderError("BAD_ARGUMENTS", f"{path} must be of type {kind}", path=path)
+    if "enum" in schema and value not in schema["enum"]:
+        raise ProviderError("BAD_ARGUMENTS", f"{path} must be one of {schema['enum']}", path=path)
+    if "minimum" in schema and value < schema["minimum"] or "maximum" in schema and value > schema["maximum"]:
+        raise ProviderError("BAD_ARGUMENTS", f"{path} is out of range", path=path)
+    if kind == "array":
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
+            raise ProviderError("BAD_ARGUMENTS", f"{path} has a wrong number of items", path=path)
+        for index, item in enumerate(value):
+            _check(item, schema.get("items", {}), f"{path}[{index}]")
+    if kind == "object" and "properties" in schema:
+        unknown = sorted(set(value) - set(schema["properties"]))
+        if unknown:
+            raise ProviderError("UNKNOWN_FIELD", f"unknown arguments {unknown}", path=path)
+        missing = sorted(set(schema.get("required", ())) - set(value))
+        if missing:
+            raise ProviderError("BAD_ARGUMENTS", f"missing arguments {missing}", path=path)
+        for key, item in value.items():
+            _check(item, schema["properties"][key], f"{path}.{key}")
+
+
+def _capped(items):
+    return {"total": len(items), "first": list(items[:_MAX_LISTED])}
+
+
+def _quality(quality):
+    return {key: _capped(value) if isinstance(value, (list, tuple)) else value for key, value in quality.items()}
+
+
+_LIMIT = {"type": "integer", "minimum": 1, "maximum": 500, "description": "items per page, default 50"}
+_OFFSET = {"type": "integer", "minimum": 0, "description": "items to skip, default 0"}
+_HANDLES = {
+    "type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 1000,
+    "description": 'geometry handles {"kind":"face","id":1}',
+}
+
+_SCHEMAS = {
+    "open": _schema({
+        "path": {"type": "string", "description": "geometry document inside the server root; units must be m"},
+        "mesh_path": {"type": "string", "description": "mesh JSON of this geometry, optional"},
+        "discard_changes": {"type": "boolean", "description": "true drops an unsaved mesh"},
+    }, ["path"]),
+    "summary": _schema(),
+    "reference": _schema({
+        "names": {"type": "array", "items": {"type": "string"}, "maxItems": 64,
+                  "description": "command, selector or query names; omit for all"},
+    }),
+    "select": _schema({
+        "where": {"type": "object", "description": 'one selector, e.g. {"kind":"face"}; see reference'},
+        "handles": _HANDLES,
+        "order_by": {"type": "string", "description": "sort key, default handle",
+                     "enum": ["handle", "centroid", "bounds", "length", "area", "radius", "distance"]},
+        "descending": {"type": "boolean"},
+        "limit": _LIMIT,
+        "offset": _OFFSET,
+    }),
+    "query": _schema({
+        "operation": {"type": "string", "enum": ["quality", "diagnostics", "associations", "nodes", "elements", "history"]},
+        "handle": {"type": "object", "description": "associations only: one geometry handle"},
+        "key": {"type": "string", "description": "diagnostics only: dotted key of one part"},
+        "limit": _LIMIT,
+        "offset": _OFFSET,
+    }, ["operation"]),
+    "plan": _schema({
+        "commands": {
+            "type": "array", "minItems": 1, "maxItems": 64,
+            "description": "ordered {name, operation, arguments}; generate last; see reference",
+            "items": _schema({
+                "name": {"type": "string", "description": "unique identifier"},
+                "operation": {"type": "string", "enum": list(_OPERATIONS)},
+                "arguments": {"type": "object", "description": "fields per operation: see reference"},
+            }, ["name", "operation", "arguments"]),
+        },
+    }, ["commands"]),
+    "apply": _schema({"digest": {"type": "string", "description": "digest returned by plan"}}, ["digest"]),
+    "write": _schema({
+        "path": {"type": "string", "description": "mesh JSON file inside the server root"},
+        "overwrite": {"type": "boolean", "description": "true replaces an existing file"},
+    }, ["path"]),
+}
+
+_SUMMARIES = {
+    "open": ("edit", "Open a geometry document, optionally with its mesh"),
+    "summary": ("read", "Geometry counts, mesh controls, mesh size, revisions, history"),
+    "reference": ("read", "Argument fields of every command, selector and query; read before plan or select"),
+    "select": ("read", "List geometry entities to use as mesh targets"),
+    "query": ("read", "Mesh quality, diagnostics, nodes, elements, geometry associations, history"),
+    "plan": ("compute", "Set controls and optionally generate a candidate mesh; returns a digest to apply"),
+    "apply": ("edit", "Publish a planned state once; refused when the state changed since plan"),
+    "write": ("write", "Save the published mesh as JSON"),
+}
+
+_QUANTITY = (
+    'Length = {"value": number or [x,y,z], "unit": "m"|"mm"|"cm"|"in"|"ft", "frame"?: "model_local"}. '
+    "Selector positions need the frame."
+)
+_TARGET = (
+    'Target = {"handles": [{"kind","id"}]} or {"selection": {"where": selector, "expected_cardinality"?: [min,max]}}.'
+)
+
+_COMMANDS = {
+    "configure": ((), _SETTINGS,
+                  "target_size: length, needed before generate; strategy: auto|mapped|native; native_backend: "
+                  "auto|python|native; order: linear|quadratic; recombine, qualified_s3: Boolean; "
+                  "structural_preparation, structured_options: object, Boolean or null. Initially auto, auto, "
+                  "linear, recombine true, qualified_s3 false"),
+    "set_scope": ((), ("faces", "members", "beam_edges"),
+                  "each a target of faces, members or edges; null resets (all faces and members, no beam edges)"),
+    "set_edge_divisions": (("targets", "divisions"), (), "targets: edge target; divisions: positive integer"),
+    "clear_edge_divisions": ((), ("targets",), "targets: edge target; omit to clear all"),
+    "upsert_refinement": (("name", "size"), ("radius", "target", "center"),
+                          "size, radius: length (radius 0 when omitted); exactly one of target (one vertex, edge "
+                          "or face) and center (length [x,y,z])"),
+    "remove_refinement": (("names",), (), "names: array of refinement names"),
+    "clear_refinements": ((), (), "no arguments"),
+    "generate": ((), (), "no arguments; last command; runs the mesher on a candidate"),
+    "undo": ((), (), "no arguments; alone in the batch"),
+    "redo": ((), (), "no arguments; alone in the batch"),
+}
+
+_SELECTORS = {
+    "kind": "kind name or array: vertex(point) edge face part sheet(plate) face_use coedge member "
+            "member_edge_use attachment junction",
+    "handle": "one handle",
+    "handles": "array of handles",
+    "group": "group name",
+    "tag": "tag name",
+    "owner": "part handle; entities that only that part owns",
+    "incident_to": "handle; entities whose adjacency contains it",
+    "boundary_of": "handle; entities in its adjacency",
+    "connected_to": "handle; reachable within 8 adjacency steps",
+    "curve_type": 'edge curve class, e.g. "Straight", "Arc", "Spline"',
+    "support_type": 'face support class, e.g. "Cylinder"',
+    "metadata": '{"key": "namespace:name", "equals": value}',
+    "aabb": '{"min": length [x,y,z], "max": length [x,y,z]}; bounding boxes that overlap',
+    "centroid_axis": '{"axis": "x"|"y"|"z", "min"?: length, "max"?: length}; bounding-box centre',
+    "nearest": '{"point": length [x,y,z], "max_distance": length, "limit": 1..1000}; only as the root selector',
+    "length": '{"min"?: length, "max"?: length}; edges',
+    "area": '{"min"?: area, "max"?: area}; units m^2 mm^2 cm^2 in^2 ft^2; faces',
+    "radius": '{"min"?: length, "max"?: length}; arc edges',
+    "all": "array of selectors (and)",
+    "any": "array of selectors (or)",
+    "not": "one selector",
+}
+
+_QUERIES = {
+    "quality": "angles (deg), aspect ratio, warp, scaled Jacobian, poor elements",
+    "diagnostics": "structural preparation and hybrid diagnostics; large results list their keys, then ask with key",
+    "associations": "node and element ids on one geometry handle (handle required)",
+    "nodes": "node ids and positions, m",
+    "elements": "element id, kind (quad, triangle, beam) and node ids",
+    "history": "published states; no paging",
+}
+
+
+class Provider:
+    contract = 1
+    domain = "mesh"
+    summary = "Mesh ANYgeometry documents into shell and beam elements with ANYmesher"
+    guide = (
+        "One geometry document and its mesh. 1) open. 2) select to find faces, edges, members. "
+        "3) reference gives command fields. 4) plan [configure target_size, ..., generate]; read the "
+        "candidate counts, quality and strategy; apply its digest. 5) query, then write the mesh.\n"
+        "Every input length has a unit; all results are SI (m, deg). Geometry is read-only here: edit it "
+        "elsewhere, save and open again. Handles are {kind,id}.\n"
+        "Limits: geometry units must be m, 64 commands per plan, 8 kept plans, 8 undo states, 1000 entities "
+        "per selection. Each unapplied generate keeps its candidate in memory until the next open."
+    )
+    operations = tuple(
+        {"name": name, "summary": _SUMMARIES[name][1], "effect": _SUMMARIES[name][0], "input_schema": _SCHEMAS[name]}
+        for name in _SCHEMAS
+    )
+
+    @property
+    def version(self) -> str:
+        from . import __version__
+
+        return __version__
+
+    def open(self, context):
+        return Session(context)
+
+
+def provider() -> Provider:
+    return Provider()
+
+
+class Session:
+    """One bound geometry document and its mesh automation session."""
+
+    def __init__(self, context) -> None:
+        self._context = context
+        self._owner = None
+        self._path: str | None = None
+        self._mesh_path: str | None = None
+        self._digest: str | None = None
+        self._saved_digest: str | None = None
+        self._plans: dict[str, object] = {}
+        self._requests = count(1)
+
+    def close(self) -> None:
+        self._owner = None
+        self._plans.clear()
+
+    def call(self, name, arguments=None):
+        from anygeometry.automation import AutomationError
+        from anygeometry.automation.types import canonical_json
+
+        if name not in _SCHEMAS:
+            raise ProviderError("UNKNOWN_OPERATION", f"no operation {name!r}")
+        arguments = {} if arguments is None else arguments
+        _check(arguments, _SCHEMAS[name])
+        try:
+            return getattr(self, "_" + name)(**arguments)
+        except AutomationError as error:
+            from json import loads
+
+            # The owner's details are read-only mappings; hand out plain JSON.
+            raise ProviderError(error.code, error.message, path=error.path,
+                                details=loads(canonical_json(error.details))) from error
+
+    # -- helpers ---------------------------------------------------------
+    def _bound(self):
+        if self._owner is None:
+            raise ProviderError("NO_DOCUMENT", "no geometry document; use open")
+        return self._owner
+
+    def _dirty(self) -> bool:
+        return self._digest is not None and self._digest != self._saved_digest
+
+    def _full(self, value):
+        """Add the model id to short handles ``{"kind", "id"}``."""
+
+        if isinstance(value, Mapping):
+            if set(value) == {"kind", "id"}:
+                return {"model_id": str(self._owner.geometry.model_id), **value}
+            return {key: item if key == "metadata" else self._full(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._full(item) for item in value]
+        return value
+
+    def _short(self, value):
+        if isinstance(value, Mapping):
+            if set(value) == {"model_id", "kind", "id"} and value["model_id"] == str(self._owner.geometry.model_id):
+                return {"kind": value["kind"], "id": value["id"]}
+            return {key: self._short(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._short(item) for item in value]
+        return value
+
+    def _mesh(self):
+        mesh = self._bound().mesh_snapshot()
+        if mesh is None:
+            raise ProviderError("NO_MESH", "no published mesh; plan a generate and apply it")
+        return mesh
+
+    # -- operations ------------------------------------------------------
+    def _open(self, path, mesh_path=None, discard_changes=False):
+        from anygeometry.serialization import read_geometry
+
+        from .automation import MeshAutomationSession
+        from .serialize import load_mesh
+
+        if self._dirty() and not discard_changes:
+            raise ProviderError("UNSAVED_CHANGES", "the mesh is not saved; write it or set discard_changes")
+        geometry = read_geometry(self._context["resolve_read"](path))
+        if geometry.units != "m":
+            raise ProviderError("UNSUPPORTED_UNITS", f"mesh controls are in m; the geometry units are {geometry.units!r}")
+        mesh = None if mesh_path is None else load_mesh(self._context["resolve_read"](mesh_path))
+        owner = MeshAutomationSession(geometry, mesh)
+        self._owner, self._path, self._mesh_path = owner, path, mesh_path
+        self._digest = self._saved_digest = owner.summary()["mesh"]["mesh_digest"]
+        self._plans.clear()
+        return self._summary()
+
+    def _summary(self):
+        from anygeometry.automation import describe_model
+
+        owner = self._bound()
+        geometry = describe_model(owner.geometry, request_id=f"mcp-{next(self._requests)}")
+        made = owner.summary()
+        history = made["history"]
+        return {
+            "geometry_path": self._path,
+            "mesh_path": self._mesh_path,
+            "unsaved_mesh": self._dirty(),
+            "units": {"length": "m"},
+            "geometry_revision": made["geometry_revision"],
+            "state_revision": made["state_revision"],
+            "geometry_bounds_min_max": geometry["bounds"],
+            "geometry_counts": {key: value for key, value in geometry["entity_counts"].items() if value},
+            "controls": self._controls(made["controls"]),
+            "mesh": made["mesh"],
+            "history": {key: history[key] for key in ("position", "size", "can_undo", "can_redo")},
+        }
+
+    @staticmethod
+    def _controls(controls):
+        made = dict(controls)
+        made["target_size_m"] = made.pop("target_size")
+        for key in ("face_ids", "member_ids", "beam_edges"):
+            if made[key] is not None and len(made[key]) > _MAX_LISTED:
+                made[key] = _capped(made[key])
+        if len(made["seed_overrides"]) > _MAX_LISTED:
+            made["seed_overrides"] = _capped(list(made["seed_overrides"].items()))
+        return made
+
+    def _reference(self, names=None):
+        known = set(_COMMANDS) | set(_SELECTORS) | set(_QUERIES)
+        if names is not None and set(names) - known:
+            raise ProviderError("UNKNOWN_NAME", f"no command, selector or query {sorted(set(names) - known)}",
+                                details={"known": sorted(known)})
+        wanted = known if names is None else set(names)
+        return {
+            "quantity": _QUANTITY,
+            "target": _TARGET,
+            "commands": {
+                name: {"required": list(required), "optional": list(optional), "arguments": text}
+                for name, (required, optional, text) in _COMMANDS.items() if name in wanted
+            },
+            "selectors": {name: text for name, text in _SELECTORS.items() if name in wanted},
+            "queries": {name: text for name, text in _QUERIES.items() if name in wanted},
+        }
+
+    def _select(self, where=None, handles=None, order_by="handle", descending=False, limit=50, offset=0):
+        from anygeometry.automation import describe_entities, select_entities
+
+        geometry = self._bound().geometry
+        if (where is None) == (handles is None):
+            raise ProviderError("BAD_ARGUMENTS", "give exactly one of where and handles")
+        if handles is not None and (order_by != "handle" or descending):
+            raise ProviderError("BAD_ARGUMENTS", "handles are returned in handle order; order with where")
+        size = max(1, min(_SELECT_CAP, offset + limit))
+        header = {
+            "request_id": f"mcp-{next(self._requests)}",
+            "model_id": str(geometry.model_id),
+            "expected_revision": geometry.revision,
+        }
+        if handles is not None:
+            result = describe_entities(geometry, self._full(handles), page_size=size, **header)
+        else:
+            result = select_entities(geometry, {
+                "protocol_version": 1, **header, "where": self._full(where),
+                "order_by": order_by, "descending": descending, "page_size": size,
+            })
+        entities = []
+        for item in result.to_dict()["entities"][offset:offset + limit]:
+            made = {"handle": self._short(item["handle"])}
+            for key in ("groups", "tags", "geometry_type"):
+                if item[key]:
+                    made[key] = item[key]
+            for key, quantity in item["measurements"].items():
+                made["bbox_center" if key == "centroid" else key] = quantity["value"]
+            entities.append(made)
+        return {
+            "units": {"length": "m", "area": "m^2", "frame": "model_local"},
+            "total": result.total,
+            "total_is_capped": result.total >= _SELECT_CAP,
+            "offset": offset,
+            "entities": entities,
+        }
+
+    def _query(self, operation, handle=None, key=None, limit=None, offset=None):
+        owner = self._bound()
+        used = {"handle": handle, "key": key, "limit": limit, "offset": offset}
+        allowed = {
+            "quality": (), "history": (), "diagnostics": ("key",), "associations": ("handle", "limit", "offset"),
+            "nodes": ("limit", "offset"), "elements": ("limit", "offset"),
+        }[operation]
+        extra = sorted(name for name, value in used.items() if value is not None and name not in allowed)
+        if extra:
+            raise ProviderError("BAD_ARGUMENTS", f"{operation} does not take {extra}")
+        limit, offset = 50 if limit is None else limit, 0 if offset is None else offset
+        if operation == "history":
+            return dict(owner.query("history", {}))
+        if operation == "quality":
+            return {"angle_unit": "deg", **_quality(owner.query("quality", {}))}
+        if operation == "diagnostics":
+            return self._diagnostics(owner.query("diagnostics", {}), key)
+        if operation == "associations":
+            if handle is None:
+                raise ProviderError("BAD_ARGUMENTS", "associations requires handle")
+            made = owner.query("associations", {"handle": self._full(handle)})
+            return {
+                "handle": self._short(made["handle"]),
+                "offset": offset,
+                **{
+                    name: {"total": len(made[name]), "items": list(made[name][offset:offset + limit])}
+                    for name in ("nodes", "elements")
+                },
+            }
+        mesh = self._mesh()
+        if operation == "nodes":
+            ids = sorted(mesh.nodes)
+            items = [{"id": i, "position": [float(x) for x in mesh.nodes[i]]} for i in ids[offset:offset + limit]]
+            total = len(ids)
+        else:
+            tables = (("quad", mesh.quads), ("triangle", mesh.tris), ("beam", mesh.beams))
+            keys = sorted((i, kind) for kind, table in tables for i in table)
+            lookup = dict(tables)
+            items = [{"id": i, "kind": kind, "connectivity": list(lookup[kind][i])}
+                     for i, kind in keys[offset:offset + limit]]
+            total = len(keys)
+        return {"units": {"length": "m"}, "total": total, "offset": offset, "items": items}
+
+    @staticmethod
+    def _diagnostics(made, key):
+        from json import dumps
+
+        value, path = made, []
+        for part in () if key is None else key.split("."):
+            if not isinstance(value, Mapping) or part not in value:
+                raise ProviderError("NOT_FOUND", f"no diagnostics key {key!r}")
+            value = value[part]
+            path.append(part)
+        if len(dumps(value)) <= _MAX_DIAGNOSTICS:
+            return {"key": key, "value": value}
+        if not isinstance(value, Mapping):
+            raise ProviderError("RESULT_TOO_LARGE", f"the diagnostics value {key!r} is too large to return")
+        return {"key": key, "too_large": True,
+                "keys": {".".join([*path, str(name)]): len(dumps(item)) for name, item in value.items()}}
+
+    def _plan(self, commands):
+        from .automation import MeshCommandBatch
+
+        owner = self._bound()
+        batch = MeshCommandBatch.from_dict({
+            "protocol_version": 1,
+            "request_id": f"mcp-{next(self._requests)}",
+            "session_id": str(owner.session_id),
+            "model_id": str(owner.geometry.model_id),
+            "expected_geometry_revision": owner.geometry.revision,
+            "expected_state_revision": owner.state_revision,
+            "commands": [{**item, "arguments": self._full(item["arguments"])} for item in commands],
+        })
+        controls = owner.summary()["controls"]
+        plan = owner.plan(batch)
+        self._plans[plan.digest] = plan
+        while len(self._plans) > _MAX_PLANS:
+            del self._plans[next(iter(self._plans))]
+        made = plan.to_dict()
+        summary = made["candidate_summary"]
+        result = {
+            "digest": plan.digest,
+            "state_revision": plan.state_revision,
+            "action": plan.history_action,
+            "candidate": {
+                name: summary[name]
+                for name in ("present", "stale", "order", "nodes", "quads", "tris", "beams", "couplings")
+                if name in summary
+            },
+        }
+        if "quality" in summary:
+            result["candidate"]["quality"] = _quality(summary["quality"])
+            diagnostics = summary["hybrid_diagnostics"]
+            for name in ("certification_mode", "certifiable", "seeding_release", "structured_layout_status"):
+                if diagnostics.get(name) is not None:
+                    result["candidate"][name] = diagnostics[name]
+            used = diagnostics.get("strategy_by_face", {})
+            result["candidate"]["faces_by_strategy"] = {
+                value: sum(item == value for item in used.values()) for value in sorted(set(used.values()))
+            }
+        refinements = []
+        for command in made["commands"]:
+            if command["operation"] == "configure":
+                controls = {**controls, **command["arguments"]}
+            elif command["operation"] == "upsert_refinement":
+                refinements.append(self._short(command["arguments"]))
+        if plan.history_action == "commit":
+            result["settings"] = {
+                "target_size_m" if name == "target_size" else name: controls[name] for name in _SETTINGS
+            }
+        if refinements:
+            result["refinements_m"] = refinements
+        inputs = made["resolved_inputs"]
+        result["inputs"] = {name: _capped(self._short(items)) for name, items in inputs.items()}
+        return result
+
+    def _apply(self, digest):
+        owner = self._bound()
+        plan = self._plans.get(digest)
+        if plan is None:
+            raise ProviderError("UNKNOWN_PLAN", "no kept plan has this digest; plan again")
+        made = owner.apply(plan).to_dict()
+        self._digest = made["mesh_digest"]
+        return {
+            "state_revision": made["state_revision_after"],
+            "mesh": made["summary"],
+            "unsaved_mesh": self._dirty(),
+            "history": {"position": made["history_position"], "size": made["history_size"]},
+        }
+
+    def _write(self, path, overwrite=False):
+        from .serialize import save_mesh
+
+        mesh = self._mesh()
+        target = self._context["resolve_write"](path, overwrite)
+        save_mesh(target, mesh, overwrite=overwrite)
+        self._mesh_path, self._saved_digest = path, self._digest
+        return {"written": path, "stale": self._bound().summary()["mesh"]["stale"]}
