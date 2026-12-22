@@ -702,22 +702,21 @@ def _targeted_reseed(
     # matter is decided on scalar lifts.
     screened = lift_rows(domain, uv)
     near = None
-    if screened is not None and screened[1].all():
+    if (screened is not None and screened[1].all() and target_size > 1.0e-100
+            and triangles.min() >= 0 and triangles.max() < len(uv)):
         near, _, extra = screened
         band = 1.0e-12 * (extra + float(np.abs(near).max())) + 1.0e-9 * float(target_size)
         suspects = set(suspect_triangles(near, triangles, 12.0).tolist())
-        if cancellation_check is not None:
-            for _ in range(0, len(triangles), 256):
-                cancellation_check("quad-first:adaptive-reseed-audit")
-        if isinstance(domain, CylindricalQuadDomain):
-            domain.chart._current()
         if not suspects:
+            if cancellation_check is not None:
+                for _ in range(0, len(triangles), 256):
+                    cancellation_check("quad-first:adaptive-reseed-audit")
             return np.empty((0, 2), dtype=float)
     xyz = np.asarray([domain.lift(point) for point in uv], dtype=float)
     incident: dict[tuple[int, int], list[int]] = {}
     defects: list[tuple[float, int]] = []
     for row, (a, b, c) in enumerate(triangles):
-        if near is None and cancellation_check is not None and row % 256 == 0:
+        if cancellation_check is not None and row % 256 == 0:
             cancellation_check("quad-first:adaptive-reseed-audit")
         for u, v in ((a, b), (b, c), (c, a)):
             incident.setdefault(tuple(sorted((int(u), int(v)))), []).append(row)
@@ -759,7 +758,7 @@ def _targeted_reseed(
         if near is not None:
             away = near - position
             others = xyz[np.sqrt(np.einsum("ij,ij->i", away, away)) <= .30 * h_local + band]
-        if any(float(np.linalg.norm(position - other)) < .30 * h_local for other in others):
+        if len(others) and min(float(np.linalg.norm(position - other)) for other in others) < .30 * h_local:
             continue
         if any(float(np.linalg.norm(position - other)) < .45 * h_local
                for other in made_xyz):

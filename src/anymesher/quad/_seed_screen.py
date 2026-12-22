@@ -7,6 +7,12 @@ every deciding comparison is outside a guard band that covers the rounding
 differences between batched and one-row evaluation.  Anything closer is
 reported as undecided and the caller replays its original scalar predicate, so
 the accepted points and their order do not depend on this module.
+
+The screen declines (and the scalar code runs) for custom domains or size
+fields, for magnitudes whose squares could overflow or underflow, and whenever
+batched arithmetic raises any floating-point condition the caller could see.
+A cancellation callback may cancel or change the source geometry, which the
+bound domain detects; changing the size field from inside it is unsupported.
 """
 from __future__ import annotations
 
@@ -23,8 +29,16 @@ _RELATIVE_BAND = 1.0e-9   # of the largest local size
 _ABSOLUTE_BAND = 1.0e-12  # of the coordinate scale (several thousand ulps)
 _PAIR_CHUNK = 1_000_000
 _CELL_LIMIT = 4_000_000
+_LARGEST, _SMALLEST = 1.0e100, 1.0e-100  # squares stay normal floats
+_SIZE_AT = SizeField.size_at
 
 REJECT, KEEP, UNDECIDED = 0, 1, 2
+
+
+def _strict_arithmetic():
+    """Raise where scalar code could warn, raise or call back under the caller's settings."""
+    return np.errstate(divide="raise", over="raise", invalid="raise",
+                       under="ignore" if np.geterr()["under"] == "ignore" else "raise")
 
 
 def lift_rows(domain, uv):
@@ -37,15 +51,18 @@ def lift_rows(domain, uv):
     uv = np.asarray(uv, dtype=float).reshape((-1, 2))
     if type(domain) is PlanarQuadDomain:
         axes = [np.asarray(row, dtype=float) for row in (domain.origin, domain.x_hat, domain.y_hat)]
-        with np.errstate(all="ignore"):
-            xyz = axes[0] + uv[:, :1] * axes[1] + uv[:, 1:] * axes[2]
+        try:
+            with _strict_arithmetic():
+                xyz = axes[0] + uv[:, :1] * axes[1] + uv[:, 1:] * axes[2]
+        except FloatingPointError:
+            return None
         valid = np.ones(len(uv), dtype=bool)
         extra = float(np.abs(axes[0]).max()) + (float(np.abs(uv).max()) if len(uv) else 0.0)
     elif type(domain) is CylindricalQuadDomain:
         chart = domain.chart
         try:
             chart._current()
-            with np.errstate(all="ignore"):
+            with _strict_arithmetic():
                 parameters = uv / (chart.circumferential_length, chart.axial_length)
             valid = ((parameters >= 0.0) & (parameters <= 1.0)).all(axis=1)
             geometry = chart.face_chart.geometry
@@ -57,12 +74,14 @@ def lift_rows(domain, uv):
                      + abs(float(surface.height)))
             xyz = np.zeros((len(uv), 3))
             if valid.any():
-                xyz[valid] = chart.evaluate(uv[valid])
-        except (MeshError, AttributeError, KeyError, TypeError, ValueError):
+                with _strict_arithmetic():
+                    xyz[valid] = chart.evaluate(uv[valid])
+        except (MeshError, AttributeError, KeyError, TypeError, ValueError, FloatingPointError):
             return None
     else:
         return None
-    if not np.isfinite(uv).all() or not np.isfinite(xyz).all() or not np.isfinite(extra):
+    # Written so that NaN fails every comparison.
+    if not (extra < _LARGEST and (np.abs(uv) < _LARGEST).all() and (np.abs(xyz) < _LARGEST).all()):
         return None
     return xyz, valid, extra
 
@@ -96,7 +115,9 @@ class SeedScreen:
         self.clearance = clearance
         self.cells: dict[tuple[int, int, int], list[tuple[float, float, float, float]]] = {}
         self.ready = False
-        if size_field is not None and type(size_field) is not SizeField:
+        if size_field is not None and (
+                type(size_field) is not SizeField or "size_at" in vars(size_field)
+                or SizeField.size_at is not _SIZE_AT):
             return
         rows = [np.asarray(ring, dtype=float).reshape((-1, 2)) for ring in rings]
         made = lift_rows(domain, np.concatenate(rows))
@@ -112,7 +133,8 @@ class SeedScreen:
                                          if size_field is not None else 0.0))
         self.band = _RELATIVE_BAND * self.largest + _ABSOLUTE_BAND * self.scale
         # A band that is not small against the sizes would decide nothing.
-        self.ready = np.isfinite(self.band) and self.band < 1.0e-3 * self.largest
+        self.ready = (_SMALLEST < self.largest < _LARGEST
+                      and self.band < 1.0e-3 * self.largest)
 
     def current(self):
         """The source check each scalar lift makes."""
@@ -123,6 +145,13 @@ class SeedScreen:
         """Rows ``(x, y, z, size, state)`` for candidates, or ``None``."""
         if not self.ready:
             return None
+        try:
+            with _strict_arithmetic():
+                return self._prepare(uv)
+        except FloatingPointError:
+            return None
+
+    def _prepare(self, uv):
         made = lift_rows(self.domain, uv)
         if made is None:
             return None
@@ -133,7 +162,7 @@ class SeedScreen:
         if self.field is not None and len(xyz):
             for at in range(0, len(xyz), 4096):
                 sizes[at:at + 4096] = self.field_scale * self.field.size_at(xyz[at:at + 4096])
-        if not np.isfinite(sizes).all() or (len(sizes) and float(sizes.max()) > self.largest * 1.000001):
+        if not ((sizes > _SMALLEST) & (sizes <= self.largest * 1.000001)).all():
             return None
         state = self._boundary_state(xyz, sizes, valid)
         if state is None:
@@ -239,4 +268,5 @@ def suspect_triangles(xyz, triangles, aspect):
     double_area = np.linalg.norm(np.cross(q - p, r - p), axis=1)
     # The cross product loses up to coordinate-rounding times the edge length.
     slack = 1.0e-12 * (float(np.abs(xyz).max()) * np.sqrt(longest) + longest)
-    return np.flatnonzero(~(longest < (1.0 - 1.0e-9) * aspect * (double_area - slack)))
+    sound = (longest > _SMALLEST ** 2) & (longest < (1.0 - 1.0e-9) * aspect * (double_area - slack))
+    return np.flatnonzero(~sound)

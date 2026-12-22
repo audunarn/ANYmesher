@@ -116,6 +116,106 @@ def test_screen_failing_midway_keeps_the_points_already_accepted(monkeypatch):
     assert len(calls) == 2
 
 
+def _direct(domain, outer, size, field=None, **kwargs):
+    polls = []
+    made = seed._adaptive_interior_points(domain, outer, (), size, field, polls.append, **kwargs)
+    return made.shape, made.tobytes(), tuple(polls)
+
+
+def _square(side_x, side_y=None):
+    from anymesher.quad.domain import PlanarQuadDomain
+    side_y = side_x if side_y is None else side_y
+    g = GeometryModel()
+    face = g.add_face(g.add_polyline(g.add_points(
+        ((0, 0, 0), (side_x, 0, 0), (side_x, side_y, 0), (0, side_y, 0))), close=True), surface=None)
+    return g, PlanarQuadDomain.from_geometry(g, face)
+
+
+def _scalar(monkeypatch, call):
+    with monkeypatch.context() as patch:
+        patch.setattr(seed, "lift_rows", lambda *_: None)
+        patch.setattr(screen, "lift_rows", lambda *_: None)
+        return call()
+
+
+def test_a_declined_batch_never_resumes_screening(monkeypatch):
+    """Three batches with only the second declined: the third must see its points."""
+    _, domain = _square(4.0)
+    outer = ((0, 0), (2, -.25), (4, 0), (4.25, 2), (4, 4), (2, 4.25), (0, 4), (-.25, 2))
+
+    def call():
+        return _direct(domain, outer, 1.0, curved_pairs=True)
+
+    expected = _scalar(monkeypatch, call)
+    prepare, calls = screen.SeedScreen.prepare, []
+
+    def second_declines(self, uv):
+        calls.append(self.ready)
+        return None if len(calls) == 2 else prepare(self, uv)
+
+    monkeypatch.setattr(screen.SeedScreen, "prepare", second_declines)
+    assert call() == expected
+    assert calls == [True, True, False]
+
+
+@pytest.mark.parametrize("scale", (1.0e155, 1.0e-160))
+def test_extreme_magnitudes_use_the_scalar_code(monkeypatch, scale):
+    _, domain = _square(3.0)
+    # Same chart axes; only the ring rows and target carry the magnitude.
+    outer = tuple((x * scale, y * scale) for x, y in ((0, 0), (1.5, 0), (3, 0), (3, 1), (0, 1)))
+    rings = tuple((x * scale, y * scale) for x, y in ((1, .5), (2, .5)))
+    made = screen.SeedScreen(domain, (outer,), scale, None, 1.0, 0.45)
+    assert not made.ready
+    if scale > 1.0:
+        with np.errstate(all="ignore"):
+            call = lambda: _direct(domain, outer, scale, ring_points=rings)  # noqa: E731
+            assert call() == _scalar(monkeypatch, call)
+
+
+def test_size_errors_and_custom_sizes_stay_scalar():
+    from anymesher.refinement import SizeField
+    geometry, domain = _square(3.0, 2.0)
+    outer = ((0, 0), (1.5, 0), (3, 0), (3, 2), (0, 2))
+    field = SizeField(geometry, 1.0, (refine_at((10000.0, 0.0, 0.0), 0.25),))
+
+    class Stop(Exception):
+        pass
+
+    def stop(label):
+        raise Stop(label)
+
+    with np.errstate(over="raise"), pytest.raises(Stop):
+        seed._adaptive_interior_points(domain, outer, (), 1.0, field, stop)
+    plain = SizeField(geometry, 1.0, ())
+    assert screen.SeedScreen(domain, (outer,), 1.0, plain, 1.0, 0.45).ready
+    plain.size_at = lambda points: np.full(1, 1.0)
+    assert not screen.SeedScreen(domain, (outer,), 1.0, plain, 1.0, 0.45).ready
+
+
+def _audit(points, triangles, size, check, domain=None):
+    from types import SimpleNamespace
+    return seed._targeted_reseed(
+        _square(3.0)[1] if domain is None else domain,
+        SimpleNamespace(points=np.asarray(points, dtype=float), triangles=np.asarray(triangles)),
+        size, None, check)
+
+
+def test_reseed_audit_keeps_the_scalar_order_and_refusals():
+    # Sound triangles: no position is needed after the audit, so no refusal either.
+    geometry, domain = _square(3.0)
+    polls = []
+    assert not len(_audit(((1, 1), (2, 1), (1, 2)), ((0, 1, 2),), 1.0, polls.append, domain))
+    assert polls == ["quad-first:adaptive-reseed-audit"]
+    # An invalid row index is reported after its audit poll, as before.
+    polls.clear()
+    with pytest.raises(IndexError):
+        _audit(((0, 0), (1, 0), (0, 1)), ((0, 1, 4),), 1.0, polls.append)
+    assert polls == ["quad-first:adaptive-reseed-audit"]
+    # A leading NaN distance leaves ``min`` undecided, as in the original scan.
+    points = ((float("nan"), 0), (0, 0), (3, 0), (0, .05))
+    assert len(_audit(points, ((1, 2, 3),), 10.0, None)) == 1
+
+
 def test_rows_near_a_threshold_are_undecided():
     geometry, face = _planar()
     from anymesher.quad.domain import PlanarQuadDomain
