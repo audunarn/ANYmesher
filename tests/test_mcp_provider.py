@@ -12,7 +12,8 @@ from anygeometry.automation import select_entities
 
 from anymesher.automation import describe_capabilities
 from anymesher.mcp_provider import provider
-from anymesher.serialize import load_mesh, mesh_from_dict
+from anymesher import Mesh
+from anymesher.serialize import _ID_TABLES, load_mesh, mesh_from_dict, mesh_to_dict
 
 TARGET = "anymesher.mcp_provider:provider"
 FACE = {"kind": "face", "id": 1}
@@ -533,16 +534,21 @@ def test_an_unverified_mesh_says_so_until_a_new_one_is_made(session, tmp_path):
     assert refusal(session, "open", ask) == "UNVERIFIED_MESH"
     assert session.call("open", {**ask, "accept_unverified": True})["geometry_match"] == "unverified"
     assert session.call("summary", {})["geometry_match"] == "unverified"
-    for query in ({"operation": "associations", "handle": FACE}, {"operation": "nodes"}):
+    for query in ({"operation": "associations", "handle": FACE}, {"operation": "nodes"}, {"operation": "elements"},
+                  {"operation": "quality"}, {"operation": "diagnostics"}, {"operation": "history"}):
         assert session.call("query", query)["geometry_match"] == "unverified"
+    # A change of the settings only leaves the opened mesh.
+    plan = session.call("plan", {"commands": [command("set", "configure", target_size=m(0.4))]})
+    assert plan["geometry_match"] == "unverified"
+    assert session.call("apply", {"digest": plan["digest"]})["geometry_match"] == "unverified"
     # Writing it again must not make it look verified.
-    session.call("write", {"path": "again.json"})
+    assert session.call("write", {"path": "again.json"})["geometry_match"] == "unverified"
     assert "geometry_sha256" not in json.loads((tmp_path / "again.json").read_text())
     plan = session.call("plan", {"commands": [
         command("set", "configure", target_size=m(0.25), strategy="mapped"), command("mesh", "generate")]})
-    session.call("apply", {"digest": plan["digest"]})
+    assert "geometry_match" not in plan and "geometry_match" not in session.call("apply", {"digest": plan["digest"]})
     assert session.call("summary", {})["geometry_match"] == "exact"
-    session.call("write", {"path": "new.json"})
+    assert "geometry_match" not in session.call("write", {"path": "new.json"})
     assert session.call("open", {"path": "plate.json", "mesh_path": "new.json"})["geometry_match"] == "exact"
     assert "geometry_match" not in session.call("query", {"operation": "nodes"})
 
@@ -569,12 +575,32 @@ def test_a_geometry_that_is_only_saved_again_still_matches(session, tmp_path):
     assert session.call("open", {"path": "again.json", "mesh_path": "mesh.json"})["geometry_match"] == "exact"
 
 
-@pytest.mark.parametrize("table", ["nodes", "quads", "elements_of_face"])
+def test_every_table_of_the_file_is_checked_and_nothing_else():
+    """The checked names are the objects that a mesh file has, less the two free-form ones."""
+
+    written = {name for name, value in mesh_to_dict(Mesh()).items() if isinstance(value, dict)}
+    assert written - {"structural_preparation", "hybrid_diagnostics"} == set(_ID_TABLES)
+
+
+@pytest.mark.parametrize("table", sorted(_ID_TABLES))
 def test_two_spellings_of_one_id_are_refused(session, tmp_path, table):
     published(session)
     session.call("write", {"path": "mesh.json"})
     data = json.loads((tmp_path / "mesh.json").read_text())
-    key = next(iter(data[table]))
-    data[table]["0" + key] = data[table][key]
-    with pytest.raises(ValueError):
+    rows = data[table] or {"1": {"couplings": {"beam_node": 1, "plate_nodes": [2], "weights": [1.0], "eccentricity": [0, 0, 0]},
+                                 "beams": [1, 2], "tris": [1, 2, 3], "activity": 1.0, "thickness_of_face": 0.01,
+                                 "grid_of_face": [[1, 2]], "block_grids_of_face": [[[1, 2]]]}.get(table, [1])}
+    key = next(iter(rows))
+    data[table] = {**rows, "0" + key: rows[key]}
+    with pytest.raises(ValueError, match=f"{table} names one id twice"):
         mesh_from_dict(data)
+
+
+@pytest.mark.parametrize("extra", [{"metadata": {"source": "editor"}}, {"metadata": {"1": "a", "01": "b"}}, {"note": "x"}])
+def test_what_another_program_adds_to_a_mesh_file_is_left_alone(session, tmp_path, extra):
+    published(session)
+    session.call("write", {"path": "mesh.json"})
+    data = json.loads((tmp_path / "mesh.json").read_text())
+    (tmp_path / "more.json").write_text(json.dumps({**data, **extra}))
+    assert mesh_to_dict(load_mesh(tmp_path / "more.json")) == mesh_to_dict(mesh_from_dict(data))
+    assert session.call("open", {"path": "plate.json", "mesh_path": "more.json"})["geometry_match"] == "exact"

@@ -146,13 +146,21 @@ def mesh_to_dict(mesh: Mesh) -> Dict[str, Any]:
     }
 
 
+#: Objects of the file whose keys are ids.  What another program adds is ignored.
+_ID_TABLES = (
+    "nodes", "quads", "tris", "beams", "couplings", "node_of_vertex", "nodes_of_edge", "offset_nodes_of_edge",
+    "elements_of_face", "elements_of_edge", "elements_of_sheet", "elements_of_member", "nodes_of_member",
+    "activity", "grid_of_face", "block_grids_of_face", "thickness_of_face",
+)
+
+
 def _require_exact_numbers(data: Mapping[str, Any]) -> None:
     """Refuse values that the conversions below would accept and change."""
 
-    for name, table in data.items():
-        if isinstance(table, Mapping) and name not in ("structural_preparation", "hybrid_diagnostics"):
-            if len(set(map(int, table))) != len(table):  # "1" and "01"
-                raise MeshError(f"{name} names one id twice")
+    for name in _ID_TABLES:
+        table = data.get(name, {})
+        if len(set(map(int, table))) != len(table):  # "1" and "01"
+            raise MeshError(f"{name} names one id twice")
     nodes = data.get("nodes", {}).values()
     if not (set(map(len, nodes)) <= {3} and set(map(type, chain.from_iterable(nodes))) <= {float, int}
             and all(map(isfinite, chain.from_iterable(nodes)))):

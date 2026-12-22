@@ -447,13 +447,19 @@ class Session:
     def _dirty(self) -> bool:
         return self._digest is not None and self._digest != self._saved_digest
 
-    def _match(self) -> str | None:
+    def _match(self, mesh_digest=None) -> str | None:
         """``exact`` for a mesh made here or proven, ``unverified`` for one opened without proof."""
 
-        if self._digest is None:
+        mesh_digest = mesh_digest or self._digest
+        if mesh_digest is None:
             return None
         found, digest = self._opened
-        return found if digest == self._digest else "exact"
+        return found if digest == mesh_digest else "exact"
+
+    def _doubt(self, mesh_digest=None) -> dict:
+        """What a reply about a mesh that is not proven must say."""
+
+        return {"geometry_match": "unverified"} if self._match(mesh_digest) == "unverified" else {}
 
     def _full(self, value):
         """Add the model id to short handles ``{"kind", "id"}``."""
@@ -656,15 +662,13 @@ class Session:
         if extra:
             raise ProviderError("BAD_ARGUMENTS", f"{operation} does not take {extra}")
         limit, offset = 50 if limit is None else limit, 0 if offset is None else offset
-        identity = self._identity()
+        identity = {**self._identity(), **self._doubt()}
         if operation == "history":
             return {**identity, **owner.query("history", {})}
         if operation == "quality":
             return {**identity, "angle_unit": "deg", **_quality(owner.query("quality", {}))}
         if operation == "diagnostics":
             return {**identity, **self._diagnostics(owner.query("diagnostics", {}), key)}
-        if self._match() not in (None, "exact"):
-            identity["geometry_match"] = self._match()
         # Pages of one mesh carry the same digest.
         identity["mesh_digest"] = None if self._digest is None else self._digest[:12]
         if operation == "associations":
@@ -738,6 +742,7 @@ class Session:
             "digest": plan.digest,
             "state_revision": plan.state_revision,
             "action": plan.history_action,
+            **self._doubt(summary.get("mesh_digest")),
             "candidate": {
                 name: summary[name]
                 for name in ("present", "stale", "order", "nodes", "quads", "tris", "beams", "couplings")
@@ -783,6 +788,7 @@ class Session:
         return {
             "state_revision": made["state_revision_after"],
             "mesh": made["summary"],
+            **self._doubt(),
             "unsaved_mesh": self._dirty(),
             "history": {"position": made["history_position"], "size": made["history_size"]},
         }
@@ -795,4 +801,4 @@ class Session:
         stamp = _geometry_sha256(self._owner.geometry) if self._match() == "exact" else None
         save_mesh(target, mesh, overwrite=overwrite, geometry_sha256=stamp)
         self._mesh_path, self._saved_digest = path, self._digest
-        return {"written": path, "stale": self._bound().summary()["mesh"]["stale"]}
+        return {"written": path, "stale": self._bound().summary()["mesh"]["stale"], **self._doubt()}
