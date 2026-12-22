@@ -4572,6 +4572,64 @@ class _RepairTrialCache:
                              quality, np.frombuffer(normal.tobytes(), dtype=normal.dtype).reshape(normal.shape))
 
 
+def _repair_node_replies(mesh, geometry, domains_by_face, boundary_midpoints, chart_positions,
+                         cancellation_check):
+    """Opt-in replies for the first quality pass's one-position cylinder projections, or None."""
+    from ._projection_options import requested_workers  # stdlib only: nothing else is loaded
+    if requested_workers() < 2:
+        return None
+    from ._projection_batches import native_mesh, plain_body, plain_point, prefetch_node_projections, usable
+    if not usable(geometry):  # native owner and no ambient geometry context: else no mesh scan
+        return None
+    # Only a native passive Mesh with plain containers is read; anything custom is left
+    # to the unchanged serial loop (no property, descriptor or protocol runs here).
+    if (not native_mesh(mesh, "nodes", "quads", "elements_of_face")
+            or type(domains_by_face) is not dict or type(boundary_midpoints) is not dict
+            or type(chart_positions) is not dict):
+        return None
+    nodes, quads = mesh.nodes, mesh.quads
+    rows_of = {}
+    domains = []
+    try:
+        for face_id, elements in mesh.elements_of_face.items():
+            if type(face_id) is not int or type(elements) is not list:
+                return None
+            domain = domains_by_face.get(face_id)
+            if type(domain) is not CylindricalQuadDomain:
+                continue
+            rows, seen = [], set()
+            for element in elements:
+                if type(element) is not int:
+                    return None
+                body = quads.get(element)
+                if body is None:
+                    continue
+                if not plain_body(body, (4, 8)):
+                    return None
+                for index, first in enumerate(body):
+                    second = body[(index + 1) % len(body)]
+                    if (min(first, second), max(first, second)) in boundary_midpoints:
+                        continue
+                    for node in (first, second):
+                        if node in seen:
+                            continue
+                        seen.add(node)
+                        position = nodes[node]
+                        if not plain_point(position):
+                            return None
+                        cached = chart_positions.get((face_id, node))
+                        if cached is None or not np.array_equal(cached[0], position):
+                            rows.append(np.array([position], dtype=float))
+            if rows:
+                rows_of[id(domain)] = rows
+                domains.append(domain)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return None  # the unchanged serial loop raises the same error where it belongs
+    poll = (lambda label: None) if cancellation_check is None else (
+        lambda label: _check_cancellation(cancellation_check, "quad-first:quality-repair"))
+    return prefetch_node_projections(geometry, domains, lambda domain: rows_of[id(domain)], poll=poll)
+
+
 def _repair_quad_first_quality(
     mesh, geometry, domains_by_face, cancellation_check=None,
     protected_interior_nodes=(),
@@ -4615,13 +4673,20 @@ def _repair_quad_first_quality(
     for key, (position, chart) in (projected_rims or {}).items():
         chart_positions[key] = np.asarray(position), np.asarray(chart)
 
+    node_replies = _repair_node_replies(
+        mesh, geometry, domains_by_face, boundary_midpoints, chart_positions, cancellation_check)
+
     def node_chart(face_id: int, node_id: int) -> np.ndarray:
         key = (int(face_id), int(node_id))
         position = np.asarray(mesh.nodes[node_id], dtype=float)
         cached = chart_positions.get(key)
         if cached is not None and np.array_equal(cached[0], position):
             return cached[1]
-        chart = np.asarray(domains_by_face[face_id].project(position), dtype=float)
+        chart = None if node_replies is None else node_replies.project_one(
+            domains_by_face[face_id], position)
+        if chart is None:
+            chart = domains_by_face[face_id].project(position)
+        chart = np.asarray(chart, dtype=float)
         chart_positions[key] = (position.copy(), chart)
         return chart
 
@@ -5873,6 +5938,32 @@ def _quad_first_execute_faces(
             if reserve:
                 error._transition_faces = _moved_quad_faces(face_q5)
 
+    def face_seed_registry(domain):
+        face_h = quad_size_field.face_target(domain.face_id)
+        # The registry (and its shared canonical chains) is one for the call;
+        # a plate with its own target sees it under that target.
+        return face_h, (
+            registry if face_h == h else replace(registry, target_size=float(face_h))
+        )
+
+    def rim_batches(domain):
+        from .quad.seed import rim_projection_batches
+        face_h, face_registry = face_seed_registry(domain)
+        return rim_projection_batches(
+            domain, face_registry, face_h, station_objects, layout_policy=layout_policy,
+            source_aligned_cut=point_seed_cuts.get(domain.face_id))
+
+    # Opt-in (ANYMESHER_PROJECTION_WORKERS): independent owner projection
+    # batches of exact cylindrical rims, computed ahead and consumed one-shot
+    # by the unchanged sequential seeding below. None keeps the serial path.
+    projection_replies = None
+    from ._projection_options import requested_workers  # stdlib only; disabled/invalid loads nothing else
+    if smart_mapped is None and requested_workers() >= 2:
+        from ._projection_batches import prefetch_rim_projections
+        projection_replies = prefetch_rim_projections(
+            geometry, domains, rim_batches,
+            poll=lambda label: _check_cancellation(cancellation_check, label))
+
     for domain in domains:
         refusal.domain = domain
         _check_cancellation(cancellation_check, "quad-first:face-seed")
@@ -5896,13 +5987,10 @@ def _quad_first_execute_faces(
         rim_rows = {}
         if smart_mapped is None and type(domain) in (CylindricalQuadDomain, ConicalQuadDomain):
             seed_extra["_rim_projections"] = station_objects, rim_rows
-        face_h = quad_size_field.face_target(domain.face_id)
+            if projection_replies is not None and type(domain) is CylindricalQuadDomain:
+                seed_extra["_projection_replies"] = projection_replies
+        face_h, face_registry = face_seed_registry(domain)
         face_field = quad_size_field.face_view(domain.face_id)
-        # The registry (and its shared canonical chains) is one for the call;
-        # a plate with its own target sees it under that target.
-        face_registry = (
-            registry if face_h == h else replace(registry, target_size=float(face_h))
-        )
         seed = timed_quad_call("seeding",
             build_planar_quad_seed if smart_mapped is None else smart_mapped.seed_builder,
             geometry,

@@ -125,6 +125,7 @@ def _physical_owner_normal(
     face_id: int,
     face_use_ids: Mapping[int, Sequence[int]],
     projected_uv=None,
+    _scalar_replies=None,
 ) -> tuple[float, float, float]:
     uses = tuple(int(value) for value in face_use_ids.get(face_id, ()))
     if not uses:
@@ -153,7 +154,10 @@ def _physical_owner_normal(
     centroid = np.mean(corners, axis=0)
     try:
         if projected_uv is None:
-            _projected, uv, _distance = geometry.project_to_face(face_id, centroid)
+            reply = None if _scalar_replies is None else _scalar_replies.take_scalar(
+                geometry, face_id, centroid)
+            _projected, uv, _distance = (
+                geometry.project_to_face(face_id, centroid) if reply is None else reply)
         else:
             uv = projected_uv
         geometric = np.asarray(geometry.face_normal(face_id, *uv), dtype=float)
@@ -228,6 +232,60 @@ def _shell_owner_projection_uv(geometry, mesh, face_by_element):
         return {}
 
 
+_NATIVE_OWNER_NORMAL = _physical_owner_normal  # only this function is ever handed replies
+
+
+def _scalar_owner_replies(geometry, mesh, face_by_element, face_use_ids, projected_uv):
+    """Opt-in worker answers for the scalar owner projections of ordinary cylinders, or None.
+
+    Requests exactly the original ``project_to_face(face_id, centroid)`` calls that
+    ``_physical_owner_normal`` will make (same centroid expression on identical
+    arrays, same order); nothing is inserted into ``projected_uv`` or the trace.
+    Only standard, unparameterized ``Cylinder`` faces qualify, and nothing is
+    scanned unless the model, consumer, ``np.mean`` and mesh are the native passive
+    ones with plain ids and exact float64 ``(3,)`` coordinates (else decline: the
+    original loop runs, so no custom protocol is called speculatively).
+    """
+    from ._projection_options import requested_workers  # stdlib only
+    if requested_workers() < 2 or type(mesh) is not Mesh:
+        return None  # disabled or invalid configuration loads nothing
+    if _physical_owner_normal is not _NATIVE_OWNER_NORMAL:
+        return None
+    from anygeometry import Cylinder
+    from ._projection_batches import (
+        native_mean, native_mesh, plain_body, plain_point, prefetch_scalar_projections, scalar_usable)
+    if (not scalar_usable(geometry) or not native_mean()
+            or not native_mesh(mesh, "nodes", "quads", "tris")
+            or type(face_by_element) is not dict or type(face_use_ids) is not dict
+            or type(projected_uv) is not dict):
+        return None
+    nodes, quads, tris = mesh.nodes, mesh.quads, mesh.tris
+    requests, cylinder = [], {}
+    try:
+        for element_id in sorted({**quads, **tris}):
+            if type(element_id) is not int:
+                return None
+            face_id = face_by_element[element_id]
+            if projected_uv.get(element_id) is not None or not face_use_ids.get(face_id):
+                continue
+            if face_id not in cylinder:
+                face = geometry.faces[face_id]
+                cylinder[face_id] = type(face.surface) is Cylinder and face.parameterization is None
+            if cylinder[face_id]:
+                # Mesh.corners_of: quad corners win over a same-id triangle's.
+                body, count, widths = ((quads[element_id], 4, (4, 8)) if element_id in quads
+                                       else (tris[element_id], 3, (3, 6)))
+                if not plain_body(body, widths):
+                    return None
+                rows = [nodes[node] for node in body[:count]]
+                if not all(plain_point(row) for row in rows):
+                    return None
+                requests.append((face_id, np.mean(np.asarray(rows, dtype=float), axis=0)))
+    except (AttributeError, KeyError, MeshError, TypeError, ValueError):
+        return None  # the original loop reports its own authority error
+    return prefetch_scalar_projections(geometry, requests, poll=lambda label: None)
+
+
 def _shell_owner_authority(
     geometry: GeometryModel,
     mesh: Mesh,
@@ -261,6 +319,12 @@ def _shell_owner_authority(
         _trace.update(face_by_element=face_by_element, face_use_ids=face_use_ids,
                       projected_uv=projected_uv)
     selected = None if _element_ids is None else set(_element_ids)
+    # Opt-in workers answer only the scalar projections still to run (full pass only).
+    replies = None if selected is not None else _scalar_owner_replies(
+        geometry, mesh, face_by_element, face_use_ids, projected_uv)
+    # Replies go only to the original consumer; a replaced one keeps its original kwargs.
+    extra = ({"_scalar_replies": replies}
+             if replies is not None and _physical_owner_normal is _NATIVE_OWNER_NORMAL else {})
     normals = {
         element_id: _physical_owner_normal(
             geometry,
@@ -269,6 +333,7 @@ def _shell_owner_authority(
             face_id=face_by_element[element_id],
             face_use_ids=face_use_ids,
             projected_uv=projected_uv.get(element_id),
+            **extra,
         )
         for element_id in sorted(mesh.shells)
         if selected is None or element_id in selected
