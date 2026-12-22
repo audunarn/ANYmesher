@@ -64,6 +64,8 @@ def _edge_key(a: int, b: int) -> EdgeKey:
 
 
 def _int_or_err(value: Any, name: str) -> int:
+    if type(value) is int:
+        return value
     if isinstance(value, bool) or not isinstance(value, int):
         raise MeshError(f"{name} must be an integer")
     return value
@@ -84,6 +86,14 @@ def _check_position(pos: Sequence[float]) -> tuple[float, float]:
 
 def _cell_edges(body: tuple[int, int, ...]) -> list[EdgeKey]:
     return [_edge_key(body[i], body[(i + 1) % len(body)]) for i in range(len(body))]
+
+
+def _has_edge(body: tuple[int, int, ...], k: EdgeKey) -> bool:
+    a, b = k
+    if a not in body or b not in body:
+        return False
+    i = body.index(a)
+    return body[i - 1] == b or body[(i + 1) % len(body)] == b
 
 
 # ---------------------------------------------------------------------------
@@ -350,9 +360,10 @@ class QuadMeshState:
 
     def position(self, n: Any) -> tuple[float, float]:
         nid = _int_or_err(n, "node")
-        if nid not in self._pos:
+        found = self._pos.get(nid)
+        if found is None:
             raise StaleHandleError(f"node {nid} is not a live node in this state")
-        return self._pos[nid]
+        return found
 
     def cell(self, cid: Any) -> tuple[int, int, ...]:
         c = _int_or_err(cid, "cell")
@@ -371,7 +382,8 @@ class QuadMeshState:
 
     def edge_cells(self, key: Any) -> tuple[int, ...]:
         k = _edge_key(_int_or_err(key[0], "edge[0]"), _int_or_err(key[1], "edge[1]"))
-        return tuple(sorted(self._edge_to_cells.get(k, ())))
+        cells = self._edge_to_cells.get(k, ())
+        return tuple(sorted(cells)) if len(cells) > 1 else tuple(cells)
 
     def neighbors_at(self, n: Any) -> tuple[EdgeKey, ...]:
         nid = _int_or_err(n, "node")
@@ -639,39 +651,12 @@ class QuadMeshState:
             self._pos[n] = p
 
         for cid in sorted(delta.remove_cells):
-            body = self._cells[cid]
-            norm = tuple(sorted(body))
-            if self._body_to_cell.get(norm) == cid:
-                del self._body_to_cell[norm]
-            for k in _cell_edges(body):
-                inc = self._edge_to_cells.get(k)
-                if inc is not None:
-                    inc.discard(cid)
-                    # Only prune the node-adjacency of an edge that lost its
-                    # LAST incident cell; other cells may still cover it.
-                    if not inc:
-                        del self._edge_to_cells[k]
-                        self._node_edges.get(k[0], set()).discard(k)
-                        self._node_edges.get(k[1], set()).discard(k)
-            self._cells.pop(cid, None)
-            removed_kind = self._kind.pop(cid, None)
-            if removed_kind is not None:
-                self._kind_count[removed_kind] -= 1
-
+            self._drop_cell(cid)
         for cid in sorted(delta.add_cells):
             body = delta.add_cells[cid]
-            self._body_to_cell[tuple(sorted(body))] = cid
-            for i in range(len(body)):
-                k = _edge_key(body[i], body[(i + 1) % len(body)])
-                self._edge_to_cells.setdefault(k, set()).add(cid)
-                self._node_edges.setdefault(k[0], set()).add(k)
-                self._node_edges.setdefault(k[1], set()).add(k)
-            self._cells[cid] = body
-            added_kind = delta.add_cell_kinds.get(
+            self._put_cell(cid, body, delta.add_cell_kinds.get(
                 cid, "Q4" if len(body) == 4 else "T3"
-            )
-            self._kind[cid] = added_kind
-            self._kind_count[added_kind] += 1
+            ))
 
         self._front.difference_update(delta.remove_front)
         self._front.update(delta.add_front)
@@ -695,6 +680,72 @@ class QuadMeshState:
         if delta.add_cells:
             self._next_cell_id = max(self._next_cell_id, max(delta.add_cells) + 1)
         self._generation += 1
+
+    def _drop_cell(self, cid: int) -> None:
+        body = self._cells[cid]
+        norm = tuple(sorted(body))
+        if self._body_to_cell.get(norm) == cid:
+            del self._body_to_cell[norm]
+        for k in _cell_edges(body):
+            inc = self._edge_to_cells.get(k)
+            if inc is not None:
+                inc.discard(cid)
+                # Only prune the node-adjacency of an edge that lost its
+                # LAST incident cell; other cells may still cover it.
+                if not inc:
+                    del self._edge_to_cells[k]
+                    self._node_edges.get(k[0], set()).discard(k)
+                    self._node_edges.get(k[1], set()).discard(k)
+        self._cells.pop(cid, None)
+        removed_kind = self._kind.pop(cid, None)
+        if removed_kind is not None:
+            self._kind_count[removed_kind] -= 1
+
+    def _put_cell(self, cid: int, body: tuple[int, int, ...], kind: str) -> None:
+        self._body_to_cell[tuple(sorted(body))] = cid
+        for k in _cell_edges(body):
+            self._edge_to_cells.setdefault(k, set()).add(cid)
+            self._node_edges.setdefault(k[0], set()).add(k)
+            self._node_edges.setdefault(k[1], set()).add(k)
+        self._cells[cid] = body
+        self._kind[cid] = kind
+        self._kind_count[kind] += 1
+
+    def _merge_pair(self, first: int, second: int, quad: tuple[int, int, int, int]) -> int | None:
+        """Commit two T3 cells as their union ``quad``; return the new cell id.
+
+        The plain front step, without the staging and the general checks of a
+        transaction.  It makes the same edits in the same order, so the state
+        ends up identical.  Returns ``None``, with nothing changed, whenever a
+        transaction could refuse the step or poll for cancellation.
+        """
+        if type(self) is not QuadMeshState or self._is_cancelled is not None or self._front_bits:
+            return None
+        if tuple(sorted(quad)) in self._body_to_cell or not all(n in self._pos for n in quad):
+            return None
+        kept = set(_cell_edges(quad))
+        touched = set(_cell_edges(self._cells[first])) | set(_cell_edges(self._cells[second])) | kept
+        if len(touched) != 5 or not self._prot_edges.isdisjoint(touched - kept):
+            return None
+        add_front: set[EdgeKey] = set()
+        remove_front: set[EdgeKey] = set()
+        for k in sorted(touched):
+            residual = 0
+            for cid in self._edge_to_cells.get(k, ()):
+                if cid != first and cid != second and self._kind[cid] == "T3":
+                    residual += 1
+            if (residual == 1) != (k in self._front):
+                (add_front if residual == 1 else remove_front).add(k)
+
+        for cid in sorted((first, second)):
+            self._drop_cell(cid)
+        new_id = self._next_cell_id
+        self._put_cell(new_id, quad, "Q4")
+        self._front.difference_update(remove_front)
+        self._front.update(add_front)
+        self._next_cell_id = new_id + 1
+        self._generation += 1
+        return new_id
 
 
 # ---------------------------------------------------------------------------
@@ -786,14 +837,10 @@ class View:
             k = _edge_key(_int_or_err(key[0], "edge[0]"), _int_or_err(key[1], "edge[1]"))
         except (MeshError, StaleHandleError):
             return ()
-        inc = set(self._base.edge_cells(k))
-        net = self._touched().get(k)
-        if net:
-            for cid, sign in net.items():
-                if sign > 0:
-                    inc.add(cid)
-                elif sign < 0:
-                    inc.discard(cid)
+        # The net change of :meth:`Delta.touched_map`, for this edge only.
+        delta = self._delta
+        inc = {cid for cid in self._base._edge_to_cells.get(k, ()) if cid not in delta.remove_cells}
+        inc.update(cid for cid, body in delta.add_cells.items() if _has_edge(body, k))
         return tuple(sorted(inc))
 
     def neighbors_at(self, n: Any) -> tuple[EdgeKey, ...]:

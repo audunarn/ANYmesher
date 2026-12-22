@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The guided front commits a plain "two triangles become one quad" step directly, and candidate reads of edge
+  incidence no longer rebuild the map of all staged changes. Meshes, reports and refusals are unchanged.
 - The Q4 pair graph and the guided front share one batched test of which triangle pairs form an admissible quad.
   Pairs close to a quality limit still use the scalar test. Meshes, reports and refusals are unchanged.
 - The quad optimizer checks each node move on the cells around that node once the whole face has passed, instead of
