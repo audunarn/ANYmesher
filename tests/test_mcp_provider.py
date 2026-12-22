@@ -12,7 +12,7 @@ from anygeometry.automation import select_entities
 
 from anymesher.automation import describe_capabilities
 from anymesher.mcp_provider import provider
-from anymesher.serialize import load_mesh
+from anymesher.serialize import load_mesh, mesh_from_dict
 
 TARGET = "anymesher.mcp_provider:provider"
 FACE = {"kind": "face", "id": 1}
@@ -479,3 +479,102 @@ def test_large_finite_coordinates_are_read():
 
     made = mesh_from_dict({"format": "anymesher.mesh", "version": 3, "nodes": {"1": [1e308, 1e308, 0]}})
     assert made.nodes[1][0] == 1e308
+
+
+# -- the mesh file names its geometry exactly -----------------------------------
+def edited_apart(tmp_path, first, second, build=lambda made: None):
+    """Two copies of one document with different edits: same model id and revision."""
+
+    base = ag.GeometryModel()
+    build(base)
+    ag.write_geometry(tmp_path / "base.json", base)
+    for name, edit in (("one", first), ("two", second)):
+        made = ag.read_geometry(tmp_path / "base.json")
+        edit(made)
+        ag.write_geometry(tmp_path / f"{name}.json", made)
+    one, two = (ag.read_geometry(tmp_path / f"{name}.json") for name in ("one", "two"))
+    assert (one.model_id, one.revision) == (two.model_id, two.revision)
+
+
+def members_in_order(*order):
+    def edit(made):
+        for edge in order:
+            made.add_member([edge])
+    return edit
+
+
+def two_lines(made):
+    for y in (0, 2):
+        made.add_line(*made.add_points(((0, y, 0), (2, y, 0))))
+
+
+def without_stamp(tmp_path, name="mesh.json"):
+    data = json.loads((tmp_path / name).read_text())
+    assert len(data.pop("geometry_sha256")) == 64
+    (tmp_path / "plain.json").write_text(json.dumps(data))
+
+
+def test_a_mesh_with_swapped_members_is_refused(session, tmp_path):
+    edited_apart(tmp_path, members_in_order(1, 2), members_in_order(2, 1), two_lines)
+    published(session, path="one.json")
+    session.call("write", {"path": "mesh.json"})
+    assert session.call("open", {"path": "one.json", "mesh_path": "mesh.json"})["geometry_match"] == "exact"
+    assert refusal(session, "open", {"path": "two.json", "mesh_path": "mesh.json"}) == "MESH_MISMATCH"
+    assert refusal(session, "open", {"path": "two.json", "mesh_path": "mesh.json", "accept_unverified": True}) == "MESH_MISMATCH"
+    without_stamp(tmp_path)
+    assert refusal(session, "open", {"path": "two.json", "mesh_path": "plain.json"}) == "UNVERIFIED_MESH"
+
+
+def test_an_unverified_mesh_says_so_until_a_new_one_is_made(session, tmp_path):
+    published(session)
+    session.call("write", {"path": "mesh.json"})
+    without_stamp(tmp_path)
+    ask = {"path": "plate.json", "mesh_path": "plain.json"}
+    assert refusal(session, "open", ask) == "UNVERIFIED_MESH"
+    assert session.call("open", {**ask, "accept_unverified": True})["geometry_match"] == "unverified"
+    assert session.call("summary", {})["geometry_match"] == "unverified"
+    for query in ({"operation": "associations", "handle": FACE}, {"operation": "nodes"}):
+        assert session.call("query", query)["geometry_match"] == "unverified"
+    # Writing it again must not make it look verified.
+    session.call("write", {"path": "again.json"})
+    assert "geometry_sha256" not in json.loads((tmp_path / "again.json").read_text())
+    plan = session.call("plan", {"commands": [
+        command("set", "configure", target_size=m(0.25), strategy="mapped"), command("mesh", "generate")]})
+    session.call("apply", {"digest": plan["digest"]})
+    assert session.call("summary", {})["geometry_match"] == "exact"
+    session.call("write", {"path": "new.json"})
+    assert session.call("open", {"path": "plate.json", "mesh_path": "new.json"})["geometry_match"] == "exact"
+    assert "geometry_match" not in session.call("query", {"operation": "nodes"})
+
+
+def test_a_mesh_of_an_earlier_revision_is_refused(session, tmp_path):
+    published(session)
+    session.call("write", {"path": "mesh.json"})
+    made = ag.read_geometry(tmp_path / "plate.json")
+    made.add_to_group("plates", [ag.EntityRef("face", 1)])
+    ag.write_geometry(tmp_path / "later.json", made)
+    for accept in (False, True):
+        assert refusal(session, "open", {"path": "later.json", "mesh_path": "mesh.json",
+                                         "accept_unverified": accept}) == "STALE_GEOMETRY"
+
+
+def test_a_geometry_that_is_only_saved_again_still_matches(session, tmp_path):
+    made = ag.GeometryModel()
+    stiffened(made)
+    ag.write_geometry(tmp_path / "made.json", made)
+    published(session, path="made.json", commands=[
+        command("set", "configure", target_size=m(0.3)), command("mesh", "generate")])
+    session.call("write", {"path": "mesh.json"})
+    ag.write_geometry(tmp_path / "again.json", ag.read_geometry(tmp_path / "made.json"))
+    assert session.call("open", {"path": "again.json", "mesh_path": "mesh.json"})["geometry_match"] == "exact"
+
+
+@pytest.mark.parametrize("table", ["nodes", "quads", "elements_of_face"])
+def test_two_spellings_of_one_id_are_refused(session, tmp_path, table):
+    published(session)
+    session.call("write", {"path": "mesh.json"})
+    data = json.loads((tmp_path / "mesh.json").read_text())
+    key = next(iter(data[table]))
+    data[table]["0" + key] = data[table][key]
+    with pytest.raises(ValueError):
+        mesh_from_dict(data)

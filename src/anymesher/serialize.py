@@ -149,6 +149,10 @@ def mesh_to_dict(mesh: Mesh) -> Dict[str, Any]:
 def _require_exact_numbers(data: Mapping[str, Any]) -> None:
     """Refuse values that the conversions below would accept and change."""
 
+    for name, table in data.items():
+        if isinstance(table, Mapping) and name not in ("structural_preparation", "hybrid_diagnostics"):
+            if len(set(map(int, table))) != len(table):  # "1" and "01"
+                raise MeshError(f"{name} names one id twice")
     nodes = data.get("nodes", {}).values()
     if not (set(map(len, nodes)) <= {3} and set(map(type, chain.from_iterable(nodes))) <= {float, int}
             and all(map(isfinite, chain.from_iterable(nodes)))):
@@ -285,14 +289,22 @@ def mesh_from_dict(data: Mapping[str, Any]) -> Mesh:
     return mesh
 
 
-def save_mesh(path: str | Path, mesh: Mesh, *, overwrite: bool = False) -> Path:
-    """Write a mesh to a JSON file."""
+def save_mesh(path: str | Path, mesh: Mesh, *, overwrite: bool = False,
+              geometry_sha256: str | None = None) -> Path:
+    """Write a mesh to a JSON file.
+
+    ``geometry_sha256`` names the geometry document the mesh was made from,
+    exactly.  Readers that do not know the field ignore it.
+    """
 
     destination = Path(path)
     if destination.exists() and not overwrite:
         raise FileExistsError(f"refusing to overwrite existing file: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(mesh_to_dict(mesh), indent=1) + "\n", encoding="utf-8")
+    data = mesh_to_dict(mesh)
+    if geometry_sha256 is not None:
+        data["geometry_sha256"] = geometry_sha256
+    destination.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
     return destination
 
 

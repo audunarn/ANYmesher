@@ -102,10 +102,13 @@ Limits: geometry units must be m; geometry is not edited here (save it from the
 states, 1000 entities per selection. Each unapplied generate keeps its candidate
 mesh in memory until the next `open`. A running generation cannot be cancelled.
 
-A mesh file given to `open` must fit the geometry: its vertex and edge nodes lie
-on it, and the free boundary of every meshed face is that face's edges, holes
-included. Face interiors are not compared. A mesh file does not record the
-meshing scope, so faces and members without any mesh are named in the reply
+A mesh file written here names its geometry document exactly (`geometry_sha256`)
+and opens only with that document. Any other mesh file is refused unless
+`accept_unverified` is set; replies then say `geometry_match: unverified`,
+because its associations may belong to another copy of the model. In both cases
+the vertex and edge nodes must lie on the geometry, and the free boundary of
+every meshed face must be that face's edges, holes included. Face interiors are
+not compared. A mesh file does not record the meshing scope, so faces and members without any mesh are named in the reply
 (`mesh_check`) rather than refused.
 
 `anymesher-gui` opens the mesher: enter a panel, plate or beam, watch it re-mesh

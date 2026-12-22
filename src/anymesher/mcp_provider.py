@@ -92,6 +92,18 @@ def _option(value):
     return value if _size(value) <= _MAX_OPTION else {"omitted_bytes": _size(value)}
 
 
+def _geometry_sha256(geometry) -> str:
+    """Identify a geometry document by everything it stores."""
+
+    import json
+    from hashlib import sha256
+
+    from anygeometry.serialization import to_dict
+
+    text = json.dumps(to_dict(geometry), sort_keys=True, separators=(",", ":"))
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
 def _verify_pair(geometry, mesh):
     """Refuse a mesh that does not fit this geometry, in either direction.
 
@@ -236,6 +248,8 @@ _SCHEMAS = {
     "open": _schema({
         "path": {"type": "string", "description": "geometry document inside the server root; units must be m"},
         "mesh_path": {"type": "string", "description": "mesh JSON of this geometry, optional"},
+        "accept_unverified": {"type": "boolean", "description": "true opens a mesh file that does not name its exact "
+                              "geometry; ask the user first"},
         "discard_changes": {"type": "boolean", "description": "true drops an unsaved mesh"},
     }, ["path"]),
     "summary": _schema(),
@@ -363,8 +377,8 @@ class Provider:
         "Every input length has a unit; all results are SI (m, deg). Geometry is read-only here: edit it "
         "elsewhere, save and open again. Handles are {kind,id}; a short handle means the document open "
         "now: compare model_id and revision in replies, or add model_id to have it checked. A mesh file "
-        "is opened only if its nodes and face boundaries (holes included) fit the geometry; face interiors are "
-        "not compared, faces without mesh are only named.\n"
+        "written here names its exact geometry and opens only with it. Another mesh file needs accept_unverified: "
+        "its boundaries are checked, but replies say geometry_match unverified and associations may be wrong.\n"
         "Limits: geometry units must be m, 64 commands per plan, 8 kept plans, 8 undo states, 1000 entities "
         "per selection (a larger target is refused), long reply lists are cut with totals. Each unapplied "
         "generate keeps its candidate in memory until the next open."
@@ -398,6 +412,8 @@ class Session:
         self._mesh_path: str | None = None
         self._digest: str | None = None
         self._saved_digest: str | None = None
+        # How the opened mesh file relates to the geometry, and that mesh's digest.
+        self._opened: tuple[str | None, str | None] = (None, None)
         self._plans: dict[str, object] = {}
         self._requests = count(1)
 
@@ -430,6 +446,14 @@ class Session:
 
     def _dirty(self) -> bool:
         return self._digest is not None and self._digest != self._saved_digest
+
+    def _match(self) -> str | None:
+        """``exact`` for a mesh made here or proven, ``unverified`` for one opened without proof."""
+
+        if self._digest is None:
+            return None
+        found, digest = self._opened
+        return found if digest == self._digest else "exact"
 
     def _full(self, value):
         """Add the model id to short handles ``{"kind", "id"}``."""
@@ -476,28 +500,44 @@ class Session:
         return mesh
 
     # -- operations ------------------------------------------------------
-    def _open(self, path, mesh_path=None, discard_changes=False):
+    def _open(self, path, mesh_path=None, discard_changes=False, accept_unverified=False):
+        import json
+
         from anygeometry.serialization import read_geometry
 
         from .automation import MeshAutomationSession
-        from .serialize import load_mesh
+        from .serialize import mesh_from_dict
 
         if self._dirty() and not discard_changes:
             raise ProviderError("UNSAVED_CHANGES", "the mesh is not saved; write it or set discard_changes")
         geometry = read_geometry(self._context["resolve_read"](path))
         if geometry.units != "m":
             raise ProviderError("UNSUPPORTED_UNITS", f"mesh controls are in m; the geometry units are {geometry.units!r}")
-        mesh = None
+        mesh = match = None
         if mesh_path is not None:
             source = self._context["resolve_read"](mesh_path)
             try:
-                mesh = load_mesh(source)
+                data = json.loads(source.read_text(encoding="utf-8"))
+                mesh = mesh_from_dict(data)
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:
                 raise ProviderError("INVALID_MESH", f"not a readable mesh: {error}") from error
         owner = MeshAutomationSession(geometry, mesh)
+        if mesh is not None:  # the session above refused another model id or revision
+            stamp = data.get("geometry_sha256")
+            if stamp is not None:
+                if stamp != _geometry_sha256(geometry):
+                    raise ProviderError("MESH_MISMATCH", "the mesh was made from another geometry document with the "
+                                        "same model id and revision")
+                match = "exact"
+            elif accept_unverified:
+                match = "unverified"
+            else:
+                raise ProviderError("UNVERIFIED_MESH", "the mesh file does not name its exact geometry; mesh again, "
+                                    "or ask the user and set accept_unverified")
         checked = None if mesh is None else _verify_pair(geometry, mesh)
         self._owner, self._path, self._mesh_path = owner, path, mesh_path
         self._digest = self._saved_digest = owner.summary()["mesh"]["mesh_digest"]
+        self._opened = (match, self._digest)
         self._plans.clear()
         return {**self._summary(), **({} if checked is None else {"mesh_check": checked})}
 
@@ -520,6 +560,7 @@ class Session:
             "geometry_counts": {key: value for key, value in geometry["entity_counts"].items() if value},
             "controls": self._controls(made["controls"]),
             "mesh": made["mesh"],
+            **({} if self._digest is None else {"geometry_match": self._match()}),
             "history": {key: history[key] for key in ("position", "size", "can_undo", "can_redo")},
         }
 
@@ -622,6 +663,8 @@ class Session:
             return {**identity, "angle_unit": "deg", **_quality(owner.query("quality", {}))}
         if operation == "diagnostics":
             return {**identity, **self._diagnostics(owner.query("diagnostics", {}), key)}
+        if self._match() not in (None, "exact"):
+            identity["geometry_match"] = self._match()
         # Pages of one mesh carry the same digest.
         identity["mesh_digest"] = None if self._digest is None else self._digest[:12]
         if operation == "associations":
@@ -749,6 +792,7 @@ class Session:
 
         mesh = self._mesh()
         target = self._context["resolve_write"](path, overwrite)
-        save_mesh(target, mesh, overwrite=overwrite)
+        stamp = _geometry_sha256(self._owner.geometry) if self._match() == "exact" else None
+        save_mesh(target, mesh, overwrite=overwrite, geometry_sha256=stamp)
         self._mesh_path, self._saved_digest = path, self._digest
         return {"written": path, "stale": self._bound().summary()["mesh"]["stale"]}
