@@ -103,7 +103,7 @@ states, 1000 entities per selection. Each unapplied generate keeps its candidate
 mesh in memory until the next `open`. A running generation cannot be cancelled.
 
 The file of a mesh generated here names its geometry document exactly
-(`geometry_sha256`) and opens only with that document. Any other mesh file is refused unless
+(`geometry_sha256`) and opens only with that document. A mesh file without the hash is refused unless
 `accept_unverified` is set; replies then say `geometry_match: unverified`,
 because its associations may belong to another copy of the model. In both cases
 the vertex and edge nodes must lie on the geometry, and the free boundary of
