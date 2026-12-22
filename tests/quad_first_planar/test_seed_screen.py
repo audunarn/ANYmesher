@@ -233,6 +233,17 @@ def test_reseed_audit_keeps_the_scalar_order_and_refusals():
     assert len(_audit(points, ((1, 2, 3),), 10.0, None)) == 1
 
 
+def test_reseed_offers_the_neighbours_of_a_poor_triangle():
+    # Row 0 is a sliver, rows 1 and 2 share its long and a short edge, row 3 is apart.
+    points = ((0, 0), (2, 0), (1, .05), (1, -1.5), (2, 1.5), (0, 2.5), (1, 2.5), (0, 1.5))
+    rows = ((0, 1, 2), (0, 3, 1), (1, 4, 2), (5, 7, 6))
+    polls = []
+    made = _audit(points, rows, .1, polls.append)
+    assert polls == ["quad-first:adaptive-reseed-audit"] + ["quad-first:adaptive-reseed"] * 3
+    centres = [np.mean(np.asarray(points, dtype=float)[list(row)], axis=0) for row in rows[:3]]
+    assert made.tobytes() == np.asarray(centres).tobytes()
+
+
 def test_rows_near_a_threshold_are_undecided():
     geometry, face = _planar()
     from anymesher.quad.domain import PlanarQuadDomain
@@ -387,6 +398,16 @@ def test_error_settings_made_before_the_call_reach_the_scalar_code(monkeypatch):
         made = call()
         assert made[0] == "refused"
         assert _scalar(monkeypatch, call) == made
+
+
+def test_ring_stations_are_polled_for():
+    # One poll per 256 offered stations, counted here because every other
+    # comparison runs both sides through the same loop.
+    _, domain = _square(4.0, 3.0)
+    outer = ((0, 0), (2, 0), (4, 0), (4, 3), (0, 3))
+    stations = [(1 + (i % 20) * .1, 1 + (i // 20) * .05) for i in range(300)]
+    _, _, polls = _direct(domain, outer, 1.0, ring_points=stations)
+    assert polls == (("quad-first:adaptive-coarse-seed",) * 2 + ("quad-first:adaptive-fine-seed",) * 6)
 
 
 def test_polls_once_before_every_grid_row():
