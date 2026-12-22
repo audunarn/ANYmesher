@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The adaptive quad-first interior seed and its reseed audit settle most distance decisions in batches and
+  leave the rest to the original scalar code, so points, order, refusals and cancellation polls are unchanged for
+  meshes built through the public mesher. Callbacks that change NumPy error settings during a mesh call are not
+  covered.
 - The [Python API](docs/API.md) now exposes `GeometryMutationPolicy`,
   `OverlapPolicy` and `QuadQualityRejected` from the package root. These are
   the existing classes. Regional exports appear in `dir(anymesher)` and
