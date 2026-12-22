@@ -275,6 +275,31 @@ def test_the_optimizer_validates_one_face_in_full_with_the_requested_rule(monkey
     assert all(options == rule for _, options, _ in calls)
 
 
+@pytest.mark.parametrize("refused", (False, True))
+def test_the_transition_pass_is_validated_around_its_own_moves(monkeypatch, refused):
+    calls, real = [], validate.validate_planar_quad_result
+
+    def spy(state, **options):
+        calls.append(sorted(state.cells))
+        if refused and len(calls) == last:
+            raise MeshError("refused")
+        return real(state, **options)
+
+    monkeypatch.setattr(validate, "validate_planar_quad_result", spy)
+    last = None
+    made, snapshot, _ = _optimized(monkeypatch, PlanarMoveCheck, 1, smooth=True)
+    transition = made["transition_quality"]
+    assert made["applied"] and transition["status"] == "APPLIED"
+    moved = set(transition["moved_node_ids"])
+    assert calls[-1] == [cell for cell, body in snapshot["cells"].items() if moved & set(body)]
+    if refused:
+        last = len(calls)
+        calls.clear()
+        again, kept, _ = _optimized(monkeypatch, PlanarMoveCheck, 1, smooth=True)
+        assert again["transition_quality"]["status"] == "REJECTED_VALIDATION"
+        assert kept["generation"] == snapshot["generation"] - 1
+
+
 @pytest.mark.parametrize("disabled", (False, True))
 def test_scoring_stops_once_the_missing_worker_decides_the_report(monkeypatch, disabled):
     from anymesher.quad.quad_tinyad_worker import WorkerNotFoundQ5
@@ -295,6 +320,34 @@ def test_scoring_stops_once_the_missing_worker_decides_the_report(monkeypatch, d
     report = optimize.optimize_quad_state(state, target_size=0.4, max_local_optimizations=8)
     assert (report.status, report.eligible_nodes, report.budget) == ("UNAVAILABLE_SKIPPED", eligible, 8)
     assert eligible > 20 and len(scored) == 1 and len(resolved) == (0 if disabled else 1)
+
+
+@pytest.mark.parametrize("refuse_at", (None, 1, 9))
+def test_the_size_field_is_still_read_at_every_eligible_node(monkeypatch, refuse_at):
+    """Its refusals, such as a NumPy error the caller asked for, do not depend on the worker."""
+    monkeypatch.setenv("ANYMESH_Q5_DISABLE_WORKER", "1")
+    state, read = _state(), []
+
+    class Field:
+        def size_at(self, point):
+            read.append(point)
+            if len(read) == refuse_at:
+                raise FloatingPointError("overflow")
+            return np.array([0.4])
+
+    class Domain:
+        def lift(self, point):
+            return point
+
+    options = dict(target_size=0.4, max_local_optimizations=8, size_field=Field(), domain=Domain())
+    expected = [state.position(node) for node in sorted(state.nodes) if optimize._eligible(state, node)]
+    if refuse_at is None:
+        assert optimize.optimize_quad_state(state, **options).eligible_nodes == len(expected)
+        assert read == expected
+    else:
+        with pytest.raises(FloatingPointError):
+            optimize.optimize_quad_state(state, **options)
+        assert read == expected[:refuse_at]
 
 
 def test_a_missing_worker_is_not_reported_when_nothing_could_improve(monkeypatch):
