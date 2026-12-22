@@ -396,9 +396,14 @@ class CylindricalQuadDomain:
     def project(self, point):
         return self.project_many([point])[0]
 
-    def project_many(self, points):
+    def project_many(self, points, *, _replies=None):
         self.chart._current()
-        projection = _cylinder_chart_projector(self.chart)(np.asarray(points, dtype=float))
+        array = np.asarray(points, dtype=float)
+        # A prefetched reply (opt-in projection workers) answers exactly this
+        # owner request or yields None; every other case is the owner call.
+        projection = None if _replies is None else _replies.take(self, array)
+        if projection is None:
+            projection = _cylinder_chart_projector(self.chart)(array)
         scale = max(float(self.chart.circumferential_length), float(self.chart.axial_length), 1.0)
         if np.any(projection.distances > 1.0e-9 * scale):
             raise MeshError("point is not on the owner cylindrical face")

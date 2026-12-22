@@ -25,7 +25,33 @@ def _project_boundary_station(domain, station):
     project = getattr(domain, "project_station", None)
     return project(station) if callable(project) else domain.project(station.position)
 
-def _project_loop(domain, stations, check, *, strip=False, rim=None):
+def _rim_points(group, canonical):
+    """XYZ rows assembly will publish for ``group`` (shared with the prefetch)."""
+    points = [s.position for s in group]
+    for i, station in enumerate(group):
+        source = canonical[station.key].position
+        if source != station.position:
+            scale = max(1., *map(abs, source), *map(abs, station.position))
+            if not np.allclose(source, station.position, atol=1.e-10*scale, rtol=0.):
+                raise MeshError(f"inconsistent source positions for station {station.key}")
+            points[i] = source
+    return points
+
+
+def rim_projection_batches(domain, registry, target_size, canonical, *,
+                           layout_policy, source_aligned_cut):
+    """Request arrays the ordinary cylindrical seed projects for its outer rim, else None."""
+    if domain.hole_edge_uses or domain.face_id in getattr(registry, "strip_faces", ()):
+        return None
+    if (layout_policy == "adaptive" and source_aligned_cut is None
+            and exceeds_ring_budget(domain.outer_chart, target_size, _FINE_CANDIDATE_BUDGET)):
+        return None
+    stations = registry.outer_stations(domain)
+    return [np.asarray(_rim_points(stations[s:s+32], canonical), dtype=float)
+            for s in range(0, len(stations), 32)]
+
+
+def _project_loop(domain, stations, check, *, strip=False, rim=None, replies=None):
     batch = getattr(domain, "project_many", None)
     if batch is None:
         return tuple(_project_boundary_station(domain, s) for s in stations)
@@ -45,14 +71,13 @@ def _project_loop(domain, stations, check, *, strip=False, rim=None):
             # Incident edges can round their shared endpoint differently.
             # Project precisely the XYZ that assembly will publish. Reject
             # inconsistent sources before any change of representative.
-            for i, station in enumerate(group):
-                source = canonical[station.key].position
-                if source != station.position:
-                    scale = max(1., *map(abs, source), *map(abs, station.position))
-                    if not np.allclose(source, station.position, atol=1.e-10*scale, rtol=0.):
-                        raise MeshError(f"inconsistent source positions for station {station.key}")
-                    points[i] = source
-            rows = batch(points)
+            points = _rim_points(group, canonical)
+            # ``batch`` was captured before any poll. Replies reach only that exact
+            # callable, and only if it is still provably the native method of this
+            # domain; otherwise the original ``batch(points)`` (maybe custom) runs.
+            native = (None if replies is None or type(domain) is not CylindricalQuadDomain
+                      else replies.native_call(domain, batch))
+            rows = batch(points) if native is None else native(points, _replies=replies)
             for station, point, row in zip(group, points, rows, strict=True):
                 receipts[station.key] = tuple(point), tuple(row)
             result.extend(rows)
@@ -858,6 +883,7 @@ def build_planar_quad_seed(
     _fit_neighbor: bool = False,
     all_quad: bool = False,
     _rim_projections=None,
+    _projection_replies=None,
 ) -> PlanarQuadSeed:
     if layout_policy not in ("existing", "adaptive"):
         raise MeshError("layout_policy must be 'existing' or 'adaptive'")
@@ -887,7 +913,7 @@ def build_planar_quad_seed(
         strip = domain.face_id in getattr(registry, "strip_faces", ())
         outer = domain.outer_chart if too_large else _project_loop(
             domain, stations, cancellation_check,
-            strip=strip, rim=_rim_projections)
+            strip=strip, rim=_rim_projections, replies=_projection_replies)
         projected = ({s.key: uv for s, uv in zip(stations, outer, strict=True)}
                      if registry.ring_edges and not too_large else {})
         ringed = ring_interior_points(
@@ -896,12 +922,14 @@ def build_planar_quad_seed(
         if too_large:
             raise MeshError("adaptive seed exceeds fine candidate budget")
     else:
-        outer = _project_loop(domain, stations, cancellation_check, rim=_rim_projections)
+        outer = _project_loop(domain, stations, cancellation_check, rim=_rim_projections,
+                              replies=_projection_replies)
     hole_polys: list[np.ndarray] = []
     for index in range(len(domain.hole_edge_uses)):
         hole_stations = registry.hole_stations(domain, index)
         hole_points = _project_loop(domain, hole_stations, cancellation_check,
-                                    strip=strip, rim=_rim_projections)
+                                    strip=strip, rim=_rim_projections,
+                                    replies=_projection_replies)
         if len(hole_points) < 3:
             raise MeshError("hole boundary has fewer than three stations")
         hole_polys.append(np.asarray(hole_points, dtype=float))

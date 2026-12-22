@@ -367,6 +367,8 @@ python -m pytest
 matrix runs and what the short development check covers.
 [Performance measurements](docs/PERFORMANCE_SWEEP.md) covers reproducible
 source comparisons, mesh equivalence and timing.
+[Using projection workers on the tripod](docs/TRIPOD_PROJECTION_BATCHES.md)
+explains how to enable the parallel route and reproduce the GUI timing check.
 
 To open the mesher straight from a checkout — including an IDE's Run button, with
 nothing installed — run [`run_gui.py`](run_gui.py) at the repository root.
