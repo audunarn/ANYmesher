@@ -15,6 +15,7 @@ from .domain import CylindricalQuadDomain, PlanarQuadDomain, Vec2, face_query_fr
 from .state import QuadMeshState
 from .rectangle_seed import rectangle_seed_data
 from .edge_aligned_seed import edge_aligned_seed_data
+from ._seed_screen import KEEP, UNDECIDED, SeedScreen, screen_audit
 from .ring_stations import exceeds_ring_budget, ring_constraints, ring_interior_points
 
 _FINE_CANDIDATE_BUDGET = 250000
@@ -507,11 +508,18 @@ def _adaptive_interior_points(
     Neither pass introduces boundary points or changes source geometry.
     """
     rings = (tuple(outer), *(tuple(hole) for hole in holes))
-    boundary = [
-        (np.asarray(domain.lift(a), dtype=float),
-         np.asarray(domain.lift(ring[(i + 1) % len(ring)]), dtype=float))
-        for ring in rings for i, a in enumerate(ring)
-    ]
+    boundary_clearance = 0.45 if isinstance(domain, PlanarQuadDomain) else 0.28
+    screen = SeedScreen(domain, rings, target_size, size_field, field_scale, boundary_clearance)
+
+    def lifted_boundary(lift):
+        return [
+            (np.asarray(lift(a), dtype=float),
+             np.asarray(lift(ring[(i + 1) % len(ring)]), dtype=float))
+            for ring in rings for i, a in enumerate(ring)
+        ]
+
+    # The screen lifted the same stations; its scalar replay lifts them on demand.
+    boundary = [] if screen.ready and (len(outer) != 4 or holes) else lifted_boundary(domain.lift)
     # A small four-station patch needs no interior seed. Adding its centre
     # turns one admissible quadrilateral into a four-triangle star that the
     # front cannot collapse without removing that otherwise unused node.
@@ -538,13 +546,20 @@ def _adaptive_interior_points(
         raise MeshError("adaptive seed exceeds fine candidate budget")
     accepted_uv: list[tuple[float, float]] = []
     accepted_xyz: list[tuple[np.ndarray, float]] = []
-    boundary_clearance = 0.45 if isinstance(domain, PlanarQuadDomain) else 0.28
     # Physical-space buckets for the spacing and clearance checks (identical
     # decisions to a full scan; see _Buckets).
     accepted_grid = _Buckets(0.85 * float(target_size))
     boundary_grid = _Buckets(boundary_clearance * float(target_size))
-    for index, (start, end) in enumerate(boundary):
-        boundary_grid.insert(index, np.minimum(start, end), np.maximum(start, end))
+
+    def index_boundary():
+        for index, (start, end) in enumerate(boundary):
+            boundary_grid.insert(index, np.minimum(start, end), np.maximum(start, end))
+
+    index_boundary()
+
+    def local_size(xyz):
+        return (field_scale * float(size_field.size_at(xyz.reshape((1, 3)))[0])
+                if size_field is not None else float(target_size))
 
     def offer(point: tuple[float, float], *, coarse: bool) -> None:
         # Domain containment was decided for the whole grid (``candidates``).
@@ -556,10 +571,7 @@ def _adaptive_interior_points(
             if "outside its bound patch" not in str(exc):
                 raise
             return
-        h_local = (
-            field_scale * float(size_field.size_at(xyz.reshape((1, 3)))[0])
-            if size_field is not None else float(target_size)
-        )
+        h_local = local_size(xyz)
         clearance = float("inf")
         for index in boundary_grid.near(xyz, boundary_clearance * h_local):
             start, end = boundary[index]
@@ -579,19 +591,62 @@ def _adaptive_interior_points(
         accepted_uv.append(point)
         accepted_xyz.append((xyz, h_local))
 
-    def candidates(counts) -> list[list[tuple[tuple[float, float], bool]]]:
-        """Grid rows of ``(point, strictly inside the domain)``."""
-        rows = [[(float(lower[0] + (i + .5) * extent[0] / counts[0]),
-                  float(lower[1] + (j + .5) * extent[1] / counts[1]))
-                 for i in range(int(counts[0]))]
-                for j in range(int(counts[1]))]
-        xs = np.asarray([point[0] for row in rows for point in row], dtype=float)
-        ys = np.asarray([point[1] for row in rows for point in row], dtype=float)
-        inside = _strict_inside_mask(xs, ys, outer, tol)
+    made: list[tuple[float, float]] = []
+
+    def replay(point: tuple[float, float], *, coarse: bool) -> bool:
+        """The original predicate, on the original state of every kept point.
+
+        Earlier points and stations keep the positions they had when they were
+        decided, even if a poll has changed the source since.
+        """
+        if not boundary:
+            boundary.extend(lifted_boundary(screen.original_lift))
+            index_boundary()
+        for kept in made[len(accepted_uv):]:
+            xyz = np.asarray(screen.original_lift(kept), dtype=float)
+            accepted_grid.insert(len(accepted_xyz), xyz, xyz)
+            accepted_uv.append(kept)
+            accepted_xyz.append((xyz, local_size(xyz)))
+        offer(point, coarse=coarse)
+        return len(accepted_uv) > len(made)
+
+    def offer_rows(points, inside, width, label, *, coarse: bool) -> None:
+        """Offer the inside points in order, polling before every ``width``."""
+        rows = [tuple(point) for point in points[inside].tolist()]
+        screened = screen.prepare(points[inside]) if rows else None
+        if rows and screened is None:
+            screen.ready = False  # later batches must see every kept point
+        stops = np.concatenate(((0,), np.cumsum(inside))).tolist()
+        for start in range(0, len(points), width):
+            if cancellation_check is not None:
+                cancellation_check(label)
+            first, last = stops[start], stops[min(start + width, len(points))]
+            if first < last and screened is not None and not screen.unchanged():
+                screened, screen.ready = None, False
+            if screened is None:
+                for point in rows[first:last]:
+                    if replay(point, coarse=coarse):
+                        made.append(point)
+                continue
+            for index in range(first, last):
+                verdict = screen.decide(screened[index], coarse=coarse)
+                if verdict == UNDECIDED:
+                    verdict = KEEP if replay(rows[index], coarse=coarse) else None
+                if verdict == KEEP:
+                    screen.keep(screened[index])
+                    made.append(rows[index])
+
+    def inside_domain(points) -> np.ndarray:
+        inside = _strict_inside_mask(points[:, 0], points[:, 1], outer, tol)
         for hole in holes:
-            inside &= ~_strict_inside_mask(xs, ys, hole, tol)
-        flags = iter(inside.tolist())
-        return [[(point, next(flags)) for point in row] for row in rows]
+            inside &= ~_strict_inside_mask(points[:, 0], points[:, 1], hole, tol)
+        return inside
+
+    def lattice(counts) -> np.ndarray:
+        """Cell centres of a regular chart grid, row by row."""
+        x = lower[0] + (np.arange(int(counts[0])) + .5) * extent[0] / counts[0]
+        y = lower[1] + (np.arange(int(counts[1])) + .5) * extent[1] / counts[1]
+        return np.column_stack((np.tile(x, len(y)), np.repeat(y, len(x))))
 
     if curved_pairs:
         # A straight lattice can land almost tangent to a circular hole.
@@ -613,38 +668,26 @@ def _adaptive_interior_points(
                      if size_field is not None else np.full(bent.sum(), target_size))
             proposals = mid[bent] + normal[bent] * (
                 .85 * np.minimum(1., sizes / lengths[bent]))[:, None]
-            xs, ys = proposals.T
-            inside = _strict_inside_mask(xs, ys, outer, tol)
-            for hole in holes:
-                inside &= ~_strict_inside_mask(xs, ys, hole, tol)
-            for i, point in enumerate(proposals[inside]):
-                if cancellation_check is not None and i % 128 == 0:
-                    cancellation_check("quad-first:curved-boundary-seed")
-                offer(tuple(point), coarse=True)
+            proposals = proposals[inside_domain(proposals)]
+            offer_rows(proposals, np.ones(len(proposals), dtype=bool), 128,
+                       "quad-first:curved-boundary-seed", coarse=True)
 
     coarse_counts = np.maximum(1, np.ceil(extent / float(target_size)).astype(int))
     if ring_points is None:
-        coarse_rows = candidates(coarse_counts)
+        points = lattice(coarse_counts)
+        offer_rows(points, inside_domain(points), int(coarse_counts[0]),
+                   "quad-first:adaptive-coarse-seed", coarse=True)
     else:
         # A ringed strip takes its backbone on the rings, not at cell centres.
-        ring_array = np.asarray(ring_points, dtype=float).reshape((-1, 2))
-        inside = _strict_inside_mask(ring_array[:, 0], ring_array[:, 1], outer, tol)
-        flagged = list(zip(ring_points, inside.tolist()))
-        # Short rows keep the cancellation poll below frequent.
-        coarse_rows = [flagged[i:i + 256] for i in range(0, len(flagged), 256)]
-    for row in coarse_rows:
-        if cancellation_check is not None:
-            cancellation_check("quad-first:adaptive-coarse-seed")
-        for point, inside in row:
-            if inside:
-                offer(point, coarse=True)
-    for row in candidates(fine_counts):
-        if cancellation_check is not None:
-            cancellation_check("quad-first:adaptive-fine-seed")
-        for point, inside in row:
-            if inside:
-                offer(point, coarse=False)
-    return np.asarray(accepted_uv, dtype=float).reshape((-1, 2))
+        points = np.asarray(ring_points, dtype=float).reshape((-1, 2))
+        # Short rows keep the cancellation poll frequent. As before, a ring
+        # point is only required to lie inside the outer loop.
+        offer_rows(points, _strict_inside_mask(points[:, 0], points[:, 1], outer, tol), 256,
+                   "quad-first:adaptive-coarse-seed", coarse=True)
+    points = lattice(fine_counts)
+    offer_rows(points, inside_domain(points), int(fine_counts[0]),
+               "quad-first:adaptive-fine-seed", coarse=False)
+    return np.asarray(made, dtype=float).reshape((-1, 2))
 
 
 def _targeted_reseed(
@@ -659,12 +702,27 @@ def _targeted_reseed(
     triangles = np.asarray(triangulation.triangles, dtype=int)
     if not len(triangles):
         return np.empty((0, 2), dtype=float)
+    # Batched positions only rule triangles and distances out; whatever may
+    # matter is decided on scalar lifts.
+    screened = screen_audit(domain, uv, triangles, target_size, 12.0)
+    near = None
+    if screened is not None:
+        near, suspects, band = screened
+        if not suspects:
+            if cancellation_check is not None:
+                for _ in range(0, len(triangles), 256):
+                    cancellation_check("quad-first:adaptive-reseed-audit")
+            return np.empty((0, 2), dtype=float)
     xyz = np.asarray([domain.lift(point) for point in uv], dtype=float)
     incident: dict[tuple[int, int], list[int]] = {}
     defects: list[tuple[float, int]] = []
     for row, (a, b, c) in enumerate(triangles):
         if cancellation_check is not None and row % 256 == 0:
             cancellation_check("quad-first:adaptive-reseed-audit")
+        for u, v in ((a, b), (b, c), (c, a)):
+            incident.setdefault(tuple(sorted((int(u), int(v)))), []).append(row)
+        if near is not None and row not in suspects:
+            continue
         p, q, r = xyz[[a, b, c]]
         edges = (float(np.linalg.norm(q-p)), float(np.linalg.norm(r-q)),
                  float(np.linalg.norm(p-r)))
@@ -672,8 +730,6 @@ def _targeted_reseed(
         aspect = max(edges) ** 2 / double_area if double_area > 0 else float("inf")
         if aspect > 12.0:
             defects.append((aspect, row))
-        for u, v in ((a, b), (b, c), (c, a)):
-            incident.setdefault(tuple(sorted((int(u), int(v)))), []).append(row)
     if not defects:
         return np.empty((0, 2), dtype=float)
     limit = min(64, max(1, int(np.ceil(0.1 * len(triangles)))))
@@ -699,7 +755,11 @@ def _targeted_reseed(
             float(size_field.size_at(position.reshape((1, 3)))[0])
             if size_field is not None else float(target_size)
         )
-        if min(float(np.linalg.norm(position - other)) for other in xyz) < .30 * h_local:
+        others = xyz
+        if near is not None:
+            away = near - position
+            others = xyz[np.sqrt(np.einsum("ij,ij->i", away, away)) <= .30 * h_local + band]
+        if len(others) and min(float(np.linalg.norm(position - other)) for other in others) < .30 * h_local:
             continue
         if any(float(np.linalg.norm(position - other)) < .45 * h_local
                for other in made_xyz):
