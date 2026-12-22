@@ -370,6 +370,28 @@ def test_a_point_within_tolerance_of_a_hole_corner_is_kept():
     assert 10 not in prepared.holes[0] and len(prepared.points) == 11
 
 
+def test_compiled_domain_flags_are_read_in_order(monkeypatch):
+    """(on outer, inside, in hole) per point; the compiled kernel is stood in for."""
+    from anymesher import native_cpp
+    points, outer, holes = _domain()
+    points = np.array(_prepare_pslg(points, outer, holes, (), None).points)  # without coincident rows
+    refusal = "outside the meshed domain"
+    for flags, refused in (((0, 1, 0), False), ((1, 1, 1), False), ((0, 1, 1), True),
+                           ((0, 0, 0), True), ((1, 0, 0), True)):
+        table = np.tile(np.array((0, 1, 0), dtype=np.uint8), (len(points), 1))
+        table[-1] = flags
+        table[6:10] = (0, 0, 1)  # hole vertices are exempt
+        monkeypatch.setattr(native_cpp, "pslg_segment_memberships", lambda rows, segments, _: [
+            tuple(map(int, segment)) for segment in segments])
+        monkeypatch.setattr(native_cpp, "pslg_domain_classification", lambda *_: table)
+        call = lambda: _prepare_pslg(points, outer, holes, (), None, compiled_kernels=True)
+        if refused:
+            with pytest.raises(MeshError, match=refusal):
+                call()
+        else:
+            assert len(call().points) == len(points)
+
+
 def test_nested_holes_are_refused_for_their_lost_segments():
     # Vertices of the inner hole lie in the outer one: exempt from the domain
     # refusal, so the finished cells report the segments they lost.
