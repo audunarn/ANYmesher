@@ -15,7 +15,7 @@ from .domain import CylindricalQuadDomain, PlanarQuadDomain, Vec2, face_query_fr
 from .state import QuadMeshState
 from .rectangle_seed import rectangle_seed_data
 from .edge_aligned_seed import edge_aligned_seed_data
-from ._seed_screen import KEEP, UNDECIDED, SeedScreen, lift_rows, suspect_triangles
+from ._seed_screen import KEEP, UNDECIDED, SeedScreen, screen_audit
 from .ring_stations import exceeds_ring_budget, ring_constraints, ring_interior_points
 
 _FINE_CANDIDATE_BUDGET = 250000
@@ -700,13 +700,10 @@ def _targeted_reseed(
         return np.empty((0, 2), dtype=float)
     # Batched positions only rule triangles and distances out; whatever may
     # matter is decided on scalar lifts.
-    screened = lift_rows(domain, uv)
+    screened = screen_audit(domain, uv, triangles, target_size, 12.0)
     near = None
-    if (screened is not None and screened[1].all() and target_size > 1.0e-100
-            and triangles.min() >= 0 and triangles.max() < len(uv)):
-        near, _, extra = screened
-        band = 1.0e-12 * (extra + float(np.abs(near).max())) + 1.0e-9 * float(target_size)
-        suspects = set(suspect_triangles(near, triangles, 12.0).tolist())
+    if screened is not None:
+        near, suspects, band = screened
         if not suspects:
             if cancellation_check is not None:
                 for _ in range(0, len(triangles), 256):

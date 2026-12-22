@@ -97,7 +97,6 @@ def test_screen_matches_the_scalar_predicate(monkeypatch, case):
     # Without the screen every decision is the original scalar one.
     verdicts.clear()
     with monkeypatch.context() as patch:
-        patch.setattr(seed, "lift_rows", lambda *_: None)
         patch.setattr(screen, "lift_rows", lambda *_: None)
         assert _record(monkeypatch, case) == screened
     assert not verdicts
@@ -133,7 +132,6 @@ def _square(side_x, side_y=None):
 
 def _scalar(monkeypatch, call):
     with monkeypatch.context() as patch:
-        patch.setattr(seed, "lift_rows", lambda *_: None)
         patch.setattr(screen, "lift_rows", lambda *_: None)
         return call()
 
@@ -186,6 +184,10 @@ def test_size_errors_and_custom_sizes_stay_scalar():
 
     with np.errstate(over="raise"), pytest.raises(Stop):
         seed._adaptive_interior_points(domain, outer, (), 1.0, field, stop)
+    broken = SizeField(geometry, 1.0, (refine_at((0.0, 0.0, 0.0), 0.25),))
+    broken._sources = [np.zeros((1, 2))]
+    with pytest.raises(Stop):
+        seed._adaptive_interior_points(domain, outer, (), 1.0, broken, stop)
     plain = SizeField(geometry, 1.0, ())
     assert screen.SeedScreen(domain, (outer,), 1.0, plain, 1.0, 0.45).ready
     plain.size_at = lambda points: np.full(1, 1.0)
@@ -211,6 +213,21 @@ def test_reseed_audit_keeps_the_scalar_order_and_refusals():
     with pytest.raises(IndexError):
         _audit(((0, 0), (1, 0), (0, 1)), ((0, 1, 4),), 1.0, polls.append)
     assert polls == ["quad-first:adaptive-reseed-audit"]
+    # Neither overflow in the screen nor a malformed row may overtake the scalar code.
+    polls.clear()
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+        _audit(((0, 0), (1e160, 0), (0, 1e160)), ((0, 1, 2),), 1.0, polls.append)
+    assert polls == ["quad-first:adaptive-reseed-audit"]
+
+    def stop(label):
+        raise KeyboardInterrupt(label)
+
+    with np.errstate(over="raise"), pytest.raises(KeyboardInterrupt):
+        _audit(((0, 0), (1e80, 0), (0, 1e80)), ((0, 1, 2),), 1.0, stop)
+    polls.clear()
+    with pytest.raises(ValueError):
+        _audit(((0, 0), (1, 0), (0, 1)), ((0, 1, 2, 0),), 1.0, polls.append)
+    assert not polls
     # A leading NaN distance leaves ``min`` undecided, as in the original scan.
     points = ((float("nan"), 0), (0, 0), (3, 0), (0, .05))
     assert len(_audit(points, ((1, 2, 3),), 10.0, None)) == 1

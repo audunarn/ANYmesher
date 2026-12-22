@@ -10,7 +10,8 @@ the accepted points and their order do not depend on this module.
 
 The screen declines (and the scalar code runs) for custom domains or size
 fields, for magnitudes whose squares could overflow or underflow, and whenever
-batched arithmetic raises any floating-point condition the caller could see.
+batched work fails in any way: it runs ahead of the scalar code, which must be
+the one to report an error, after its own cancellation polls.
 A cancellation callback may cancel or change the source geometry, which the
 bound domain detects; changing the size field from inside it is unsupported.
 """
@@ -115,6 +116,13 @@ class SeedScreen:
         self.clearance = clearance
         self.cells: dict[tuple[int, int, int], list[tuple[float, float, float, float]]] = {}
         self.ready = False
+        try:
+            with _strict_arithmetic():
+                self._bind(domain, rings, size_field, field_scale)
+        except Exception:  # speculative: the scalar code reports its own error
+            self.ready = False
+
+    def _bind(self, domain, rings, size_field, field_scale):
         if size_field is not None and (
                 type(size_field) is not SizeField or "size_at" in vars(size_field)
                 or SizeField.size_at is not _SIZE_AT):
@@ -148,7 +156,7 @@ class SeedScreen:
         try:
             with _strict_arithmetic():
                 return self._prepare(uv)
-        except FloatingPointError:
+        except Exception:  # speculative: the scalar code reports its own error
             return None
 
     def _prepare(self, uv):
@@ -259,6 +267,23 @@ class SeedScreen:
             for j in spans[1]:
                 for k in spans[2]:
                     self.cells.setdefault((i, j, k), []).append(entry)
+
+
+def screen_audit(domain, uv, triangles, target_size, aspect):
+    """``(positions, suspect rows, distance band)`` for the reseed audit, or ``None``."""
+    try:
+        with _strict_arithmetic():
+            made = lift_rows(domain, uv)
+            if (made is None or not made[1].all() or not _SMALLEST < target_size < _LARGEST
+                    or triangles.ndim != 2 or triangles.shape[1] != 3
+                    or triangles.min() < 0 or triangles.max() >= len(uv)):
+                return None
+            xyz, _, extra = made
+            band = (_ABSOLUTE_BAND * (extra + float(np.abs(xyz).max()))
+                    + _RELATIVE_BAND * float(target_size))
+            return xyz, set(suspect_triangles(xyz, triangles, aspect).tolist()), band
+    except Exception:  # speculative: the scalar code reports its own error
+        return None
 
 
 def suspect_triangles(xyz, triangles, aspect):
