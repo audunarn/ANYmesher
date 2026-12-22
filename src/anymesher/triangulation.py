@@ -25,6 +25,8 @@ from .native import (
 )
 from ._coordinate_range import require_coordinate_range
 from ._ghost_seed import GhostSeedRefusal, ghost_bowyer_watson
+from ._triangulation_arrays import (EdgeRows, extreme_rows, orientation_signs, ring_membership,
+                                    strict_interior)
 
 __all__ = [
     "PlanarTriangulation",
@@ -255,23 +257,24 @@ def incircle(
     # Fixed decimal precision can leave a signed rounding residue even
     # for an exactly cocircular binary-coordinate rectangle. Such a
     # residue permits both diagonal flips and prevents convergence.
-    (fax, fay), (fbx, fby), (fcx, fcy), (px, py) = (
-        (Fraction(float(coordinates[0])), Fraction(float(coordinates[1])))
-        for coordinates in (first, second, third, point)
+    # Integers over one power-of-two denominator keep the sign exact, and one
+    # integer division rounds the value correctly.
+    ratios = [float(value).as_integer_ratio()
+              for item in (first, second, third, point) for value in (item[0], item[1])]
+    shift = max(denominator.bit_length() for _numerator, denominator in ratios) - 1
+    fax, fay, fbx, fby, fcx, fcy, px, py = (
+        numerator << (shift - denominator.bit_length() + 1) for numerator, denominator in ratios
     )
     dax, day = fax - px, fay - py
     dbx, dby = fbx - px, fby - py
     dcx, dcy = fcx - px, fcy - py
-    da = dax * dax + day * day
-    db = dbx * dbx + dby * dby
-    dc = dcx * dcx + dcy * dcy
     exact = (
-        da * (dbx * dcy - dby * dcx)
-        - db * (dax * dcy - day * dcx)
-        + dc * (dax * dby - day * dbx)
+        (dax * dax + day * day) * (dbx * dcy - dby * dcx)
+        - (dbx * dbx + dby * dby) * (dax * dcy - day * dcx)
+        + (dcx * dcx + dcy * dcy) * (dax * dby - day * dbx)
     )
     try:
-        determinant = _nonzero_sign_kept(float(exact), exact)
+        determinant = _nonzero_sign_kept(exact / (1 << (4 * shift)), exact)
     except OverflowError:
         # Match Decimal-to-float conversion for extreme finite inputs.
         determinant = float("inf") if exact > 0 else -float("inf")
@@ -800,21 +803,18 @@ def _prepare_pslg(
         )
     outer_edges = _ring_arrays(points, outer) if outer else None
     hole_edges = [_ring_arrays(points, ring) if ring else None for ring in holes]
-    for row, point in enumerate(points):
-        if compiled_domain is None:
-            on_outer = _point_on_ring(point, points, outer, epsilon, outer_edges)
-            inside = _point_in_ring(point, points, outer, epsilon, outer_edges)
-            in_hole = any(
-                _point_in_ring(point, points, ring, epsilon, edges)
-                and not _point_on_ring(point, points, ring, epsilon, edges)
-                for ring, edges in zip(holes, hole_edges)
-            )
-        else:
-            on_outer, inside, in_hole = map(bool, compiled_domain[row])
-        if not inside or (in_hole and not on_outer):
-            is_hole_vertex = any(row in ring for ring in holes)
-            if not is_hole_vertex:
-                raise MeshError("a point or constraint endpoint lies outside the meshed domain")
+    if compiled_domain is None:
+        on_outer, inside = ring_membership(points, outer_edges, epsilon, _point_on_segment)
+        in_hole = np.zeros(len(points), dtype=bool)
+        for edges in hole_edges:
+            open_rows = np.flatnonzero(~in_hole)  # one containing hole settles a point
+            on_ring, in_ring = ring_membership(points[open_rows], edges, epsilon, _point_on_segment)
+            in_hole[open_rows] = in_ring & ~on_ring
+    else:
+        on_outer, inside, in_hole = np.asarray(compiled_domain).astype(bool).T
+    hole_rows = {row for ring in holes for row in ring}
+    if not hole_rows.issuperset(np.flatnonzero(~inside | (in_hole & ~on_outer)).tolist()):
+        raise MeshError("a point or constraint endpoint lies outside the meshed domain")
 
     def array_of(values: Iterable[tuple[int, int]]) -> np.ndarray:
         return np.asarray(sorted(values), dtype=np.int64).reshape((-1, 2))
@@ -1086,6 +1086,64 @@ def _edge_incidence(triangles: Sequence[tuple[int, int, int]]) -> dict[tuple[int
     return result
 
 
+def _certified_signs(first: np.ndarray, second: np.ndarray, third: np.ndarray) -> np.ndarray:
+    return orientation_signs(first, second, third, _ORIENT_DIFFERENCE_CAP, _ORIENT_MAGNITUDE_FLOOR)
+
+
+def _may_change(points: np.ndarray, cancellation_check: Callable[[str], None] | None) -> bool:
+    """Whether a callback could edit the rows between two decisions.
+
+    A prepared PSLG is read-only.  For any other input each decision is made
+    from the caller's own object after its own poll, as the scalar code does:
+    a callback may edit it or change its shape.
+    """
+    return cancellation_check is not None and (type(points) is not np.ndarray or points.flags.writeable)
+
+
+def _cell_signs(points: np.ndarray, cells: np.ndarray,
+                cancellation_check: Callable[[str], None] | None) -> np.ndarray:
+    """Certified orientation of each cell; 0 leaves the decision to ``orient2d``."""
+    if _may_change(points, cancellation_check):
+        return np.zeros(len(cells), dtype=np.int64)
+    points = np.asarray(points, dtype=float)
+    return _certified_signs(*(points[cells[:, side]] for side in range(3)))
+
+
+def _hull_chains(points: np.ndarray, order: Sequence[int],
+                 cancellation_check: Callable[[str], None] | None = None) -> list[int]:
+    """Andrew's monotone chains over rows sorted by coordinate, with exact turns."""
+    vertices: list[int] = []
+    for sequence in (order, reversed(order)):
+        chain: list[int] = []
+        for node in sequence:
+            if cancellation_check is not None:
+                cancellation_check("python triangulation convex hull")
+            while len(chain) > 1:
+                if orient2d(points[chain[-2]], points[chain[-1]], points[node]) > 0.0:
+                    break
+                chain.pop()
+            chain.append(node)
+        vertices.extend(chain[:-1])
+    return vertices
+
+
+def _hull_candidates(points: np.ndarray, order: list[int]) -> list[int]:
+    """``order`` without rows certified strictly inside the hull of a few extreme rows.
+
+    Such a row is neither a hull vertex nor on a hull edge, and it only ever
+    leaves the chains again, so the chains of the remaining rows are the same.
+    """
+    if len(order) < 64:
+        return order
+    chosen = set(extreme_rows(points))
+    polygon = _hull_chains(points, [node for node in order if node in chosen])
+    if len(polygon) < 3:
+        return order
+    inside = strict_interior(points, points[polygon], _certified_signs)
+    rows = np.asarray(order, dtype=np.int64)
+    return rows[~inside[rows]].tolist()
+
+
 def _exact_edge_fraction(start: np.ndarray, end: np.ndarray,
                          node: np.ndarray) -> Fraction | None:
     """Exact projection fraction of node on the segment from start to end.
@@ -1120,21 +1178,16 @@ def _convex_hull(points: np.ndarray, *, retain_collinear: bool = False,
     arithmetic overflows, rational fallback arithmetic supplies the screening
     decision and the fraction; the orientation predicate is never approximated.
     """
-    order = sorted(range(len(points)), key=lambda node: (*points[node], node))
-    chains: list[list[int]] = []
-    for sequence in (order, reversed(order)):
-        chain: list[int] = []
-        for node in sequence:
-            if cancellation_check is not None:
+    rows = np.asarray(points, dtype=float)
+    order = np.lexsort((rows[:, 1], rows[:, 0])).tolist()  # stable: ties by row
+    del rows
+    if _may_change(points, cancellation_check):
+        vertices = _hull_chains(points, order, cancellation_check)
+    else:
+        vertices = _hull_chains(points, _hull_candidates(np.asarray(points, dtype=float), order))
+        if cancellation_check is not None:
+            for _ in range(2 * len(points)):  # one poll per row and chain
                 cancellation_check("python triangulation convex hull")
-            while len(chain) > 1:
-                turn = orient2d(points[chain[-2]], points[chain[-1]], points[node])
-                if turn > 0.0:
-                    break
-                chain.pop()
-            chain.append(node)
-        chains.append(chain[:-1])
-    vertices = chains[0] + chains[1]
     if not retain_collinear or len(vertices) < 3:
         return vertices
     coordinates = np.asarray(points, dtype=float)
@@ -1179,23 +1232,22 @@ def _complete_hull_seed(points: np.ndarray, triangles: Sequence[tuple[int, int, 
                         cancellation_check: Callable[[str], None] | None = None) -> bool:
     """Certify a connected positive disk with every original hull station."""
     hull = _convex_hull(points, retain_collinear=True, cancellation_check=cancellation_check)
-    incidence = _edge_incidence(triangles)
     if not triangles or len(set(hull)) != len(hull):
         return False
-    expected = {_normal_edge(hull[i], hull[(i + 1) % len(hull)]) for i in range(len(hull))}
-    if {edge for edge, rows in incidence.items() if len(rows) == 1} != expected:
+    cells = np.asarray(triangles, dtype=np.int64)
+    edges = EdgeRows(cells, len(points))
+    sharing = edges.stop - edges.start
+    expected = np.unique(edges.key(hull, np.roll(hull, -1)))
+    if not np.array_equal(edges.unique[sharing == 1], expected):
         return False
-    if any(len(rows) > 2 for rows in incidence.values()):
+    if (sharing > 2).any():
         return False
-    if {node for triangle in triangles for node in triangle} != set(range(len(points))):
+    if not np.array_equal(np.unique(cells), np.arange(len(points))):
         return False
-    if len(points) - len(incidence) + len(triangles) != 1:
+    if len(points) - len(sharing) + len(triangles) != 1:
         return False
-    neighbors: list[list[int]] = [[] for _ in triangles]
-    for rows in incidence.values():
-        if len(rows) == 2:
-            neighbors[rows[0]].append(rows[1])
-            neighbors[rows[1]].append(rows[0])
+    neighbors = edges.neighbours()
+    signs = _cell_signs(points, cells, cancellation_check).tolist()
     reached, pending = set(), [0]
     while pending:
         if cancellation_check is not None:
@@ -1204,9 +1256,10 @@ def _complete_hull_seed(points: np.ndarray, triangles: Sequence[tuple[int, int, 
         if row in reached:
             continue
         reached.add(row)
-        a, b, c = triangles[row]
-        if orient2d(points[a], points[b], points[c]) <= 0.0:
-            return False
+        if signs[row] <= 0:
+            a, b, c = triangles[row]
+            if signs[row] < 0 or orient2d(points[a], points[b], points[c]) <= 0.0:
+                return False
         pending.extend(neighbor for neighbor in neighbors[row] if neighbor not in reached)
     return len(reached) == len(triangles)
 
@@ -1699,35 +1752,52 @@ def _finish_triangles(
     raw = np.asarray(triangles, dtype=np.int64)
     if raw.ndim != 2 or raw.shape[1] != 3:
         raise MeshError("triangulation must contain three-node triangles")
-    canonical: set[tuple[int, int, int]] = set()
-    for triangle in raw:
+    count = len(points)
+    valid = ((raw >= 0) & (raw < count)).all(axis=1) & (
+        (raw[:, 0] != raw[:, 1]) & (raw[:, 1] != raw[:, 2]) & (raw[:, 2] != raw[:, 0]))
+    signs = np.zeros(len(raw), dtype=np.int64)
+    signs[valid] = _cell_signs(points, raw[valid], cancellation_check)
+    # Only an invalid row or an exactly decided orientation needs a closer look.
+    unsettled = set(np.flatnonzero(signs == 0).tolist())
+    for row in range(len(raw)) if cancellation_check is not None else sorted(unsettled):
         if cancellation_check is not None:
             cancellation_check("python triangulation domain cells")
-        if np.any(triangle < 0) or np.any(triangle >= len(points)) or len(set(map(int, triangle))) != 3:
-            raise MeshError("triangulation contains invalid connectivity")
-        candidate = _canonical_triangle(triangle, points)
-        if orient2d(points[candidate[0]], points[candidate[1]], points[candidate[2]]) <= 0.0:
-            raise MeshError("triangulation contains a zero-area triangle")
-        canonical.add(candidate)
-    cells = sorted(canonical)
-    incidence = _edge_incidence(cells)
-    boundary = {tuple(map(int, edge)) for edge in prepared.boundary_segments}
+        if row in unsettled:
+            if not valid[row] or raw[row].max() >= len(points):
+                raise MeshError("triangulation contains invalid connectivity")
+            a, b, c = raw[row].tolist()
+            determinant = orient2d(points[a], points[b], points[c])
+            if determinant == 0.0:
+                raise MeshError("triangulation contains a zero-area triangle")
+            signs[row] = 1 if determinant > 0.0 else -1
+    canonical = np.where((signs < 0)[:, None], raw[:, [0, 2, 1]], raw)
+    turn = np.argmin(canonical, axis=1) if len(canonical) else np.empty(0, dtype=np.int64)
+    canonical = np.take_along_axis(canonical, (turn[:, None] + np.arange(3)) % 3, axis=1)
+    cells = np.unique(canonical, axis=0)
+    edges = EdgeRows(cells, count)
+    boundary = edges.key(prepared.boundary_segments[:, 0], prepared.boundary_segments[:, 1])
     rejected: set[int] = set()
     pending: list[int] = []
     for ring in (prepared.outer, *prepared.holes):
         for first, second in zip(ring, np.roll(ring, -1)):
             if cancellation_check is not None:
                 cancellation_check("python triangulation domain boundary")
-            edge = _normal_edge(int(first), int(second))
-            if edge not in incidence:
+            rows = edges.rows(first, second)
+            if not rows:
                 error = MeshError("triangulation lost a domain boundary")
                 error.segment_uv = tuple(tuple(float(value) for value in points[node])
                                          for node in (first, second))
                 raise error
-            for row in incidence[edge]:
-                opposite = next(node for node in cells[row] if node not in edge)
+            for row in rows:
+                opposite = next(node for node in cells[row].tolist() if node != first and node != second)
                 if orient2d(points[first], points[second], points[opposite]) < 0.0:
                     pending.append(row)
+    if pending:
+        # The cells across each side, as slices of one list; none across the boundary.
+        slot = np.searchsorted(edges.unique, edges.keys)
+        start = edges.start[slot]
+        stop = np.where(np.isin(edges.keys, boundary), start, edges.stop[slot]).tolist()
+        start, across = start.tolist(), (edges.order // 3).tolist()
     while pending:
         if cancellation_check is not None:
             cancellation_check("python triangulation domain connectivity")
@@ -1735,14 +1805,14 @@ def _finish_triangles(
         if row in rejected:
             continue
         rejected.add(row)
-        cell = cells[row]
-        for index in range(3):
-            edge = _normal_edge(cell[index], cell[(index + 1) % 3])
-            if edge not in boundary:
-                pending.extend(neighbor for neighbor in incidence[edge] if neighbor not in rejected)
-    result = np.asarray([cell for row, cell in enumerate(cells) if row not in rejected], dtype=np.int64).reshape((-1, 3))
-    edges = set(_edge_incidence([tuple(map(int, row)) for row in result]).keys())
-    missing = [tuple(map(int, edge)) for edge in prepared.segments if tuple(map(int, edge)) not in edges]
+        for side in range(3 * row, 3 * row + 3):
+            pending.extend(neighbor for neighbor in across[start[side]:stop[side]]
+                           if neighbor not in rejected)
+    kept = np.ones(len(cells), dtype=bool)
+    kept[list(rejected)] = False
+    result = cells[kept]
+    present = EdgeRows(result, count).contains(prepared.segments[:, 0], prepared.segments[:, 1])
+    missing = [tuple(map(int, edge)) for edge in prepared.segments[~present]]
     if missing:
         error = MeshError(f"triangulation lost mandatory segments: {missing[:3]}")
         # Caller diagnostics: the lost segments' end points in the input chart.
@@ -2142,8 +2212,12 @@ def constrained_planar_triangulation(
         # is already an edge; test that against one edge set, rebuilt only
         # after a recovery changed the triangulation, instead of rebuilding
         # the full incidence map for every segment.
-        present = set(_edge_incidence(triangles))
-        for raw_segment in prepared.segments:
+        found = EdgeRows(np.asarray(triangles, dtype=np.int64).reshape((-1, 3)), len(prepared.points)).contains(
+            prepared.segments[:, 0], prepared.segments[:, 1])
+        present = None
+        for raw_segment in prepared.segments if not found.all() else ():
+            if present is None:
+                present = set(_edge_incidence(triangles))
             segment = tuple(map(int, raw_segment))
             if _normal_edge(*segment) not in present:
                 triangles = _recover_segment(prepared.points, triangles, segment, protected)
