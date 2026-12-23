@@ -11,7 +11,7 @@ Three phases may precompute answers. The parent still owns the decisions, includ
 | Phase | Work sent to workers | Eligibility floor |
 | --- | --- | --- |
 | Seeding | Original rim batches on eligible cylindrical faces | 1,536 points and eight eligible faces |
-| Repair | Initial single-row projections of eligible quad corners | 4,096 positions and two eligible faces |
+| Repair | Initial single-row projections of eligible quad corners, only when the whole-face screen does not serve the repair (customised owner or context) | 4,096 positions and two eligible faces |
 | S3 | Scalar centroid projections for ordinary cylinders in the full owner pass | 4,096 positions and two eligible faces |
 
 A phase with more than 400,000 eligible points stays serial. A smaller eligible set still requires the standard geometry model, Python backend, supported projection methods and compatible context. Unsupported configurations, custom methods and open geometry edits use the existing owner path. Each reply is consumed at most once, at the original call site. The live owner and query must still match, including the model ID, committed revision, tolerance, face and exact float64 coordinates. The first triangle-only pass and certified UV inputs keep their original routes.

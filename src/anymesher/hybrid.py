@@ -4640,6 +4640,7 @@ def _repair_quad_first_quality(
     boundary_parameters=None,
     _batch_initial_normals=True,
     projected_rims=None,
+    _screen_faces=True,
 ):
     """Replace a low-quality Q4 by its best certified T3 diagonal.
 
@@ -4673,8 +4674,17 @@ def _repair_quad_first_quality(
     for key, (position, chart) in (projected_rims or {}).items():
         chart_positions[key] = np.asarray(position), np.asarray(chart)
 
-    node_replies = _repair_node_replies(
-        mesh, geometry, domains_by_face, boundary_midpoints, chart_positions, cancellation_check)
+    # Elements far from every limit skip the scalar evaluation below; see _repair_screen.  The screen projects whole
+    # batches here, which costs less than starting workers for one-position requests.
+    screen = node_replies = None
+    if _screen_faces and evaluate_mapping is _REPAIR_NATIVE_MAPPING:
+        from ._repair_screen import open_screen
+        screen = open_screen(mesh, geometry, domains_by_face, boundary_midpoints, chart_positions, quad_samples,
+                             _QUAD_FIRST_MIN_NORMALIZED_JACOBIAN, _QUAD_FIRST_MAX_NORMAL_ERROR_DEGREES,
+                             _preserve_stage_cancellation)
+    if screen is None:
+        node_replies = _repair_node_replies(
+            mesh, geometry, domains_by_face, boundary_midpoints, chart_positions, cancellation_check)
 
     def node_chart(face_id: int, node_id: int) -> np.ndarray:
         key = (int(face_id), int(node_id))
@@ -4886,6 +4896,11 @@ def _repair_quad_first_quality(
                 continue
             if cancellation_check is not None:
                 _check_cancellation(cancellation_check, "quad-first:quality-repair")
+            if screen is not None:
+                screen.advance(face_id, elements, element_index)
+                if screen.is_clear(element_id, body):
+                    replacement.append(element_id)
+                    continue
             if element_index % _REPAIR_NORMAL_LOOKAHEAD == 0 and _batch_initial_normals:
                 prefetch_normals(face_id, elements[element_index:element_index+_REPAIR_NORMAL_LOOKAHEAD])
             current, current_nodes, current_normal = trial(face_id, body, "Q8", quad_samples)
@@ -5194,6 +5209,8 @@ def _repair_quad_first_quality(
                 body = mesh.quads.get(element_id)
                 if body is None:
                     body = mesh.tris[element_id]
+                if screen is not None and screen.is_clear(element_id, body):
+                    continue
                 _, nodes, _ = quality(face_id, element_id, coordinates_only=True)
                 edge_lengths = lengths(nodes, len(body))
                 ratio = max(edge_lengths) / min(edge_lengths)
