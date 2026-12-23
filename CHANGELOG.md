@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The quad-first quality repair looks at whole faces first. Cells far from every limit skip the scalar evaluation; cells
+  near a limit, repairs, refusals and cancellation polls are unchanged, and so are meshes and records. The repair no
+  longer starts projection workers when this applies, because starting them cost more than it saved.
 - Planar validation decides cells that clearly pass every shape gate in batches. Cells near a limit, refusals and the
   reported extremes still come from the scalar code. Reports are unchanged.
 - The guided front commits a plain "two triangles become one quad" step directly, and candidate reads of edge
