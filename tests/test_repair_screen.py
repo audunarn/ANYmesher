@@ -159,7 +159,12 @@ def damaged(seed):
         for i, j in case.grids[face][1]:
             if r.random() < .15:
                 case.split(face, i, j)
-    return case.ready(), {"allow_corner_relocation": r.random() < .6}
+    options = {"allow_corner_relocation": r.random() < .6}
+    if seed % 3 == 0:  # smart mapped: some cells and their nodes may not change
+        regular = [element for element in case.mesh.quads if r.random() < .5]
+        options.update(regular_cells=regular,
+                       protected_regular_nodes=[node for element in regular for node in case.mesh.quads[element]])
+    return case.ready(), options
 
 
 def test_random_damaged_faces_are_repaired_identically(screens):
@@ -485,17 +490,13 @@ def test_a_node_off_the_face_fails_at_the_same_cell():
     assert result[-1] is not None and result[-2] < 60
 
 
-@pytest.mark.parametrize("position", [np.array([np.nan, 0., 0.]), np.array([1., 2.]), (1., 1., 1.)])
+@pytest.mark.parametrize("position", [np.array([np.nan, 0., 0.]), np.array([1., 2.]), np.array([1, 1, 1])])
 def test_unusual_positions_give_the_same_outcome(position):
     def run(screened):
         case = ordinary()
         face = next(iter(case.domains))
-        node = case.grids[face][0][3, 3]
-        case.mesh.nodes[node] = position
-        try:
-            return outcome(case, screened)[-2:]
-        except AttributeError:  # a plain tuple has no bytes to compare
-            return None
+        case.mesh.nodes[case.grids[face][0][3, 3]] = position.copy()
+        return outcome(case, screened)
     assert run(True) == run(False)
 
 
