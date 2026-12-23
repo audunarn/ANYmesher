@@ -39,6 +39,7 @@ from anygeometry.model import GeometryModel
 from anygeometry.surfaces import Cylinder
 
 from ._cylindrical_chart import CylindricalMetricChart
+from .charts import FaceChart
 from .errors import MeshError
 from .quad.domain import CylindricalQuadDomain, PlanarQuadDomain
 from .quad.high_order import _family, shape_gradients, shape_values
@@ -52,12 +53,15 @@ _DEFAULT_ERRORS = {"divide": "warn", "over": "warn", "under": "ignore", "invalid
 # A failure while screening leaves the elements to the scalar code, which then raises where it always did.
 _FAILURES = (GeometryError, MeshError, ValueError, TypeError, LookupError, ArithmeticError, AttributeError, Warning,
              np.linalg.LinAlgError)
-# The scalar route is replaced only for these exact methods; a replacement made before or during a run is respected.
+# Methods whose replacement on the class (or on the model or a cylinder domain itself) keeps the scalar route.  They are
+# compared with their import-time versions when the screen opens and again before every chunk.
 _METHODS = (
     (GeometryModel, ("face_local_uv", "face_local_uv_many", "face_normal", "face_normal_many", "face_point",
                      "evaluate_face_many", "face_derivatives_many", "project_to_face_many")),
     (CylindricalQuadDomain, ("project", "project_many", "lift")),
     (CylindricalMetricChart, ("evaluate", "to_chart", "to_parameters", "_current")),
+    (FaceChart, ("project",)),
+    (Cylinder, ("evaluate", "local_uv")),
 )
 _NATIVE = tuple((owner, name, vars(owner).get(name)) for owner, names in _METHODS for name in names)
 _GAUSS, _WEIGHTS = np.polynomial.legendre.leggauss(8)
@@ -134,6 +138,7 @@ class RepairScreen:
             record = self._geometry.faces.get(face)
             surface = getattr(record, "surface", None)
             if (type(surface) is Cylinder and record.parameterization is None
+                    and not any(name in vars(domain) for name in _METHODS[1][1])
                     and type(domain.chart) is CylindricalMetricChart and domain.chart.support_view is None):
                 self._cylinder = surface
             else:

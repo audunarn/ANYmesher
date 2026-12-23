@@ -12,6 +12,7 @@ from anygeometry.surfaces import Cylinder
 
 from anymesher import _repair_screen, hybrid
 from anymesher._cylindrical_patch import prepare_cylindrical_patch
+from anymesher.charts import FaceChart
 from anymesher.mesh import Mesh
 from anymesher.quad.domain import CylindricalQuadDomain, PlanarQuadDomain
 from anymesher.quad.high_order import evaluate_mapping
@@ -305,6 +306,63 @@ def test_a_method_replaced_during_the_repair_ends_the_screen():
     assert set(screen._marks) == set(case.mesh.elements_of_face[first])
 
 
+def test_triangles_are_judged_by_their_edges_and_resolution():
+    """A triangle is clear only when its longest edge is at most 19 times its shortest and it is well resolved."""
+    screen = hybrid_screen(ordinary())
+    screen._start_face(next(iter(screen._domains)))
+
+    def clear(short, shift=0., size=1.):
+        corners = size*np.array([(shift, 0., 0.), (shift+1., 0., 0.), (shift, short, 0.)])
+        return bool(screen._judge(np.concatenate([corners, .5*(corners + np.roll(corners, -1, axis=0))])[None], 3)[0])
+    assert clear(1.) and clear(.06)       # 1 : 16.7
+    assert not clear(.051)                # 1 : 19.6, still below the 20 of the repair
+    assert not clear(.03) and not clear(0.) and not clear(math.nan)
+    assert clear(1., 3e4) and not clear(1., 3e5)
+    assert clear(1., size=2.**199) and not clear(1., size=2.**201)
+
+
+def test_thin_triangles_are_moved_apart_as_before(screens):
+    """Whole repairs in which the edge ratio of a triangle decides."""
+    def thin(first):
+        case, face = two_nodes_almost_together()
+        for i, j in ((1, 1), (2, 1)) if first else ((2, 1),):
+            case.split(face, i, j)
+        return case
+    for first in (True, False):
+        old, new = thin(first), thin(first)
+        expected = outcome(old, False)
+        assert outcome(new, True) == expected
+        left = [element for element in new.mesh.tris if element not in screens[-1]._marks]
+        assert left and len(left) < len(new.mesh.tris)
+
+
+def test_the_angle_margin_is_one_degree():
+    """Cells that reach a few degrees: clear from one degree inside the limit, not closer."""
+    case = Case()
+    face = case.panel([0., .5, 1.], even(2), radius=2., sweep=1.5)
+    case.put(face, 1, 1, .62, .4)
+    case.ready()
+    element = case.cell(face, 0, 0)
+    angle = scalar_values(case, face, element)[1]
+    assert angle > .5
+    for limit, expected in ((angle+1.05, True), (angle+.95, False), (angle+.5, False), (angle-.1, False)):
+        screen = hybrid_screen(case, limit=limit)
+        screen.advance(face, case.mesh.elements_of_face[face], 0)
+        assert (element in screen._marks) is expected
+
+
+def test_both_loops_ask_whether_a_mark_still_holds(monkeypatch):
+    """The first loop and the aspect loop each ask once for every cell, and a void mark means scalar work."""
+    asked, frames, real = [], [], hybrid._quad_face_frame
+    monkeypatch.setattr(hybrid, "_quad_face_frame", lambda *a: frames.append(a) or real(*a))
+    expected = outcome(ordinary(), False)
+    scalar = len(frames)
+    monkeypatch.setattr(_repair_screen.RepairScreen, "is_clear", lambda self, element, body: asked.append(element))
+    assert outcome(ordinary(), True) == expected
+    assert asked == 2*[element for face in ordinary().mesh.elements_of_face.values() for element in face]
+    assert len(frames) == 2*scalar > 0
+
+
 def scalar_values(case, face, element):
     """Quality, angle to the owner and edge ratio of one quad, written out independently."""
     geometry, domain, body = case.geometry, case.domains[face], case.mesh.quads[element]
@@ -481,6 +539,11 @@ def _domain_method(case, monkeypatch):
     monkeypatch.setattr(CylindricalQuadDomain, "lift", lambda self, point: real(self, point))
 
 
+def _owner_projection(case, monkeypatch):
+    real = FaceChart.project
+    monkeypatch.setattr(FaceChart, "project", lambda self, points: real(self, points))
+
+
 def _mapping(case, monkeypatch):
     real = hybrid.evaluate_mapping
     monkeypatch.setattr(hybrid, "evaluate_mapping", lambda *a, **k: real(*a, **k))
@@ -490,7 +553,8 @@ def _subclass(case, monkeypatch):
     case.geometry.__class__ = type("Owner", (GeometryModel,), {})
 
 
-@pytest.mark.parametrize("change", [_instance_method, _class_method, _domain_method, _mapping, _subclass])
+@pytest.mark.parametrize("change", [_instance_method, _class_method, _domain_method, _owner_projection,
+                                    _mapping, _subclass])
 def test_a_customised_owner_keeps_the_scalar_route(change, screens, monkeypatch):
     case = ordinary()
     change(case, monkeypatch)
@@ -505,6 +569,16 @@ def test_other_error_settings_and_geometry_contexts_keep_the_scalar_route(screen
     context.run(contextvars.ContextVar("experimental_repair_screen_test").set, True)
     context.run(outcome, ordinary(), True)
     assert screens == []
+
+
+@pytest.mark.parametrize("name", ["project", "lift"])
+def test_a_method_set_on_one_cylinder_domain_keeps_its_face_scalar(name):
+    case = ordinary()
+    face = list(case.domains)[1]
+    calls, real = [], getattr(case.domains[face], name)
+    object.__setattr__(case.domains[face], name, lambda point: calls.append(point) or real(point))
+    assert outcome(case, True) == outcome(ordinary(), False)
+    assert calls
 
 
 def test_only_planes_and_plain_cylinders_are_served():
