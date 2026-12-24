@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- With `ANYMESHER_PROJECTION_WORKERS` set, the S3 surface-direction pass no longer sends trimmed full-turn cylinder
+  faces to the workers. ANYgeometry now answers them faster than the workers start. Part-turn cylinders and faces with
+  holes are sent as before. Meshes and reports are unchanged.
 - The quad-first quality repair looks at whole faces first. Cells far from every limit skip the scalar evaluation; cells
   near a limit, repairs, refusals and cancellation polls are unchanged, and so are meshes and records. The repair no
   longer starts projection workers when this applies, because starting them cost more than it saved.

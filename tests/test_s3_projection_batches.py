@@ -266,6 +266,31 @@ def test_parameterized_cylinders_are_not_requested(monkeypatch, runs):
     assert len(requests) == 6 and {face for face, _ in requests} == set(faces[1:])  # not face 0
 
 
+@pytest.mark.parametrize("change, sent", [
+    ({"sweep_angle": 2. * np.pi}, False), ({"sweep_angle": -2. * np.pi}, False),
+    ({"sweep_angle": 2. * np.pi, "holes": True}, True),
+    ({"sweep_angle": np.nextafter(2. * np.pi, 0.)}, True), ({}, True)])
+def test_a_full_turn_cylinder_with_one_loop_stays_with_the_owner(monkeypatch, runs, change, sent):
+    """ANYgeometry answers such a face from kept boxes of its trim, faster than a worker starts."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    geometry, mesh, faces = cylinders_fixture(3)
+    change = dict(change)
+    holes = change.pop("holes", False)
+    target = geometry.faces[faces[0]]
+    face = SimpleNamespace(surface=replace(target.surface, **change), parameterization=None,
+                           holes=((1,),) if holes else ())
+    seen = SimpleNamespace(faces={**geometry.faces, faces[0]: face})
+    asked = []
+    monkeypatch.setattr(pb, "scalar_usable", lambda geometry: True)
+    monkeypatch.setattr(pb, "prefetch_scalar_projections",
+                        lambda geometry, requests, **k: asked.append(requests) or "replies")
+    arguments = (seen, *helper_args(geometry, mesh)[1:])
+    assert production._scalar_owner_replies(*arguments) == "replies"
+    (requests,) = asked
+    assert {owner for owner, _ in requests} == set(faces if sent else faces[1:])
+
+
 def test_custom_mesh_type_is_not_served(runs):
     class Custom(Mesh):
         pass

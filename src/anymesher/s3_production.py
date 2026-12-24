@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import fields
 from abc import ABCMeta
 from enum import Enum, EnumType
+from math import tau
 from uuid import UUID
 from numbers import Integral
 from typing import Any
@@ -241,7 +242,9 @@ def _scalar_owner_replies(geometry, mesh, face_by_element, face_use_ids, project
     Requests exactly the original ``project_to_face(face_id, centroid)`` calls that
     ``_physical_owner_normal`` will make (same centroid expression on identical
     arrays, same order); nothing is inserted into ``projected_uv`` or the trace.
-    Only standard, unparameterized ``Cylinder`` faces qualify, and nothing is
+    Only standard, unparameterized ``Cylinder`` faces qualify, without those of a
+    full turn with one loop: ANYgeometry keeps boxes of such a trim and answers
+    faster than a worker can be started.  Nothing is
     scanned unless the model, consumer, ``np.mean`` and mesh are the native passive
     ones with plain ids and exact float64 ``(3,)`` coordinates (else decline: the
     original loop runs, so no custom protocol is called speculatively).
@@ -270,7 +273,9 @@ def _scalar_owner_replies(geometry, mesh, face_by_element, face_use_ids, project
                 continue
             if face_id not in cylinder:
                 face = geometry.faces[face_id]
-                cylinder[face_id] = type(face.surface) is Cylinder and face.parameterization is None
+                surface = face.surface
+                cylinder[face_id] = (type(surface) is Cylinder and face.parameterization is None
+                                     and (bool(face.holes) or abs(surface.sweep_angle) != tau))
             if cylinder[face_id]:
                 # Mesh.corners_of: quad corners win over a same-id triangle's.
                 body, count, widths = ((quads[element_id], 4, (4, 8)) if element_id in quads
