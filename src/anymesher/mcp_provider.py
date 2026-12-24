@@ -1,4 +1,4 @@
-"""The ``mesh`` domain of the ``anymcp`` provider contract (version 1).
+"""The ``mesh`` domain of the ``anyxmcp`` provider contract (version 1).
 
 It binds one geometry document (and optionally a mesh of it): inspect and
 select geometry, plan mesh controls and generation, publish a planned result,
@@ -7,7 +7,7 @@ inspect the mesh and save it.  Commands, revisions and generation are those of
 
 The module is transport-neutral data: operation records (name, summary, effect,
 JSON Schema) and a session with ``call(name, arguments)``.  It imports no MCP,
-``anymcp`` or LLM package, and runs no supplied code.
+``anyxmcp`` or LLM package, and runs no supplied code.
 
 The session fills the protocol header (protocol version, request id, session
 id, model id, expected revisions) and the ``model_id`` of a handle written as
