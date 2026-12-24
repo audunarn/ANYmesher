@@ -90,7 +90,7 @@ automation protocol.
 
 ### Use from an LLM (MCP)
 
-The `anymcp` host (distributed from the ANYgeometry-mcp repository) serves this
+The `anyxmcp` host (distributed from the ANYgeometry-mcp repository) serves this
 package as the domain `mesh`; `anymesher.mcp_provider` imports neither MCP nor an
 LLM SDK. It offers `open` (a geometry file and optionally its mesh), `summary`,
 `reference`, `select`, `query`, `plan`, `apply` and `write`. A mesh is generated

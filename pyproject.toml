@@ -60,7 +60,7 @@ anymesher = "anymesher.__main__:main"
 [project.gui-scripts]
 anymesher-gui = "anymesher.gui:main"
 
-[project.entry-points."anymcp.providers"]
+[project.entry-points."anyxmcp.providers"]
 mesh = "anymesher.mcp_provider:provider"
 
 [project.urls]
