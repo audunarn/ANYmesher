@@ -554,3 +554,8 @@ def test_edge_check_reads_every_shell_as_before() -> None:
     single = Mesh(tris={10: (1, 1, 2)}, quads={20: (1,)})
     assert _directed_edge_violations(single, frozenset({10}))[0] == (
         "edge (1, 1) has equal traversal in elements 10 and 20",)
+    # The rows are sorted as pairs: IDs that compare equal are an error where their rows cannot be compared.
+    pairs = {np.float32(0.1): (4, 5, 6, 7), 0.1: [8, 9, 10, 11]}
+    if len(pairs) == 2 and np.float32(0.1) == 0.1:
+        with pytest.raises(TypeError):
+            _directed_edge_violations(Mesh(tris={100: (1, 2, 3)}, quads=pairs), frozenset({100}))

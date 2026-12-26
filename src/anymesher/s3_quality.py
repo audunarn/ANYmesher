@@ -187,7 +187,7 @@ def _directed_edge_violations(
     shells = mesh.shells
     incidence: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
     rows = []
-    for element_id in sorted(shells):
+    for element_id, _ in sorted(shells.items()):
         corners = tuple(int(node) for node in mesh.corners_of(element_id))
         rows.append((element_id, int(element_id) if corners else None, corners))
     # Only edges of the selected triangles are judged. A shell with such an edge has both of its end nodes.
