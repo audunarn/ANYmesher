@@ -756,8 +756,8 @@ class MutableT3Topology:
         metric_cavity = None
         if _cavity_metric is not None:
             from ._metric_cavity import metric_insertion
-            barrier, _tolerance = self._admit_candidate(
-                candidate, cancellation_check, preserve_splittable)
+            # Registered splittable sides are always kept: only split_segment moves them.
+            barrier, _tolerance = self._admit_candidate(candidate, cancellation_check, True)
             metric_cavity = metric_insertion(
                 self, candidate, _cavity_metric, owner=owner, barrier=barrier,
                 canonical=_canonical_triangle, limited=_GeometryLimited, poll=cancellation_check)
@@ -1293,6 +1293,12 @@ def _offcentre(coordinates: np.ndarray, tensors: np.ndarray, fallback_size: floa
     return candidate
 
 
+def _refusal_key(candidate, target_size, cavity_metric=None) -> tuple:
+    """Identity of a refused proposal; on a stretched chart the tensor decides too."""
+    key = tuple(np.rint(candidate / max(target_size * 1.0e-8, 1.0e-14)).astype(np.int64))
+    return key if cavity_metric is None else (*key, cavity_metric.tobytes())
+
+
 def _circumcentre(coordinates: np.ndarray) -> np.ndarray | None:
     first, second, third = coordinates
     shifted_second = second - first
@@ -1466,13 +1472,15 @@ def frontal_delaunay_refine(
     )
     owner_metric_encroachment = (short_edge_offcentre and owner_xyz_eligible
                                  and options.metric_mode == 'isotropic_spatial')
-    # Only owner NURBS charts: planes and cylinders have even charts, and
-    # generic callables keep the reference insertion.
+    # Only faces authored as NURBS: planes and cylinders have even charts, and
+    # generic callables keep the reference insertion. So do extrusions, whose
+    # region can carry a NURBS support as well.
     stretched_chart = False
     if owner_metric_encroachment:
         from ._analytic_metric_chart import NurbsSurface
         binding = metric_to_physical.__self__.region_binding
-        stretched_chart = binding is not None and isinstance(binding.region.support, NurbsSurface)
+        stretched_chart = (binding is not None and isinstance(binding.region.support, NurbsSurface)
+                           and isinstance(binding.geometry.faces[binding.representative].surface, NurbsSurface))
     growth_limit = None
     if _physical_growth_limit is not None and owner_metric_encroachment:
         from ._material_region_binding import _material_chart_snapshot
@@ -1582,7 +1590,7 @@ def frontal_delaunay_refine(
         splittable_edges=splittable,
         seed_registry=component_seed_registry,
     )
-    rejected: set[tuple[int, int]] = set()
+    rejected: set[tuple] = set()
     insertions = 0
     operations = 0
     geometry_limited = 0
@@ -1817,8 +1825,8 @@ def frontal_delaunay_refine(
             near_duplicate_metric = np.mean(local_tensors, axis=0)
             cavity_metric = None
             if stretched_chart:
-                from ._metric_cavity import METRIC_CAVITY_STRETCH, metric_circumcentre, metric_stretch
-                if metric_stretch(near_duplicate_metric) > METRIC_CAVITY_STRETCH:
+                from ._metric_cavity import is_stretched, metric_circumcentre
+                if is_stretched(near_duplicate_metric):
                     cavity_metric = near_duplicate_metric
             proposals = ([_offcentre(coordinates, local_tensors, target_size, short_edge_metric=True,
                                      _minimum_angle_target=minimum_angle_target,
@@ -1853,7 +1861,7 @@ def frontal_delaunay_refine(
                 distances = np.einsum('ij,ij->i', delta @ near_duplicate_metric, delta)
                 proposals.insert(0, np.asarray(columns.pop(int(np.argmin(distances)))))
             for candidate in proposals:
-                key = tuple(np.rint(candidate / max(target_size * 1.0e-8, 1.0e-14)).astype(np.int64))
+                key = _refusal_key(candidate, target_size, cavity_metric)
                 if key in rejected:
                     continue
                 all_points = points

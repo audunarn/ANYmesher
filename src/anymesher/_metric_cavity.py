@@ -11,28 +11,43 @@ still proves orientation, coverage, incidence and constraints of the result.
 """
 from __future__ import annotations
 
+from fractions import Fraction
+
 import numpy as np
 
 from .errors import MeshError
 from .triangulation import orient2d
 
-# Below this ratio of the two local lengths the chart circle is close enough
+# Up to this ratio of the two local lengths the chart circle is close enough
 # to the true one, and the ordinary insertion is kept.
-METRIC_CAVITY_STRETCH = 1.25
+METRIC_CAVITY_STRETCH = Fraction(5, 4)
+# trace**2/determinant of a tensor whose eigenvalues have the ratio r is (1+r)**2/r.
+_LIMIT = (1+METRIC_CAVITY_STRETCH**2)**2/METRIC_CAVITY_STRETCH**2
 
 
-def metric_stretch(tensor) -> float:
-    """Longer over shorter local length of one chart unit."""
-    a, b, d = float(tensor[0, 0]), .5*float(tensor[0, 1]+tensor[1, 0]), float(tensor[1, 1])
-    middle, radius = .5*(a+d), float(np.hypot(.5*(a-d), b))
-    if not np.isfinite(middle+radius) or middle-radius <= 0.:
+def is_stretched(tensor) -> bool:
+    """Whether one chart unit is over 1.25 times longer one way than another, exactly."""
+    if not np.isfinite(tensor).all():
         raise MeshError('metric cavity requires a finite positive definite tensor')
-    return float(np.sqrt((middle+radius)/(middle-radius)))
+    a, b, c, d = (Fraction(float(value)) for value in np.asarray(tensor).ravel())
+    determinant = a*d-((b+c)/2)**2
+    if a <= 0 or determinant <= 0:
+        raise MeshError('metric cavity requires a finite positive definite tensor')
+    return (a+d)**2 > _LIMIT*determinant
+
+
+def _transform(tensor):
+    """Chart to true shape. Only the shape matters, so the size is taken out first."""
+    scaled = np.ldexp(tensor, -2*(int(np.frexp(np.max(np.diag(tensor)))[1])//2))
+    try:
+        return np.linalg.cholesky(.5*(scaled+scaled.T))
+    except np.linalg.LinAlgError as error:
+        raise MeshError('metric cavity requires a finite positive definite tensor') from error
 
 
 def metric_circumcentre(coordinates, tensor, circumcentre):
     """Centre of the circle through the corners, measured in the tensor."""
-    transform = np.linalg.cholesky(.5*(tensor+tensor.T))
+    transform = _transform(tensor)
     origin = coordinates[0]
     centre = circumcentre((coordinates-origin) @ transform)
     return None if centre is None else origin+np.linalg.solve(transform.T, centre)
@@ -76,16 +91,17 @@ def metric_cavity(points, cells, attached, barrier, candidate, tensor, limited, 
     start = _containing(points, cells, candidate)
     if not start:
         raise limited('frontal candidate lies outside the mutable triangulation')
-    transform = np.linalg.cholesky(.5*(tensor+tensor.T))
+    transform = _transform(tensor)
 
     def encircled(row):
         (ax, ay), (bx, by), (cx, cy) = ((points[cells[row]]-candidate) @ transform).tolist()
         return ((ax*ax+ay*ay)*(bx*cy-by*cx)-(bx*bx+by*by)*(ax*cy-ay*cx)
                 +(cx*cx+cy*cy)*(ax*by-ay*bx)) > 0.
 
-    selected, tested, work = set(start), set(start), list(start)
+    selected, tested, work, visited = set(start), set(start), list(start), 0
     while work:
-        if poll is not None and len(tested) % 256 == 0:
+        visited += 1
+        if poll is not None and visited % 256 == 0:
             poll('native-v2 metric cavity scan')
         for side in _sides(cells[work.pop()]):
             edge = _edge(*side)
