@@ -186,7 +186,11 @@ def _directed_edge_violations(
 ) -> tuple[tuple[str, ...], tuple[tuple[int, int], ...]]:
     shells = mesh.shells
     incidence: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+    # Only edges of the selected triangles are judged. A shell with such an edge has both of its end nodes.
+    ends = {int(node) for element_id in selected_triangles for node in mesh.corners_of(element_id)}
     for element_id, connectivity in sorted(shells.items()):
+        if sum(node in ends for node in connectivity) < 2:
+            continue
         corners = mesh.corners_of(element_id)
         for index, start in enumerate(corners):
             end = int(corners[(index + 1) % len(corners)])
@@ -204,14 +208,15 @@ def _directed_edge_violations(
     # once per shell makes the admission gate quadratic even for one Sheet.
     # Invert the declared associations once; retain every owner and the same
     # sorted owner tuples (duplicate IDs within one Sheet remain membership).
+    attached_shells = {item[0] for rows in incidence.values() for item in rows}
     owners_by_element: dict[int, list[int]] = {}
     for sheet_id, element_ids in mesh.elements_of_sheet.items():
         for element_id in set(element_ids):
-            if element_id in shells:
+            if element_id in attached_shells:
                 owners_by_element.setdefault(element_id, []).append(int(sheet_id))
     sheet_owners = {
         element_id: tuple(sorted(owners_by_element.get(element_id, ())))
-        for element_id in shells
+        for element_id in attached_shells
     }
     for edge, attached in sorted(incidence.items()):
         if not any(item[0] in selected_triangles for item in attached):

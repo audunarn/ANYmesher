@@ -160,3 +160,93 @@ def test_public_manual_extruded_normals_require_actual_owner_cells(monkeypatch, 
     with pytest.raises(MeshError) as caught:
         production._shell_owner_authority(geometry, mesh)
     assert str(caught.value) == reason and calls == []
+
+
+def by_face_fixture(*, orientations=(Orientation.FORWARD,)):
+    """A plate with a round hole and a pipe, both with warped quads and triangles, some with centroids off the face."""
+    import math
+    from anygeometry import Plane
+    geometry = GeometryModel()
+    points = geometry.add_points(((.1, .2, .3), (4.1, .2, 1.3), (4.1, 3.2, 1.3), (.1, 3.2, .3)))
+    plate = geometry.add_plate(points)
+    if geometry.faces[plate].surface is None:
+        geometry.set_face_surface(plate, Plane((.1, .2, .3), (4., 0., 1.), (0., 3., 0.)))
+    start, via, end = geometry.add_points(((1., 0., 9.), (np.sqrt(.5), np.sqrt(.5), 9.), (0., 1., 9.)))
+    pipe, = geometry.extrude((geometry.add_arc(start, via, end),), (0., 0., 3.))
+    for orientation in orientations:
+        geometry.add_sheet((plate,), orientations=(orientation,))
+    geometry.add_sheet((pipe,))
+    rng = np.random.default_rng(4)
+    nodes, quads, tris, owned = {}, {}, {}, {plate: [], pipe: []}
+    for face in (plate, pipe):
+        at = {}
+        for i in range(9):
+            for j in range(7):
+                at[i, j] = len(nodes) + 1
+                spot = np.asarray(geometry.face_point(face, i / 8, j / 6))
+                nodes[at[i, j]] = spot + rng.uniform(-.03, .03, 3) * (0. if (i + j) % 5 == 0 else 1.)
+        for i in range(8):
+            for j in range(6):
+                a, b, c, d = at[i, j], at[i + 1, j], at[i + 1, j + 1], at[i, j + 1]
+                element = 10 * (len(quads) + len(tris)) + face
+                if (i + j) % 4:
+                    quads[element] = (a, b, c, d)
+                    owned[face].append(element)
+                else:
+                    tris[element], tris[element + 3] = (a, b, c), (a, c, d)
+                    owned[face] += [element, element + 3]
+    return geometry, Mesh(nodes=nodes, quads=quads, tris=tris, elements_of_face=owned), plate, pipe
+
+
+def one_by_one(monkeypatch, geometry, mesh, **options):
+    with monkeypatch.context() as patch:
+        patch.setattr(production, '_owner_normals_by_face', lambda *args: {})
+        return production._shell_owner_authority(geometry, mesh, **options)
+
+
+@pytest.mark.skipif(not hasattr(np, 'vecdot'), reason='NumPy 1 keeps the single evaluation')
+@pytest.mark.parametrize('orientations', [
+    (Orientation.FORWARD,), (Orientation.REVERSED,), (Orientation.FORWARD,) * 3])
+def test_normals_by_face_are_those_of_the_single_evaluation(monkeypatch, orientations):
+    pytest.importorskip('anygeometry.closest_normals')
+    geometry, mesh, plate, pipe = by_face_fixture(orientations=orientations)
+    expected = one_by_one(monkeypatch, geometry, mesh)
+    singles, real = [], production._physical_owner_normal
+
+    def counted(*args, **kwargs):
+        singles.append(kwargs['element_id'])
+        return real(*args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(production, '_NATIVE_OWNER_NORMAL', counted)
+        patch.setattr(production, '_physical_owner_normal', counted)
+        made = production._shell_owner_authority(geometry, mesh)
+    assert repr(made) == repr(expected)
+    assert set(mesh.elements_of_face[pipe]) <= set(singles)         # a part of a turn has no kept boxes
+    assert len(set(singles) & set(mesh.elements_of_face[plate])) < .2 * len(mesh.elements_of_face[plate])
+    subset = tuple(mesh.tris)
+    assert repr(production._shell_owner_authority(geometry, mesh, _element_ids=subset)) == repr(
+        one_by_one(monkeypatch, geometry, mesh, _element_ids=subset))
+
+
+@pytest.mark.parametrize('fault', ['missing', 'conflict', 'coordinates', 'row', 'node', 'table'])
+def test_refusals_by_face_are_those_of_the_single_evaluation(monkeypatch, fault):
+    geometry, mesh, plate, pipe = by_face_fixture(orientations={
+        'missing': (), 'conflict': (Orientation.FORWARD, Orientation.REVERSED)}.get(fault, (Orientation.FORWARD,)))
+    node = mesh.quads[max(mesh.quads)][0]
+    if fault == 'coordinates':
+        mesh.nodes[node] = np.array([np.nan, 0., 0.])
+    elif fault == 'row':
+        mesh.nodes[node] = np.array([0., 0.])
+    elif fault == 'node':
+        del mesh.nodes[node]
+    elif fault == 'table':
+        mesh.nodes = type('Table', (dict,), {})(mesh.nodes)
+        del mesh.nodes[node]
+    errors = []
+    for route in (production._shell_owner_authority, lambda *args: one_by_one(monkeypatch, *args)):
+        with pytest.raises(Exception) as caught:
+            route(geometry, mesh)
+        errors.append((type(caught.value), str(caught.value), type(caught.value.__cause__), str(caught.value.__cause__)))
+    assert errors[0] == errors[1]
+    if fault != 'row':
+        assert errors[0][0] is production.S3OwnerAuthorityError

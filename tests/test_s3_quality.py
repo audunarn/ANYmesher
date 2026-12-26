@@ -495,3 +495,31 @@ def test_floor_limits_beyond_the_angle_never_bind_before_it() -> None:
     assert worst_q == pytest.approx(0.302169, abs=1e-6)
     assert worst_ratio <= floor.maximum_edge_ratio
     assert worst_jacobian >= floor.minimum_scaled_jacobian
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_edges_of_the_selected_triangles_are_judged_as_among_all_shells(seed: int) -> None:
+    from anymesher.s3_quality import _directed_edge_violations
+
+    rng = np.random.default_rng(seed)
+    quads, tris, sheets = {}, {}, {1: [], 2: [], 3: []}
+    for element in rng.permutation(60).tolist():
+        corners = rng.choice(14, 4, replace=False).tolist()
+        if rng.random() < 0.5:
+            tris[element] = tuple(corners[:3])
+        else:
+            quads[element] = tuple(corners)
+        for sheet in rng.choice(3, int(rng.choice((0, 1, 1, 1, 2))), replace=False).tolist():
+            sheets[sheet + 1].append(element)
+    lines = [tuple(rng.choice(14, 2, replace=False).tolist()) for _ in range(40)]
+    mesh = Mesh(nodes={node: rng.random(3) for node in range(14)}, quads=quads, tris=tris,
+                elements_of_sheet=sheets, declared_plate_junction_edges=lines)
+    selected = frozenset(sorted(tris)[: 1 + seed % 5])
+    judged = {tuple(sorted((mesh.tris[element][i], mesh.tris[element][(i + 1) % 3])))
+              for element in selected for i in range(3)}
+    everything, junctions = _directed_edge_violations(mesh, frozenset(mesh.shells))  # no shell is left out
+    found = _directed_edge_violations(mesh, selected)
+    assert found == (
+        tuple(text for text in everything if any(text.startswith(f"edge {edge} ") for edge in judged)),
+        tuple(edge for edge in junctions if edge in judged))
+    assert found[0] or found[1]
