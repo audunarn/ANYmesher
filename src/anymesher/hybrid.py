@@ -35,7 +35,8 @@ except ImportError:  # Older supported ANYgeometry builds predate schema 6.
 
 from .boundary import GlobalEdgeBoundaryRegistry, MemberRegistry
 from .core import MeshCore
-from ._stage_cancellation import (check_stage as _stage_check,
+from ._stage_cancellation import (check_stage as _stage_check, passive_scope as _passive_scope,
+    passive_signal as _passive_signal,
     is_stage_cancellation as _is_stage_cancellation,
     preserve_stage_cancellation as _preserve_stage_cancellation, stage_scope as _stage_scope)
 from .errors import MeshError, StructuredQualityRejected
@@ -1777,6 +1778,24 @@ def _publish_native_face_elements(mesh, face_id, core, core_to_global):
 
 
 def _mesh_native_face(geometry, mesh, face_id, **options):
+    """Mesh one face; a cancellation signal can stop a curved face but never changes it.
+
+    Many steps of a curved face keep a slower, plainer path for callbacks, which
+    may run any code between two reads. A signal runs none, so the face is meshed
+    as without a callback and the signal is polled beside it.
+    """
+    binding = options.get('_material_region_binding')
+    signal = options.get('cancellation_check')
+    if signal is not None and binding is not None and binding.requires_curvilinear:
+        from anygeometry import is_cancellation_signal
+        if is_cancellation_signal(signal):
+            with _passive_scope(signal):
+                return _mesh_native_face_attempts(
+                    geometry, mesh, face_id, **dict(options, cancellation_check=None))
+    return _mesh_native_face_attempts(geometry, mesh, face_id, **options)
+
+
+def _mesh_native_face_attempts(geometry, mesh, face_id, **options):
     """Rebuild only a refused face at bounded finer interior spacing.
 
     No candidate from a failed owner proof survives. Boundary/global identities
@@ -2975,7 +2994,8 @@ def _mesh_native_face_once(
         uv = coordinates[:, :2] @ chart_inverse if retained is None else retained._retained_source_uv
         _material_region_binding.record_curvilinear_rows(uv, core_to_global)
         if not _quadratic_material_count:
-            _material_region_binding.certify_curvilinear_published(mesh, boundary_registry, cancellation_check)
+            _material_region_binding.certify_curvilinear_published(
+                mesh, boundary_registry, _passive_signal() if cancellation_check is None else cancellation_check)
         # A shared quadratic component must finish every corner topology
         # before replacing any common chain with half intervals.
         if retained is not None:

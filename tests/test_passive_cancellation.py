@@ -1,0 +1,130 @@
+"""A cancellation signal can stop the meshing of a curved face, but never changes its mesh."""
+import hashlib
+
+import pytest
+from anygeometry import CancellationSignal, GeometryModel
+from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface
+
+from anymesher import _stage_cancellation as stage
+from anymesher import generate_hybrid_mesh_result
+from anymesher._material_region_binding import MaterialRegionBinding
+from anymesher._stage_cancellation import _StageCancelled
+from anymesher.errors import MeshError
+
+
+class Published(BaseException):
+    """The face reached its final certification, which takes a minute and is not run here."""
+
+
+def _panel(nu=5, nv=4, bend=.2):
+    def y(u, v):
+        return 3.*bend*(1.8*(1-u)**2+.9*v*v*(.3+u))
+
+    def knots(n):
+        return (0.,)*4+tuple(i/(n-3) for i in range(1, n-3))+(1.,)*4
+    surface = NurbsSurface(3, 3, knots(nu), knots(nv), tuple(
+        tuple((12.*i/(nu-1), y(i/(nu-1), j/(nv-1)), 6.*j/(nv-1)) for j in range(nv)) for i in range(nu)))
+    corners = ((0., 0.), (1., 0.), (1., 1.), (0., 1.))
+    curves = [CurveOnSurface(surface, NurbsCurve(1, (0., 0., 1., 1.), (corners[i], corners[(i+1) % 4])))
+              for i in range(4)]
+    geometry = GeometryModel()
+    nodes = [geometry.add_point(*curve.exact_point(0)) for curve in curves]
+    edges = [geometry.add_curve(nodes[i], nodes[(i+1) % 4], curve) for i, curve in enumerate(curves)]
+    geometry.add_face(edges, surface=surface)
+    return geometry
+
+
+def _mesh(check, geometry=None):
+    return generate_hybrid_mesh_result(
+        _panel() if geometry is None else geometry, target_size=1., geometry_approximation_error=.1,
+        structural_preparation=False, certification_mode='none', element_policy='quad-first',
+        **({} if check is None else {'cancellation_check': check}))
+
+
+@pytest.fixture
+def certified(monkeypatch):
+    calls = []
+
+    def certify(_self, mesh, _registry, cancellation_check=None):
+        calls.append(cancellation_check)
+        raise Published(hashlib.sha256(repr((
+            sorted((i, tuple(map(float, x))) for i, x in mesh.nodes.items()),
+            sorted((i, tuple(x)) for i, x in mesh.quads.items()),
+            sorted((i, tuple(x)) for i, x in mesh.tris.items()))).encode()).hexdigest())
+    monkeypatch.setattr(MaterialRegionBinding, 'certify_curvilinear_published', certify)
+    return calls
+
+
+def test_a_signal_does_not_change_the_mesh(certified):
+    signal = CancellationSignal()
+    with pytest.raises(Published) as without:
+        _mesh(None)
+    with pytest.raises(Published) as beside:
+        _mesh(signal)
+    assert beside.value.args == without.value.args
+    # The certification still gets the signal itself, and nothing is left behind.
+    assert certified == [None, signal]
+    assert stage.passive_signal() is None
+
+
+class _Counted:
+    """The kept signal, cancelled at one chosen look at it."""
+
+    def __init__(self, inner, at=None):
+        self.inner, self.at, self.looks = inner, at, 0
+
+    def get(self):
+        signal = self.inner.get()
+        if signal is not None:
+            self.looks += 1
+            if self.looks == self.at:
+                signal.cancel()
+        return signal
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_cancelling_at_any_moment_stops_and_publishes_nothing(monkeypatch, certified):
+    from anygeometry import to_dict
+    inner = stage._passive
+    monkeypatch.setattr(stage, '_passive', counted := _Counted(inner))
+    with pytest.raises(Published):
+        _mesh(CancellationSignal())
+    looks = counted.looks
+    assert looks > 200
+    geometry = _panel()
+    before = to_dict(geometry)
+    for at in (1, 2, 20, looks//4, looks//2, 3*looks//4, looks-2):
+        monkeypatch.setattr(stage, '_passive', counted := _Counted(inner, at))
+        with pytest.raises(MeshError) as stopped:
+            _mesh(CancellationSignal(), geometry)
+        assert isinstance(stopped.value, _StageCancelled)
+        assert counted.looks <= at+2      # and at once
+        assert inner.get() is None
+        assert to_dict(geometry) == before
+    assert len(certified) == 1
+
+
+def test_a_plain_callback_is_still_called_and_may_raise():
+    phases = []
+
+    def check(phase):
+        phases.append(phase)
+        assert stage.passive_signal() is None
+        if phase == 'native-v2 frontal queue':
+            raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        _mesh(check)
+    assert phases.count('native-v2 frontal queue') == 1
+
+
+def test_a_signal_is_kept_only_inside_its_scope():
+    signal = CancellationSignal()
+    stage.poll_passive('outside')
+    with stage.passive_scope(signal):
+        stage.check_stage(None, 'inside')
+        signal.cancel()
+        with pytest.raises(_StageCancelled, match='inside cancelled'):
+            stage.check_stage(None, 'inside')
+    stage.check_stage(None, 'outside')

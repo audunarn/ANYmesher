@@ -16,6 +16,7 @@ import numpy as np
 
 from ._coordinate_range import require_coordinate_range
 from .errors import MeshError
+from ._stage_cancellation import poll_passive
 from ._component_reservations import ComponentNodeReservationPool
 from ._t3_incidence import T3IncidenceIndex
 from ._t3_runtime import TriangleWorkQueue
@@ -1790,6 +1791,7 @@ def frontal_delaunay_refine(
                 route = "frontal_delaunay_geometry_limited"
             break
         accepted = False
+        poll_passive("native-v2 triangle lookup scan")
         if cancellation_check is not None:
             cancellation_check("native-v2 triangle lookup scan")
         while (queue or growth_frontier or (growth_limit is not None and not growth_scanned)) and operations < options.max_topology_operations:
