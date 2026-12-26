@@ -546,3 +546,11 @@ def test_edge_check_reads_every_shell_as_before() -> None:
         _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={float("inf"): (7, 4, 5, 6)}), frozenset({10}))
     with pytest.raises(KeyError):
         _directed_edge_violations(Mesh(tris={20: (1, 2, 3)}, quads={10.5: (1, 2, 4, 5)}), frozenset({20}))
+    same = Mesh(tris={10: (5, 6, 7)}, quads={10.5: (1, 2, 3, 4), 20: (1, 2, 8, 9)}, elements_of_sheet={1: [10, 10.5, 20]})
+    with pytest.raises(KeyError):
+        _directed_edge_violations(Mesh(quads=same.quads, tris={11: (5, 6, 7)}), frozenset({10}))
+    assert _directed_edge_violations(same, frozenset({10}))[0] == (
+        "edge (1, 2) has equal traversal in elements 10 and 20",)
+    single = Mesh(tris={10: (1, 1, 2)}, quads={20: (1,)})
+    assert _directed_edge_violations(single, frozenset({10}))[0] == (
+        "edge (1, 1) has equal traversal in elements 10 and 20",)

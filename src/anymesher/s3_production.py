@@ -304,9 +304,9 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     if (type(geometry) is not GeometryModel or type(mesh) is not Mesh
             # Read here before the element that the single evaluation would refuse first.
             or type(geometry.tolerance) is not TolerancePolicy
-            or 'call' in np.geterr().values()
+            or np.geterr()['under'] != 'ignore'
             or any(type(table) is not dict for table in (mesh.nodes, mesh.quads, mesh.tris))
-            or any(type(point) is not np.ndarray for point in mesh.nodes.values())
+            or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' for point in mesh.nodes.values())
             or _physical_owner_normal is not _NATIVE_OWNER_NORMAL
             or getattr(geometry.project_to_face, '__func__', None) is not GeometryModel.project_to_face
             or getattr(geometry.face_normal, '__func__', None) is not GeometryModel.face_normal):
@@ -316,29 +316,34 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     except ImportError:  # an ANYgeometry without it
         return {}
     # What the single evaluation would report, it reports itself.
-    strict = {**dict.fromkeys(("divide", "over", "invalid"), "raise"),
-              "under": "ignore" if np.geterr()["under"] == "ignore" else "raise"}
+    strict = dict.fromkeys(("divide", "over", "invalid"), "raise")
     made = {}
     angular_floor = max(float(geometry.tolerance.angular), 64.0 * float(np.finfo(float).eps))
-    groups: dict[tuple[int, int], list[int]] = {}
+    groups: dict[int, list[int]] = {}
     try:
         for element_id in sorted(mesh.shells if selected is None else selected.intersection(mesh.shells)):
             if projected_uv.get(element_id) is None:
-                groups.setdefault(
-                    (face_by_element[element_id], len(mesh.corners_of(element_id))), []).append(element_id)
-        for (face_id, count), element_ids in groups.items():
+                groups.setdefault(face_by_element[element_id], []).append(element_id)
+        for face_id, element_ids in groups.items():
             uses = face_use_ids.get(face_id)
             if not uses:
                 continue
-            corners = np.asarray([[mesh.nodes[node] for node in mesh.corners_of(element_id)]
-                                  for element_id in element_ids], dtype=float)
-            if corners.shape != (len(element_ids), count, 3):
-                continue
-            with np.errstate(**strict):
-                total = corners[:, 0]
-                for corner in range(1, count):  # the order of np.mean(corners, axis=0)
-                    total = total + corners[:, corner]
-                centroids = total / count
+            # Quadrilaterals and triangles together, in element order: a question on a cylinder face can
+            # settle a later one, never an earlier one.
+            centroids = np.full((len(element_ids), 3), np.nan)
+            shapes: dict[int, list[int]] = {}
+            for row, element_id in enumerate(element_ids):
+                shapes.setdefault(len(mesh.corners_of(element_id)), []).append(row)
+            for count, rows in shapes.items():
+                corners = np.asarray([[mesh.nodes[node] for node in mesh.corners_of(element_ids[row])]
+                                      for row in rows], dtype=float)
+                if corners.shape != (len(rows), count, 3):
+                    return {}
+                with np.errstate(**strict):
+                    total = corners[:, 0]
+                    for corner in range(1, count):  # the order of np.mean(corners, axis=0)
+                        total = total + corners[:, corner]
+                    centroids[rows] = total / count
             normals, known = closest_point_normals(geometry, face_id, centroids)
             if not known.any():
                 continue

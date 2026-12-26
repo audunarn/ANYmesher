@@ -328,3 +328,30 @@ def test_a_raised_warning_of_a_later_element_does_not_hide_an_earlier_refusal():
         warnings.simplefilter('error')
         with pytest.raises(production.S3OwnerAuthorityError, match=f'shell element {first} face {other} lacks'):
             production._shell_owner_authority(geometry, mesh)
+
+
+def test_quadrilaterals_and_triangles_of_a_face_are_asked_together_in_element_order(monkeypatch):
+    closest = pytest.importorskip('anygeometry.closest_normals')
+    import anygeometry
+    geometry, mesh, plate, _ = by_face_fixture()
+    asked = {}
+
+    def seen(model, face, points):
+        assert face not in asked
+        asked[face] = np.array(points)
+        return closest.closest_point_normals(model, face, points)
+    monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
+    production._shell_owner_authority(geometry, mesh)
+    expected = [np.mean([mesh.nodes[node] for node in mesh.corners_of(element)], axis=0)
+                for element in sorted(mesh.elements_of_face[plate])]
+    assert asked[plate].tobytes() == np.array(expected).tobytes()
+
+
+def test_a_later_node_that_is_not_real_does_not_hide_an_earlier_refusal():
+    import warnings
+    geometry, mesh, plate, pipe = by_face_fixture(orientations=())
+    mesh.nodes[mesh.corners_of(max(mesh.elements_of_face[pipe]))[0]] = np.zeros(3, dtype=complex)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(production.S3OwnerAuthorityError, match=f'face {plate} lacks'):
+            production._shell_owner_authority(geometry, mesh)

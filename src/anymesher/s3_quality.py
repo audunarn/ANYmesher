@@ -191,9 +191,9 @@ def _directed_edge_violations(
         corners = tuple(int(node) for node in mesh.corners_of(element_id))
         rows.append((element_id, int(element_id) if corners else None, corners))
     # Only edges of the selected triangles are judged. A shell with such an edge has both of its end nodes.
-    ends = {node for element_id, _, corners in rows if element_id in selected_triangles for node in corners}
+    ends = {node for _, element_id, corners in rows if element_id in selected_triangles for node in corners}
     for _, element_id, corners in rows:
-        if sum(node in ends for node in corners) < 2:
+        if sum(node in ends for node in corners) < min(2, len(corners)):
             continue
         for index, start in enumerate(corners):
             end = corners[(index + 1) % len(corners)]
