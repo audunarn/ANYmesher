@@ -1784,25 +1784,28 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
     may run any code between two reads. A signal runs none, so the face is meshed
     as without a callback and the signal is polled beside it. A request that brings
     code of its own (a metric provider, a triangulator) keeps the callback path.
-    Not covered: plain values that run code when read (a ``str`` subclass, a ``name``
-    property) and a triangulator registered while a face is being meshed.
+    A triangulator registered while the face is being meshed counts from the next face.
+    Not covered: plain values that run code when read, such as a ``str`` subclass.
     """
     binding = options.get('_material_region_binding')
     signal = options.get('cancellation_check')
     if signal is not None and binding is not None and binding.requires_curvilinear:
         from anygeometry import is_cancellation_signal
-        from ._material_region_binding import _material_scope_backend
-        beside = dict(options, cancellation_check=None)
-        if is_cancellation_signal(signal) and _material_scope_backend(beside) is not None:
-            with _passive_scope(signal):
-                try:
-                    return _mesh_native_face_attempts(geometry, mesh, face_id, **beside)
-                except Exception as error:
-                    # Whatever a stopped run was about to say is not a verdict on the face.
-                    if not _is_stage_cancellation(error) and signal.cancelled:
-                        from ._stage_cancellation import _StageCancelled
-                        raise _StageCancelled(f'native face {face_id} cancelled') from error
-                    raise
+        if is_cancellation_signal(signal):
+            from ._material_region_binding import _material_scope_backend
+            from .native import unregistered_native_boundary
+            beside = dict(options, cancellation_check=None)
+            with unregistered_native_boundary() as built_in:
+                if built_in and _material_scope_backend(beside) is not None:
+                    with _passive_scope(signal):
+                        try:
+                            return _mesh_native_face_attempts(geometry, mesh, face_id, **beside)
+                        except Exception as error:
+                            # Whatever a stopped run was about to say is not a verdict on the face.
+                            if not _is_stage_cancellation(error) and signal.cancelled:
+                                from ._stage_cancellation import _StageCancelled
+                                raise _StageCancelled(f'native face {face_id} cancelled') from error
+                            raise
     return _mesh_native_face_attempts(geometry, mesh, face_id, **options)
 
 

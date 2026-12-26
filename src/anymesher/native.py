@@ -8,6 +8,8 @@ qualification and comparisons.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib import import_module
 from importlib.util import find_spec
@@ -124,6 +126,31 @@ def get_native_boundary() -> NativeBoundary | None:
         return _BOUNDARY
 
 
+# (the built-in choice,) for one step that began without a registered boundary.
+_FIXED: ContextVar[tuple | None] = ContextVar("anymesher_fixed_native_boundary", default=None)
+
+
+@contextmanager
+def unregistered_native_boundary():
+    """Keep the built-in choice for one step; yield whether nothing was registered.
+
+    A boundary registered meanwhile, in any thread, counts from the next step on.
+    With a boundary registered already, nothing of it is read and nothing is kept.
+    """
+    if get_native_boundary() is not None:
+        yield False
+        return
+    from .native_cpp import compiled_native_boundary
+
+    built_in = compiled_native_boundary()
+    token = _FIXED.set((None if built_in is None
+                        else NativeBoundarySelection(built_in, built_in.name, "built_in"),))
+    try:
+        yield True
+    finally:
+        _FIXED.reset(token)
+
+
 def has_native_boundary() -> bool:
     return snapshot_native_boundary() is not None
 
@@ -139,6 +166,9 @@ def snapshot_native_boundary(
         return NativeBoundarySelection(
             explicit, str(getattr(explicit, "name", "native")), "explicit"
         )
+    fixed = _FIXED.get()
+    if fixed is not None:
+        return fixed[0]
     with _LOCK:
         registered = _BOUNDARY
     if registered is not None:

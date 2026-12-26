@@ -146,13 +146,13 @@ def test_an_error_of_a_plain_callback_is_passed_on_as_it_is():
         _mesh(check)
 
 
-def _patch(name, check=None, order='linear', size=.5):
+def _patch(name, check=None, order='linear', size=.5, **options):
     from nurbs_patch_fixtures import patch_model
     from anymesher.quad.options import QuadMeshingOptions
     model, face = patch_model(name)
     return generate_hybrid_mesh_result(
         model, target_size=size, geometry_approximation_error=.025, structural_preparation=False,
-        certification_mode='none', strategy='native', quad_options=QuadMeshingOptions(), order=order,
+        certification_mode='none', strategy='native', quad_options=QuadMeshingOptions(), order=order, **options,
         **({} if check is None else {'cancellation_check': check}))
 
 
@@ -263,3 +263,50 @@ def test_cancelling_after_the_certification_takes_the_face_back(monkeypatch, ord
     with pytest.raises(_StageCancelled):
         _patch('warp_0.1', signal, order)
     assert restored == [True]
+
+
+@pytest.mark.parametrize('moment', ['before the face', 'after certification'])
+def test_a_triangulator_registered_meanwhile_waits_for_the_next_face(monkeypatch, moment):
+    from anymesher import hybrid, native
+    calls, plain = [], _facts(_patch('warp_0.1', native_backend='auto'))
+    monkeypatch.setattr(native, '_BOUNDARY', None)
+
+    class Late:
+        name = 'late'
+
+        def triangulate(self, *_args):
+            calls.append('called')
+            raise AssertionError('registered too late for this face')
+    if moment == 'before the face':
+        attempts = hybrid._mesh_native_face_attempts
+
+        def begun(*args, **options):
+            native.register_native_boundary(Late())
+            return attempts(*args, **options)
+        monkeypatch.setattr(hybrid, '_mesh_native_face_attempts', begun)
+    else:
+        certify = MaterialRegionBinding.certify_curvilinear_published
+
+        def certified(self, *args):
+            made = certify(self, *args)
+            native.register_native_boundary(Late())
+            return made
+        monkeypatch.setattr(MaterialRegionBinding, 'certify_curvilinear_published', certified)
+    assert _facts(_patch('warp_0.1', CancellationSignal(), native_backend='auto')) == plain
+    assert calls == [] and native.snapshot_native_boundary().name == 'late'
+
+
+def test_nothing_of_a_registered_triangulator_is_read_for_the_choice():
+    from anymesher import native
+    reads = []
+
+    class Own:
+        triangulate = None
+        name = property(lambda self: reads.append('name') or 'own')
+    previous, native._BOUNDARY = native._BOUNDARY, Own()
+    try:
+        with native.unregistered_native_boundary() as built_in:
+            assert not built_in
+    finally:
+        native._BOUNDARY = previous
+    assert reads == []
