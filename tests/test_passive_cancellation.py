@@ -34,11 +34,11 @@ def _panel(nu=5, nv=4, bend=.2):
     return geometry
 
 
-def _mesh(check, geometry=None):
+def _mesh(check, geometry=None, **options):
     return generate_hybrid_mesh_result(
         _panel() if geometry is None else geometry, target_size=1., geometry_approximation_error=.1,
         structural_preparation=False, certification_mode='none', element_policy='quad-first',
-        **({} if check is None else {'cancellation_check': check}))
+        **options, **({} if check is None else {'cancellation_check': check}))
 
 
 @pytest.fixture
@@ -203,41 +203,38 @@ def test_the_certification_can_be_cancelled(monkeypatch, order):
     assert finished == []
 
 
-@pytest.mark.parametrize('kind', ['metric provider', 'triangulator', 'cancellable triangulator'])
-def test_code_of_the_caller_does_not_see_the_signal(kind):
-    # It may start requests of its own, or keep its context for later.
-    from contextvars import copy_context
-    import numpy as np
+@pytest.mark.parametrize('kind', ['metric function', 'metric provider', 'triangulator', 'looked up', 'registered'])
+def test_code_of_the_caller_never_runs_beside_a_kept_signal(monkeypatch, kind):
+    # It may start requests of its own, or keep its context for later. Such a
+    # request keeps the callback path, so no signal is there for it to see.
+    from anymesher import NativeMeshingOptions, native
     from anymesher.metric import ExperimentalMetricProvider
-    from anymesher.native import NativeTriangulation, run_native_triangulation
-    from anymesher.surface_mesh import mesh_planar_surface
-    signal, triangle, kept = CancellationSignal(), ((0., 0.), (1., 0.), (0., 1.)), []
+    seen, options = [], {}
 
-    def independent():
-        kept.append(copy_context())
-        assert len(mesh_planar_surface(triangle, target_size=.5, backend='python').node_coordinates) > 2
-        geometry = GeometryModel()
-        geometry.add_plate([geometry.add_point(*p) for p in ((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0))])
-        assert generate_hybrid_mesh_result(geometry, target_size=.5, certification_mode='none').mesh.quads
+    def own(*_args, **_kwargs):
+        seen.append(stage.passive_signal())
+        raise Published
 
-    class Own:
-        name = 'own'
+    class Provider(ExperimentalMetricProvider):
+        evaluate = own
 
-        def triangulate(self, points, *_args, **_kwargs):
-            independent()
-            return NativeTriangulation(points, np.asarray(((0, 1, 2),)))
-    if kind == 'cancellable triangulator':
-        Own.triangulate_cancellable = Own.triangulate
-    signal.cancel()
-    with stage.passive_scope(signal):
-        if kind == 'metric provider':
-            ExperimentalMetricProvider(lambda points: independent() or np.tile(np.eye(2), (len(points), 1, 1))
-                                       ).evaluate(np.zeros((2, 2)))
-        else:
-            run_native_triangulation(np.asarray(triangle), np.asarray(((0, 1), (1, 2), (0, 2))),
-                                     np.arange(3), (), boundary=Own())
-        assert stage.passive_signal() is signal
-    assert len(kept) == 1 and kept[0].run(stage.passive_signal) is None
+    class Triangulator:
+        name, triangulate = 'own', own
+
+    class LookedUp:
+        name, triangulate, triangulate_cancellable = 'own', own, property(own)
+    if kind.startswith('metric'):
+        provider = ExperimentalMetricProvider(own) if kind == 'metric function' else Provider(own)
+        options['native_options'] = NativeMeshingOptions(
+            point_placement='frontal_delaunay', metric_mode='isotropic_spatial',
+            experimental_metric_provider=provider)
+    elif kind == 'registered':
+        monkeypatch.setattr(native, '_BOUNDARY', Triangulator())
+    else:
+        options['native_backend'] = Triangulator() if kind == 'triangulator' else LookedUp()
+    with pytest.raises(Published):
+        _mesh(CancellationSignal(), **options)
+    assert seen == [None]
 
 
 @pytest.mark.parametrize('order', ['linear', 'quadratic'])

@@ -16,8 +16,7 @@ class _StageCancelled(MeshError):
 
 @contextmanager
 def passive_scope(signal):
-    """Keep a signal for one step. Caller-supplied code runs in ``passive_scope(None)``:
-    a request that it makes on its own is not stopped by the signal of this step."""
+    """Keep a signal for one step that runs no caller-supplied code, which could see it."""
     token = _passive.set(signal)
     try:
         yield
