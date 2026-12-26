@@ -398,7 +398,7 @@ def test_a_later_wide_coordinate_does_not_hide_an_earlier_refusal():
             production._shell_owner_authority(geometry, mesh)
 
 
-@pytest.mark.parametrize('fault', ['use', 'coordinate', 'signalling', 'chart', 'call'])
+@pytest.mark.parametrize('fault', ['use', 'uses', 'coordinate', 'signalling', 'chart', 'call'])
 def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monkeypatch, fault):
     import warnings
     import anygeometry
@@ -408,6 +408,8 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
     geometry.set_face_surface(tri_face, Plane((0., 0., 0.), (3., 0., 0.), (0., 3., 0.)))
     if fault not in ('use', 'signalling'):
         geometry.add_sheet((quad_face,))
+    if fault == 'uses':
+        geometry.add_sheet((quad_face,), orientations=(Orientation.REVERSED,))
     geometry.add_sheet((tri_face,))
     if fault == 'chart':
         class Named(Plane):
@@ -429,6 +431,6 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
         if fault in ('chart', 'call'):
             production._shell_owner_authority(geometry, mesh)
         else:
-            with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid)'):
+            with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid|conflicting)'):
                 production._shell_owner_authority(geometry, mesh)
     assert not asked

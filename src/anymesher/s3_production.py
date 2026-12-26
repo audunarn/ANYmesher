@@ -317,16 +317,19 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     # What the single evaluation would report, it reports itself.
     strict = dict.fromkeys(("divide", "over", "invalid"), "raise")
     made = {}
-    angular_floor = max(float(geometry.tolerance.angular), 64.0 * float(np.finfo(float).eps))
     groups: dict[int, list[int]] = {}
     try:
         for element_id in sorted(mesh.shells if selected is None else selected.intersection(mesh.shells)):
             if projected_uv.get(element_id) is None:
                 groups.setdefault(face_by_element[element_id], []).append(element_id)
         # First everything that is refused without a question to the geometry, for all elements.
-        centroids = {}
+        if not float(geometry.tolerance.angular) < 0.5:
+            return {}
+        centroids, orientations = {}, {}
         for face_id, element_ids in groups.items():
-            if not face_use_ids.get(face_id):
+            orientations[face_id] = [float(int(geometry.face_uses[use].orientation))
+                                     for use in face_use_ids.get(face_id, ())]
+            if len(set(orientations[face_id])) != 1:  # no use, or uses that disagree
                 return {}
             # Quadrilaterals and triangles together, in element order: a question on a cylinder face can
             # settle a later one, never an earlier one.
@@ -345,20 +348,14 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
                         total = total + corners[:, corner]
                     centroids[face_id][rows] = total / count
         for face_id, element_ids in groups.items():
-            uses = face_use_ids[face_id]
             normals, known = closest_point_normals(geometry, face_id, centroids[face_id])
             if not known.any():
                 continue
             with np.errstate(**strict):
                 geometric = _unit_rows(normals[known])
-                first = owner = float(int(geometry.face_uses[uses[0]].orientation)) * geometric
-                agreed = np.ones(len(first), dtype=bool)
-                for use_id in uses[1:]:
-                    candidate = float(int(geometry.face_uses[use_id].orientation)) * geometric
-                    agreed &= np.vecdot(first, candidate) > angular_floor
+                owner, *more = [orientation * geometric for orientation in orientations[face_id]]
+                for candidate in more:
                     owner = owner + candidate
-                if not agreed.all():
-                    continue  # the single evaluation names the element
                 owner = _unit_rows(owner)
             made.update(zip(compress(element_ids, known.tolist()), map(tuple, owner.tolist())))
     except (ArithmeticError, GeometryError, KeyError, MeshError, TypeError, ValueError):
