@@ -340,7 +340,8 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
                 with np.errstate(**strict):
                     corners = np.asarray([[mesh.nodes[node] for node in mesh.corners_of(element_ids[row])]
                                           for row in rows], dtype=float)
-                    if corners.shape != (len(rows), count, 3) or not np.isfinite(corners).all():
+                    # Larger coordinates (and NaN) can have a single evaluation refuse or report an overflow.
+                    if corners.shape != (len(rows), count, 3) or not (np.abs(corners) < 1e100).all():
                         return {}
                     total = corners[:, 0]
                     for corner in range(1, count):  # the order of np.mean(corners, axis=0)

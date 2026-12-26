@@ -398,7 +398,7 @@ def test_a_later_wide_coordinate_does_not_hide_an_earlier_refusal():
             production._shell_owner_authority(geometry, mesh)
 
 
-@pytest.mark.parametrize('fault', ['use', 'supplied', 'uses', 'coordinate', 'signalling', 'chart', 'call', 'log'])
+@pytest.mark.parametrize('fault', ['use', 'supplied', 'uses', 'coordinate', 'signalling', 'chart', 'call', 'log', 'far'])
 def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monkeypatch, fault):
     import warnings
     import anygeometry
@@ -418,6 +418,10 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
         geometry.set_face_parameterization(quad_face, Named((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
     elif fault == 'coordinate':
         mesh.nodes[1] = np.array([np.inf, 0., 0.])
+    elif fault == 'far':
+        for node in mesh.quads[10]:
+            mesh.nodes[node] = mesh.nodes[node] + (0., 0., 1e155)
+        mesh.nodes[5] = np.array([2., .5, 0.])
     elif fault == 'signalling':
         mesh.nodes[5] = np.array([0x7f800001, 0x3f000000, 0], dtype=np.uint32).view(np.float32)
     asked = []
@@ -429,7 +433,10 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
     supplied = {'_certified_uv': {10: (.5, .5)}} if fault == 'supplied' else {}
     with np.errstate(over=fault if fault in ('call', 'log') else 'warn', invalid='warn'), warnings.catch_warnings():
         warnings.simplefilter('error')
-        if fault in ('chart', 'call', 'log'):
+        if fault == 'far':
+            with pytest.raises(RuntimeWarning, match='overflow'):
+                production._shell_owner_authority(geometry, mesh)
+        elif fault in ('chart', 'call', 'log'):
             production._shell_owner_authority(geometry, mesh)
         else:
             with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid|conflicting)'):
