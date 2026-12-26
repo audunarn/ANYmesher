@@ -1784,6 +1784,8 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
     may run any code between two reads. A signal runs none, so the face is meshed
     as without a callback and the signal is polled beside it. A request that brings
     code of its own (a metric provider, a triangulator) keeps the callback path.
+    Not covered: plain values that run code when read (a ``str`` subclass, a ``name``
+    property) and a triangulator registered while a face is being meshed.
     """
     binding = options.get('_material_region_binding')
     signal = options.get('cancellation_check')
