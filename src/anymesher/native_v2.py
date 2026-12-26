@@ -1648,6 +1648,7 @@ def frontal_delaunay_refine(
             columns = _extrusion_front_candidates(
                 triangulation.points, min(options.max_insertions, options.max_topology_operations))
     while insertions + reserved_node_reuses < options.max_insertions and operations < options.max_topology_operations:
+        poll_passive("native-v2 frontal queue")
         if cancellation_check is not None and operations % options.cancellation_interval == 0:
             cancellation_check("native-v2 frontal queue")
         points, triangles = canonical_frontal_export(
@@ -1734,6 +1735,8 @@ def frontal_delaunay_refine(
             topology._topology_index, points, tensors, topology.protected_edges,
         )
         for triangle_number, triangle in enumerate(refresh_triangles):
+            if triangle_number % options.cancellation_interval == 0:
+                poll_passive("native-v2 triangle queue scan")
             if cancellation_check is not None and triangle_number % options.cancellation_interval == 0:
                 cancellation_check("native-v2 triangle queue scan")
             identity = tuple(map(int, triangle))
@@ -1806,6 +1809,7 @@ def frontal_delaunay_refine(
                 growth_scanned = True
                 if not growth_frontier:
                     break
+            poll_passive("native-v2 triangle queue processing")
             if cancellation_check is not None and operations % options.cancellation_interval == 0:
                 cancellation_check("native-v2 triangle queue processing")
             growth_only = not queue

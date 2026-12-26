@@ -55,7 +55,7 @@ def certified(monkeypatch):
     return calls
 
 
-def test_a_signal_does_not_change_the_mesh(certified):
+def test_a_signal_does_not_change_the_mesh_sent_to_certification(certified):
     signal = CancellationSignal()
     with pytest.raises(Published) as without:
         _mesh(None)
@@ -85,8 +85,22 @@ class _Counted:
         return getattr(self.inner, name)
 
 
-def test_cancelling_at_any_moment_stops_and_publishes_nothing(monkeypatch, certified):
+def test_cancelling_at_any_look_stops_and_restores_everything(monkeypatch, certified):
     from anygeometry import to_dict
+    from anymesher import hybrid
+    from anymesher._authored_component_stage import _mesh_digest
+    from anymesher._material_region_binding import boundary_registry_pin
+    attempts, restored = hybrid._mesh_native_face_attempts, []
+
+    def watched(source, mesh, face, **options):
+        registry = options['boundary_registry']
+        entry = _mesh_digest(mesh), boundary_registry_pin(registry)
+        try:
+            return attempts(source, mesh, face, **options)
+        except _StageCancelled:
+            restored.append((_mesh_digest(mesh), boundary_registry_pin(registry)) == entry)
+            raise
+    monkeypatch.setattr(hybrid, '_mesh_native_face_attempts', watched)
     inner = stage._passive
     monkeypatch.setattr(stage, '_passive', counted := _Counted(inner))
     with pytest.raises(Published):
@@ -104,6 +118,7 @@ def test_cancelling_at_any_moment_stops_and_publishes_nothing(monkeypatch, certi
         assert inner.get() is None
         assert to_dict(geometry) == before
     assert len(certified) == 1
+    assert len(restored) >= 5 and all(restored)
 
 
 def test_a_plain_callback_is_still_called_and_may_raise():
@@ -117,6 +132,86 @@ def test_a_plain_callback_is_still_called_and_may_raise():
     with pytest.raises(KeyboardInterrupt):
         _mesh(check)
     assert phases.count('native-v2 frontal queue') == 1
+
+
+class Refused(MeshError):
+    pass
+
+
+def test_an_error_of_a_plain_callback_is_passed_on_as_it_is():
+    def check(phase):
+        if phase == 'native-v2 frontal queue':
+            raise Refused('by the caller')
+    with pytest.raises(Refused, match='by the caller'):
+        _mesh(check)
+
+
+def _patch(name, check=None, order='linear', size=.5):
+    from nurbs_patch_fixtures import patch_model
+    from anymesher.quad.options import QuadMeshingOptions
+    model, face = patch_model(name)
+    return generate_hybrid_mesh_result(
+        model, target_size=size, geometry_approximation_error=.025, structural_preparation=False,
+        certification_mode='none', strategy='native', quad_options=QuadMeshingOptions(), order=order,
+        **({} if check is None else {'cancellation_check': check}))
+
+
+def _facts(result):
+    def plain(value):
+        if isinstance(value, dict):
+            return {str(k): plain(v) for k, v in value.items() if not any(word in str(k) for word in (
+                'second', 'time', 'geometry_model_id', 'structural_preparation_hash'))}   # these name the run
+        return [plain(v) for v in value] if isinstance(value, (list, tuple)) else repr(value)
+    mesh = result.mesh
+    return (sorted((i, tuple(map(float, x))) for i, x in mesh.nodes.items()), sorted(mesh.quads.items()),
+            sorted(mesh.tris.items()), plain(mesh.hybrid_diagnostics))
+
+
+@pytest.mark.parametrize('order', ['linear', 'quadratic'])
+def test_the_certified_result_and_its_record_are_the_same(order):
+    assert _facts(_patch('warp_0.1', CancellationSignal(), order)) == _facts(_patch('warp_0.1', None, order))
+
+
+def test_a_refusal_found_after_cancelling_is_a_cancellation(monkeypatch):
+    from anymesher import _tensor_contract
+    with pytest.raises(MeshError) as refused:
+        _patch('twisted_pm_0.3', size=.3)
+    assert not isinstance(refused.value, _StageCancelled)
+    signal, judge = CancellationSignal(), _tensor_contract.tensor_quality
+
+    def late(*args):
+        signal.cancel()
+        return judge(*args)
+    monkeypatch.setattr(_tensor_contract, 'tensor_quality', late)
+    with pytest.raises(_StageCancelled) as stopped:
+        _patch('twisted_pm_0.3', signal, size=.3)
+    assert isinstance(stopped.value.__cause__, MeshError)
+
+
+@pytest.mark.parametrize('order', ['linear', 'quadratic'])
+def test_the_certification_can_be_cancelled(monkeypatch, order):
+    signal, certify, finished = CancellationSignal(), MaterialRegionBinding.certify_curvilinear_published, []
+
+    def late(self, mesh, registry, cancellation_check=None):
+        assert cancellation_check is signal
+        signal.cancel()
+        finished.append(certify(self, mesh, registry, cancellation_check))
+        return finished[-1]
+    monkeypatch.setattr(MaterialRegionBinding, 'certify_curvilinear_published', late)
+    with pytest.raises(_StageCancelled):
+        _patch('warp_0.1', signal, order)
+    assert finished == []
+
+
+def test_an_independent_request_is_not_stopped_by_an_outer_signal():
+    geometry = GeometryModel()
+    geometry.add_plate([geometry.add_point(*p) for p in ((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0))])
+    signal = CancellationSignal()
+    signal.cancel()
+    with stage.passive_scope(signal):
+        made = generate_hybrid_mesh_result(geometry, target_size=.5, certification_mode='none')
+        assert stage.passive_signal() is signal
+    assert made.mesh.quads
 
 
 def test_a_signal_is_kept_only_inside_its_scope():

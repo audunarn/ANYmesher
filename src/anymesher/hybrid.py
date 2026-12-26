@@ -36,7 +36,8 @@ except ImportError:  # Older supported ANYgeometry builds predate schema 6.
 from .boundary import GlobalEdgeBoundaryRegistry, MemberRegistry
 from .core import MeshCore
 from ._stage_cancellation import (check_stage as _stage_check, passive_scope as _passive_scope,
-    passive_signal as _passive_signal,
+    passive_signal as _passive_signal, poll_passive as _poll_passive,
+    without_passive_signal as _without_passive_signal,
     is_stage_cancellation as _is_stage_cancellation,
     preserve_stage_cancellation as _preserve_stage_cancellation, stage_scope as _stage_scope)
 from .errors import MeshError, StructuredQualityRejected
@@ -1790,8 +1791,15 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
         from anygeometry import is_cancellation_signal
         if is_cancellation_signal(signal):
             with _passive_scope(signal):
-                return _mesh_native_face_attempts(
-                    geometry, mesh, face_id, **dict(options, cancellation_check=None))
+                try:
+                    return _mesh_native_face_attempts(
+                        geometry, mesh, face_id, **dict(options, cancellation_check=None))
+                except Exception as error:
+                    # Whatever a stopped run was about to say is not a verdict on the face.
+                    if not _is_stage_cancellation(error) and signal.cancelled:
+                        from ._stage_cancellation import _StageCancelled
+                        raise _StageCancelled(f'native face {face_id} cancelled') from error
+                    raise
     return _mesh_native_face_attempts(geometry, mesh, face_id, **options)
 
 
@@ -1829,7 +1837,7 @@ def _mesh_native_face_attempts(geometry, mesh, face_id, **options):
     from .refinement import SizeField
     if type(options.get('size_field')) is SizeField and hasattr(binding,'initial_curvature_size_zones'):
         initial_zones = binding.initial_curvature_size_zones(options['size_field'].target_size,
-            options.get('cancellation_check'))
+            options.get('cancellation_check') if original_check is not None else _passive_signal())
     localized_zones = []
     for retry in range(4):
         try:
@@ -1838,6 +1846,7 @@ def _mesh_native_face_attempts(geometry, mesh, face_id, **options):
                 raise MeshError('source-cell attempt state changed before callback')
             check = options.get('cancellation_check')
             phase = f'native face {face_id} source-cell resolution attempt {retry}'
+            _poll_passive(phase)
             if check is not None and check(phase) is True:
                 raise MeshError(f'{phase} cancelled')
             if snapshot.changed():
@@ -1865,7 +1874,8 @@ def _mesh_native_face_attempts(geometry, mesh, face_id, **options):
             if options.get('_quadratic_material_count') == 1:
                 from ._quadratic_material import promote_material
                 promote_material(mesh, options['boundary_registry'], (binding,),
-                                 set(options['component_seed_registry'].assigned_node_ids), check)
+                                 set(options['component_seed_registry'].assigned_node_ids),
+                                 _passive_signal() if check is None else check)
             if material_read is not None:
                 diagnostics['detached_material_evaluations'] = material_read['evaluations']
             if initial_zones:
@@ -1876,6 +1886,7 @@ def _mesh_native_face_attempts(geometry, mesh, face_id, **options):
                     'interior_scale': 2. ** -retry,
                     'localized_failure_zones': len(localized_zones),
                 }
+            _poll_passive(f'native face {face_id} publication')   # still inside the rollback
             return diagnostics
         except _SourceCellResolutionRequired as error:
             snapshot.restore()
@@ -7270,6 +7281,7 @@ def _admit_requested_quality(function):
 
 
 @_stage_scope
+@_without_passive_signal
 @_admit_requested_quality
 @_resolve_public_approximation
 def generate_hybrid_mesh_result(

@@ -22,6 +22,16 @@ def passive_scope(signal):
     finally:
         _passive.reset(token)
 
+def without_passive_signal(function):
+    """An independent request inside a curved face step is not stopped by that step's signal."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if _passive.get() is None:
+            return function(*args, **kwargs)
+        with passive_scope(None):
+            return function(*args, **kwargs)
+    return wrapped
+
 def passive_signal():
     return _passive.get()
 
