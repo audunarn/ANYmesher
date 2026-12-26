@@ -186,11 +186,13 @@ def _directed_edge_violations(
 ) -> tuple[tuple[str, ...], tuple[tuple[int, int], ...]]:
     shells = mesh.shells
     incidence: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
-    rows = [(int(element_id), tuple(int(node) for node in mesh.corners_of(element_id)))
-            for element_id in sorted(shells)]
+    rows = []
+    for element_id in sorted(shells):
+        corners = tuple(int(node) for node in mesh.corners_of(element_id))
+        rows.append((element_id, int(element_id) if corners else None, corners))
     # Only edges of the selected triangles are judged. A shell with such an edge has both of its end nodes.
-    ends = {node for element_id, corners in rows if element_id in selected_triangles for node in corners}
-    for element_id, corners in rows:
+    ends = {node for element_id, _, corners in rows if element_id in selected_triangles for node in corners}
+    for _, element_id, corners in rows:
         if sum(node in ends for node in corners) < 2:
             continue
         for index, start in enumerate(corners):
@@ -215,7 +217,7 @@ def _directed_edge_violations(
                 owners_by_element.setdefault(element_id, []).append(int(sheet_id))
     sheet_owners = {
         element_id: tuple(sorted(owners_by_element.get(element_id, ())))
-        for element_id in {item[0] for attached in incidence.values() for item in attached}
+        for element_id in shells
     }
     for edge, attached in sorted(incidence.items()):
         if not any(item[0] in selected_triangles for item in attached):

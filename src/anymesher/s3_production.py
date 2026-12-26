@@ -316,7 +316,8 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     except ImportError:  # an ANYgeometry without it
         return {}
     # What the single evaluation would report, it reports itself.
-    strict = {**dict.fromkeys(("divide", "over", "invalid"), "raise"), "under": np.geterr()["under"]}
+    strict = {**dict.fromkeys(("divide", "over", "invalid"), "raise"),
+              "under": "ignore" if np.geterr()["under"] == "ignore" else "raise"}
     made = {}
     angular_floor = max(float(geometry.tolerance.angular), 64.0 * float(np.finfo(float).eps))
     groups: dict[tuple[int, int], list[int]] = {}

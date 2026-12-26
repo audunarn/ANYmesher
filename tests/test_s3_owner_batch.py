@@ -254,12 +254,77 @@ def test_refusals_by_face_are_those_of_the_single_evaluation(monkeypatch, fault)
 
 def test_ids_of_mixed_integer_types_keep_their_own_normals(monkeypatch):
     geometry, mesh, plate, _ = by_face_fixture()
-    quads = [element for element in mesh.elements_of_face[plate] if element in mesh.quads][:3]
+    quads = [element for element in mesh.elements_of_face[plate] if element in mesh.quads][::9][:3]
     ids = (np.int64(1), np.uint64(2**53), np.uint64(2**53 + 1))
     small = Mesh(nodes=mesh.nodes, quads={new: mesh.quads[old] for new, old in zip(ids, quads)},
                  elements_of_face={plate: list(ids)})
     assert repr(production._shell_owner_authority(geometry, small)[0]) == repr(
         one_by_one(monkeypatch, geometry, small)[0])
     small.nodes = {**mesh.nodes, small.quads[ids[1]][0]: np.array([np.nan, 0., 0.])}
-    with pytest.raises(production.S3OwnerAuthorityError, match='has invalid coordinates'):
+    with pytest.raises(production.S3OwnerAuthorityError, match=f'shell element {2**53} has invalid coordinates'):
         production._shell_owner_authority(geometry, small)
+
+
+@pytest.mark.skipif(not hasattr(np, 'vecdot'), reason='NumPy 1 keeps the single evaluation')
+@pytest.mark.parametrize('reversed', [False, True])
+def test_normals_on_a_trimmed_full_turn_cylinder_are_those_of_the_single_evaluation(monkeypatch, reversed):
+    import math
+    pytest.importorskip('anygeometry.closest_normals')
+    from anygeometry.exact_curves import EllipticArc
+    tilt, first, last = .7, .3, 1.4
+    axis = np.array((math.sin(tilt) * .6, math.sin(tilt) * .8, math.cos(tilt)))
+    x = np.cross((0., 1., 0.), axis)
+    x /= np.linalg.norm(x)
+    y, origin = np.cross(axis, x), np.array((12.3, -4.5, 6.7))
+
+    def world(angle, level, radius=3.):
+        return origin + radius * (math.cos(angle) * x + math.sin(angle) * y) + level * axis
+
+    def model():
+        geometry, ends = GeometryModel(), []
+        for level, slope in ((1., .4), (4., -.3)):
+            arc = EllipticArc(tuple(origin + level * axis), tuple(3. * x + slope * axis), tuple(3. * y),
+                              first, last - first)
+            points = [geometry.add_point(*map(float, arc.evaluate(np.array((t,)))[0])) for t in (0., 1.)]
+            ends.append((*points, geometry.add_curve(*points, arc)))
+        (a, b, low), (d, c, high) = ends
+        seam = (first + last) / 2 - math.pi
+        face = geometry.add_face([low, geometry.add_line(b, c), high, geometry.add_line(d, a)], surface=Cylinder(
+            tuple(origin), tuple(axis), tuple(math.cos(seam) * x + math.sin(seam) * y), 3., 5.))
+        geometry.add_sheet((face,), orientations=(Orientation.REVERSED if reversed else Orientation.FORWARD,))
+        return geometry, face
+    geometry, face = model()
+    nodes = {9 * i + j + 1: world(first + (last - first) * i / 8, 1.5 + 2.2 * j / 8) for i in range(9) for j in range(9)}
+    quads, tris = {}, {}
+    for i in range(8):
+        for j in range(8):
+            a = 9 * i + j + 1
+            if (i + j) % 3:
+                quads[10 * a] = (a, a + 9, a + 10, a + 1)
+            else:
+                tris[10 * a], tris[10 * a + 1] = (a, a + 9, a + 10), (a, a + 10, a + 1)
+    mesh = Mesh(nodes=nodes, quads=quads, tris=tris, elements_of_face={face: [*quads, *tris]})
+    ready = production._owner_normals_by_face(
+        geometry, mesh, dict.fromkeys(mesh.shells, face), production._face_use_ids(geometry), {}, None)
+    assert len(ready) > .9 * len(mesh.shells)
+    made = production._shell_owner_authority(geometry, mesh)
+    other, _ = model()
+    expected = one_by_one(monkeypatch, other, mesh)
+    assert repr(made[0]) == repr(expected[0])
+
+
+def test_a_raised_warning_of_a_later_element_does_not_hide_an_earlier_refusal():
+    import warnings
+    geometry, mesh, plate, _ = by_face_fixture()
+    other = geometry.add_plate(geometry.add_points(((0., 0., -9.), (1., 0., -9.), (1., 1., -9.))))
+    first, *rest = sorted(element for element in mesh.elements_of_face[plate])
+    mesh.elements_of_face = {other: [first], plate: rest}
+    mesh.quads = {k: v for k, v in mesh.quads.items() if k in (first, *rest)}
+    mesh.tris = {k: v for k, v in mesh.tris.items() if k in (first, *rest)}
+    corners = mesh.corners_of(rest[-1])
+    for node, value in zip(corners, (5e-324, 0., 0., 0.)):
+        mesh.nodes[node] = np.array([value, 1., 1.])
+    with np.errstate(under='warn'), warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(production.S3OwnerAuthorityError, match=f'shell element {first} face {other} lacks'):
+            production._shell_owner_authority(geometry, mesh)

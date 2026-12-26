@@ -540,3 +540,9 @@ def test_edge_check_reads_every_shell_as_before() -> None:
     with pytest.raises(ValueError):
         _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={20: (7, 4, 5, 6)},
                                        elements_of_sheet={"bad": [20]}), frozenset({10}))
+    with pytest.raises(ValueError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={float("inf"): ("bad", 4, 5, 6)}), frozenset({10}))
+    with pytest.raises(OverflowError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={float("inf"): (7, 4, 5, 6)}), frozenset({10}))
+    with pytest.raises(KeyError):
+        _directed_edge_violations(Mesh(tris={20: (1, 2, 3)}, quads={10.5: (1, 2, 4, 5)}), frozenset({20}))
