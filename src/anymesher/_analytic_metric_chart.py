@@ -11,6 +11,7 @@ try:
     from anygeometry.nurbs import NurbsSurface
 except ImportError:
     NurbsSurface = ()
+from ._stage_cancellation import poll_passive
 from .errors import MeshError
 
 
@@ -181,6 +182,8 @@ class AnalyticMetricChart:
         return rows
 
     def evaluate(self, points):
+        # Every stage of a curved face evaluates often: one place to notice a signal.
+        poll_passive('analytic chart evaluation')
         from ._material_region_binding import _material_chart_snapshot
         snapshot = _material_chart_snapshot(self,create=True)
         entry = self._authority

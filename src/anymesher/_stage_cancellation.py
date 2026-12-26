@@ -1,15 +1,39 @@
 """Mesher stage checks without changing the callback forwarded to owners."""
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from .errors import MeshError
 
 _errors = ContextVar('mesher_stage_cancellation_errors', default=None)
 
+# An owner-issued CancellationSignal answers yes or no and runs no caller code.
+# A step can therefore run as if nobody could interrupt it, on the same path and
+# with the same result, while its signal is kept here and polled in between.
+_passive = ContextVar('mesher_passive_cancellation_signal', default=None)
+
 class _StageCancelled(MeshError):
     pass
 
+@contextmanager
+def passive_scope(signal):
+    """Keep a signal for one step that runs no caller-supplied code, which could see it."""
+    token = _passive.set(signal)
+    try:
+        yield
+    finally:
+        _passive.reset(token)
+
+def passive_signal():
+    return _passive.get()
+
+def poll_passive(phase):
+    signal = _passive.get()
+    if signal is not None and signal.cancelled:
+        raise _StageCancelled(f'{phase} cancelled')
+
 def check_stage(callback, phase):
     if callback is None:
+        poll_passive(phase)
         return
     try:
         if callback(phase):

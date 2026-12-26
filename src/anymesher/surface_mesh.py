@@ -15,7 +15,7 @@ from ._angle_policy import DEFAULT_MINIMUM_ANGLE, PREFERRED_MINIMUM_ANGLE
 
 from . import native_cpp as _native_cpp
 from .core import MeshCore, corner_edges
-from ._stage_cancellation import (check_stage as _check_cancellation,
+from ._stage_cancellation import (check_stage as _check_cancellation, poll_passive as _poll_passive,
     preserve_stage_cancellation as _preserve_stage_cancellation, stage_scope as _stage_scope)
 from .errors import MeshError
 from .native import NativeBoundary
@@ -3665,6 +3665,8 @@ def mesh_planar_surface(
         )
     if cancellation_check is not None:
         _check_cancellation(cancellation_check, "native surface triangulation start")
+    else:
+        _poll_passive("native surface triangulation start")
     baseline_path = _run_quality_path(
             "staggered_chart",
             planar_outer,

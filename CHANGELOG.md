@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
+  without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
+  requests with a metric provider or a registered triangulator, keep their path and results.
 - Meshing a NURBS face whose chart is stretched more than 1.25 to 1 now ends. The refinement chose and placed points in
   chart coordinates, kept repairing one spot and ran to its insertion limit, for instance on an ordinary clamped
   12 x 6 m panel. It now works in the true shape there. **Meshes of such faces change**; planes, cylinders, cones,

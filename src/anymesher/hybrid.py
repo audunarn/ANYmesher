@@ -35,7 +35,8 @@ except ImportError:  # Older supported ANYgeometry builds predate schema 6.
 
 from .boundary import GlobalEdgeBoundaryRegistry, MemberRegistry
 from .core import MeshCore
-from ._stage_cancellation import (check_stage as _stage_check,
+from ._stage_cancellation import (check_stage as _stage_check, passive_scope as _passive_scope,
+    passive_signal as _passive_signal, poll_passive as _poll_passive,
     is_stage_cancellation as _is_stage_cancellation,
     preserve_stage_cancellation as _preserve_stage_cancellation, stage_scope as _stage_scope)
 from .errors import MeshError, StructuredQualityRejected
@@ -1777,6 +1778,39 @@ def _publish_native_face_elements(mesh, face_id, core, core_to_global):
 
 
 def _mesh_native_face(geometry, mesh, face_id, **options):
+    """Mesh one face; a cancellation signal can stop a curved face but never changes it.
+
+    Many steps of a curved face keep a slower, plainer path for callbacks, which
+    may run any code between two reads. A signal runs none, so the face is meshed
+    as without a callback and the signal is polled beside it. A request that brings
+    code of its own (a metric provider, a triangulator), or asks for the native backend
+    where there is none, keeps the callback path, and nothing about it changes. Beside
+    a kept signal, a triangulator registered meanwhile counts from the next face.
+    Not covered: plain values that run code when read, such as a ``str`` subclass.
+    """
+    binding = options.get('_material_region_binding')
+    signal = options.get('cancellation_check')
+    if signal is not None and binding is not None and binding.requires_curvilinear:
+        from anygeometry import is_cancellation_signal
+        if is_cancellation_signal(signal):
+            from ._material_region_binding import _material_scope_backend
+            from .native import unregistered_native_boundary
+            beside = dict(options, cancellation_check=None)
+            with unregistered_native_boundary() as built_in:
+                if built_in and _material_scope_backend(beside) is not None:
+                    with _passive_scope(signal):
+                        try:
+                            return _mesh_native_face_attempts(geometry, mesh, face_id, **beside)
+                        except Exception as error:
+                            # Whatever a stopped run was about to say is not a verdict on the face.
+                            if not _is_stage_cancellation(error) and signal.cancelled:
+                                from ._stage_cancellation import _StageCancelled
+                                raise _StageCancelled(f'native face {face_id} cancelled') from error
+                            raise
+    return _mesh_native_face_attempts(geometry, mesh, face_id, **options)
+
+
+def _mesh_native_face_attempts(geometry, mesh, face_id, **options):
     """Rebuild only a refused face at bounded finer interior spacing.
 
     No candidate from a failed owner proof survives. Boundary/global identities
@@ -1810,7 +1844,7 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
     from .refinement import SizeField
     if type(options.get('size_field')) is SizeField and hasattr(binding,'initial_curvature_size_zones'):
         initial_zones = binding.initial_curvature_size_zones(options['size_field'].target_size,
-            options.get('cancellation_check'))
+            options.get('cancellation_check') if original_check is not None else _passive_signal())
     localized_zones = []
     for retry in range(4):
         try:
@@ -1819,6 +1853,7 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
                 raise MeshError('source-cell attempt state changed before callback')
             check = options.get('cancellation_check')
             phase = f'native face {face_id} source-cell resolution attempt {retry}'
+            _poll_passive(phase)
             if check is not None and check(phase) is True:
                 raise MeshError(f'{phase} cancelled')
             if snapshot.changed():
@@ -1846,7 +1881,8 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
             if options.get('_quadratic_material_count') == 1:
                 from ._quadratic_material import promote_material
                 promote_material(mesh, options['boundary_registry'], (binding,),
-                                 set(options['component_seed_registry'].assigned_node_ids), check)
+                                 set(options['component_seed_registry'].assigned_node_ids),
+                                 _passive_signal() if check is None else check)
             if material_read is not None:
                 diagnostics['detached_material_evaluations'] = material_read['evaluations']
             if initial_zones:
@@ -1857,6 +1893,7 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
                     'interior_scale': 2. ** -retry,
                     'localized_failure_zones': len(localized_zones),
                 }
+            _poll_passive(f'native face {face_id} publication')   # still inside the rollback
             return diagnostics
         except _SourceCellResolutionRequired as error:
             snapshot.restore()
@@ -2975,7 +3012,8 @@ def _mesh_native_face_once(
         uv = coordinates[:, :2] @ chart_inverse if retained is None else retained._retained_source_uv
         _material_region_binding.record_curvilinear_rows(uv, core_to_global)
         if not _quadratic_material_count:
-            _material_region_binding.certify_curvilinear_published(mesh, boundary_registry, cancellation_check)
+            _material_region_binding.certify_curvilinear_published(
+                mesh, boundary_registry, _passive_signal() if cancellation_check is None else cancellation_check)
         # A shared quadratic component must finish every corner topology
         # before replacing any common chain with half intervals.
         if retained is not None:
