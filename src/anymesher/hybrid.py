@@ -1783,8 +1783,9 @@ def _mesh_native_face(geometry, mesh, face_id, **options):
     Many steps of a curved face keep a slower, plainer path for callbacks, which
     may run any code between two reads. A signal runs none, so the face is meshed
     as without a callback and the signal is polled beside it. A request that brings
-    code of its own (a metric provider, a triangulator) keeps the callback path.
-    A triangulator registered while the face is being meshed counts from the next face.
+    code of its own (a metric provider, a triangulator), or asks for the native backend
+    where there is none, keeps the callback path, and nothing about it changes. Beside
+    a kept signal, a triangulator registered meanwhile counts from the next face.
     Not covered: plain values that run code when read, such as a ``str`` subclass.
     """
     binding = options.get('_material_region_binding')

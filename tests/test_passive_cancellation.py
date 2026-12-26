@@ -310,3 +310,18 @@ def test_nothing_of_a_registered_triangulator_is_read_for_the_choice():
     finally:
         native._BOUNDARY = previous
     assert reads == []
+
+
+def test_a_cancel_before_the_triangulation_stops_before_it(monkeypatch):
+    from anymesher import surface_mesh
+    signal, made = CancellationSignal(), []
+    lattice, quality = surface_mesh._protected_diametral_seed_filter, surface_mesh._run_quality_path
+
+    def late(*args, **options):
+        signal.cancel()
+        return lattice(*args, **options)
+    monkeypatch.setattr(surface_mesh, '_protected_diametral_seed_filter', late)
+    monkeypatch.setattr(surface_mesh, '_run_quality_path', lambda *a, **o: made.append(1) or quality(*a, **o))
+    with pytest.raises(_StageCancelled):
+        _mesh(signal)
+    assert signal.cancelled and made == []
