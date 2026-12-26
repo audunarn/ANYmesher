@@ -17,6 +17,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from ._stage_cancellation import passive_scope
 from .errors import MeshError
 
 __all__ = [
@@ -170,17 +171,19 @@ def run_native_triangulation(
     implementation = selection.boundary
     cancellable = getattr(implementation, "triangulate_cancellable", None)
     if callable(cancellable):
-        raw: Any = cancellable(
-            points,
-            segments,
-            outer_loop,
-            hole_loops,
-            cancellation_check=cancellation_check,
-        )
+        with passive_scope(None):
+            raw: Any = cancellable(
+                points,
+                segments,
+                outer_loop,
+                hole_loops,
+                cancellation_check=cancellation_check,
+            )
     else:
         if cancellation_check is not None:
             cancellation_check("native triangulation start")
-        raw = implementation.triangulate(points, segments, outer_loop, hole_loops)
+        with passive_scope(None):
+            raw = implementation.triangulate(points, segments, outer_loop, hole_loops)
         if cancellation_check is not None:
             cancellation_check("native triangulation complete")
     if isinstance(raw, NativeTriangulation):

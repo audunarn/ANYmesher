@@ -37,7 +37,6 @@ from .boundary import GlobalEdgeBoundaryRegistry, MemberRegistry
 from .core import MeshCore
 from ._stage_cancellation import (check_stage as _stage_check, passive_scope as _passive_scope,
     passive_signal as _passive_signal, poll_passive as _poll_passive,
-    without_passive_signal as _without_passive_signal,
     is_stage_cancellation as _is_stage_cancellation,
     preserve_stage_cancellation as _preserve_stage_cancellation, stage_scope as _stage_scope)
 from .errors import MeshError, StructuredQualityRejected
@@ -7281,7 +7280,6 @@ def _admit_requested_quality(function):
 
 
 @_stage_scope
-@_without_passive_signal
 @_admit_requested_quality
 @_resolve_public_approximation
 def generate_hybrid_mesh_result(

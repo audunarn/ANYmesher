@@ -160,7 +160,7 @@ def _facts(result):
     def plain(value):
         if isinstance(value, dict):
             return {str(k): plain(v) for k, v in value.items() if not any(word in str(k) for word in (
-                'second', 'time', 'geometry_model_id', 'structural_preparation_hash'))}   # these name the run
+                'seconds', 'geometry_model_id', 'structural_preparation_hash'))}   # these name the run
         return [plain(v) for v in value] if isinstance(value, (list, tuple)) else repr(value)
     mesh = result.mesh
     return (sorted((i, tuple(map(float, x))) for i, x in mesh.nodes.items()), sorted(mesh.quads.items()),
@@ -203,23 +203,66 @@ def test_the_certification_can_be_cancelled(monkeypatch, order):
     assert finished == []
 
 
-def test_an_independent_request_is_not_stopped_by_an_outer_signal():
-    geometry = GeometryModel()
-    geometry.add_plate([geometry.add_point(*p) for p in ((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0))])
-    signal = CancellationSignal()
+@pytest.mark.parametrize('kind', ['metric provider', 'triangulator', 'cancellable triangulator'])
+def test_code_of_the_caller_does_not_see_the_signal(kind):
+    # It may start requests of its own, or keep its context for later.
+    from contextvars import copy_context
+    import numpy as np
+    from anymesher.metric import ExperimentalMetricProvider
+    from anymesher.native import NativeTriangulation, run_native_triangulation
+    from anymesher.surface_mesh import mesh_planar_surface
+    signal, triangle, kept = CancellationSignal(), ((0., 0.), (1., 0.), (0., 1.)), []
+
+    def independent():
+        kept.append(copy_context())
+        assert len(mesh_planar_surface(triangle, target_size=.5, backend='python').node_coordinates) > 2
+        geometry = GeometryModel()
+        geometry.add_plate([geometry.add_point(*p) for p in ((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0))])
+        assert generate_hybrid_mesh_result(geometry, target_size=.5, certification_mode='none').mesh.quads
+
+    class Own:
+        name = 'own'
+
+        def triangulate(self, points, *_args, **_kwargs):
+            independent()
+            return NativeTriangulation(points, np.asarray(((0, 1, 2),)))
+    if kind == 'cancellable triangulator':
+        Own.triangulate_cancellable = Own.triangulate
     signal.cancel()
     with stage.passive_scope(signal):
-        made = generate_hybrid_mesh_result(geometry, target_size=.5, certification_mode='none')
+        if kind == 'metric provider':
+            ExperimentalMetricProvider(lambda points: independent() or np.tile(np.eye(2), (len(points), 1, 1))
+                                       ).evaluate(np.zeros((2, 2)))
+        else:
+            run_native_triangulation(np.asarray(triangle), np.asarray(((0, 1), (1, 2), (0, 2))),
+                                     np.arange(3), (), boundary=Own())
         assert stage.passive_signal() is signal
-    assert made.mesh.quads
+    assert len(kept) == 1 and kept[0].run(stage.passive_signal) is None
 
 
-def test_a_signal_is_kept_only_inside_its_scope():
-    signal = CancellationSignal()
-    stage.poll_passive('outside')
-    with stage.passive_scope(signal):
-        stage.check_stage(None, 'inside')
+@pytest.mark.parametrize('order', ['linear', 'quadratic'])
+def test_cancelling_after_the_certification_takes_the_face_back(monkeypatch, order):
+    from anymesher import hybrid
+    from anymesher._authored_component_stage import _mesh_digest
+    from anymesher._material_region_binding import boundary_registry_pin
+    signal, certify = CancellationSignal(), MaterialRegionBinding.certify_curvilinear_published
+    attempts, restored = hybrid._mesh_native_face_attempts, []
+
+    def late(self, *args):
+        made = certify(self, *args)
         signal.cancel()
-        with pytest.raises(_StageCancelled, match='inside cancelled'):
-            stage.check_stage(None, 'inside')
-    stage.check_stage(None, 'outside')
+        return made
+
+    def watched(source, mesh, face, **options):
+        def state():
+            return _mesh_digest(mesh), boundary_registry_pin(options['boundary_registry'])
+        entry = state()
+        try:
+            return attempts(source, mesh, face, **options)
+        finally:
+            restored.append(state() == entry)
+    monkeypatch.setattr(MaterialRegionBinding, 'certify_curvilinear_published', late)
+    monkeypatch.setattr(hybrid, '_mesh_native_face_attempts', watched)
+    with pytest.raises(_StageCancelled):
+        _patch('warp_0.1', signal, order)
+    assert restored == [True]

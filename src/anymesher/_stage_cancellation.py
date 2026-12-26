@@ -16,21 +16,13 @@ class _StageCancelled(MeshError):
 
 @contextmanager
 def passive_scope(signal):
+    """Keep a signal for one step. Caller-supplied code runs in ``passive_scope(None)``:
+    a request that it makes on its own is not stopped by the signal of this step."""
     token = _passive.set(signal)
     try:
         yield
     finally:
         _passive.reset(token)
-
-def without_passive_signal(function):
-    """An independent request inside a curved face step is not stopped by that step's signal."""
-    @wraps(function)
-    def wrapped(*args, **kwargs):
-        if _passive.get() is None:
-            return function(*args, **kwargs)
-        with passive_scope(None):
-            return function(*args, **kwargs)
-    return wrapped
 
 def passive_signal():
     return _passive.get()

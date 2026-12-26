@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from ._stage_cancellation import passive_scope
 from .errors import MeshError
 
 __all__ = [
@@ -457,7 +458,9 @@ class ExperimentalMetricProvider:
     serializable: bool = field(default=False, init=False)
 
     def evaluate(self, points: np.ndarray) -> np.ndarray:
-        result = np.ascontiguousarray(self.evaluator(points), dtype=np.float64)
+        with passive_scope(None):
+            made = self.evaluator(points)
+        result = np.ascontiguousarray(made, dtype=np.float64)
         if result.shape != (len(points), points.shape[1], points.shape[1]):
             raise MeshError("experimental metric provider returned the wrong tensor shape")
         for number, tensor in enumerate(result):
