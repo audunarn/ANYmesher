@@ -160,3 +160,305 @@ def test_public_manual_extruded_normals_require_actual_owner_cells(monkeypatch, 
     with pytest.raises(MeshError) as caught:
         production._shell_owner_authority(geometry, mesh)
     assert str(caught.value) == reason and calls == []
+
+
+def by_face_fixture(*, orientations=(Orientation.FORWARD,)):
+    """A plate with a round hole and a pipe, both with warped quads and triangles, some with centroids off the face."""
+    import math
+    from anygeometry import Plane
+    geometry = GeometryModel()
+    points = geometry.add_points(((.1, .2, .3), (4.1, .2, 1.3), (4.1, 3.2, 1.3), (.1, 3.2, .3)))
+    plate = geometry.add_plate(points)
+    if geometry.faces[plate].surface is None:
+        geometry.set_face_surface(plate, Plane((.1, .2, .3), (4., 0., 1.), (0., 3., 0.)))
+    start, via, end = geometry.add_points(((1., 0., 9.), (np.sqrt(.5), np.sqrt(.5), 9.), (0., 1., 9.)))
+    pipe, = geometry.extrude((geometry.add_arc(start, via, end),), (0., 0., 3.))
+    for orientation in orientations:
+        geometry.add_sheet((plate,), orientations=(orientation,))
+    geometry.add_sheet((pipe,))
+    rng = np.random.default_rng(4)
+    nodes, quads, tris, owned = {}, {}, {}, {plate: [], pipe: []}
+    for face in (plate, pipe):
+        at = {}
+        for i in range(9):
+            for j in range(7):
+                at[i, j] = len(nodes) + 1
+                spot = np.asarray(geometry.face_point(face, i / 8, j / 6))
+                nodes[at[i, j]] = spot + rng.uniform(-.03, .03, 3) * (0. if (i + j) % 5 == 0 else 1.)
+        for i in range(8):
+            for j in range(6):
+                a, b, c, d = at[i, j], at[i + 1, j], at[i + 1, j + 1], at[i, j + 1]
+                element = 10 * (len(quads) + len(tris)) + face
+                if (i + j) % 4:
+                    quads[element] = (a, b, c, d)
+                    owned[face].append(element)
+                else:
+                    tris[element], tris[element + 3] = (a, b, c), (a, c, d)
+                    owned[face] += [element, element + 3]
+    return geometry, Mesh(nodes=nodes, quads=quads, tris=tris, elements_of_face=owned), plate, pipe
+
+
+def one_by_one(monkeypatch, geometry, mesh, **options):
+    with monkeypatch.context() as patch:
+        patch.setattr(production, '_owner_normals_by_face', lambda *args: {})
+        return production._shell_owner_authority(geometry, mesh, **options)
+
+
+@pytest.mark.skipif(not hasattr(np, 'vecdot'), reason='NumPy 1 keeps the single evaluation')
+@pytest.mark.parametrize('orientations', [
+    (Orientation.FORWARD,), (Orientation.REVERSED,), (Orientation.FORWARD,) * 3])
+def test_normals_by_face_are_those_of_the_single_evaluation(monkeypatch, orientations):
+    pytest.importorskip('anygeometry.closest_normals')
+    geometry, mesh, plate, pipe = by_face_fixture(orientations=orientations)
+    expected = one_by_one(monkeypatch, geometry, mesh)
+    singles, real = [], production._physical_owner_normal
+
+    def counted(*args, **kwargs):
+        singles.append(kwargs['element_id'])
+        return real(*args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(production, '_NATIVE_OWNER_NORMAL', counted)
+        patch.setattr(production, '_physical_owner_normal', counted)
+        made = production._shell_owner_authority(geometry, mesh)
+    assert repr(made) == repr(expected)
+    assert set(mesh.elements_of_face[pipe]) <= set(singles)         # a part of a turn has no kept boxes
+    assert len(set(singles) & set(mesh.elements_of_face[plate])) < .2 * len(mesh.elements_of_face[plate])
+    subset = tuple(mesh.tris)
+    assert repr(production._shell_owner_authority(geometry, mesh, _element_ids=subset)) == repr(
+        one_by_one(monkeypatch, geometry, mesh, _element_ids=subset))
+
+
+@pytest.mark.parametrize('fault', ['missing', 'conflict', 'coordinates', 'row', 'node', 'table'])
+def test_refusals_by_face_are_those_of_the_single_evaluation(monkeypatch, fault):
+    geometry, mesh, plate, pipe = by_face_fixture(orientations={
+        'missing': (), 'conflict': (Orientation.FORWARD, Orientation.REVERSED)}.get(fault, (Orientation.FORWARD,)))
+    node = mesh.quads[max(mesh.quads)][0]
+    if fault == 'coordinates':
+        mesh.nodes[node] = np.array([np.nan, 0., 0.])
+    elif fault == 'row':
+        mesh.nodes[node] = np.array([0., 0.])
+    elif fault == 'node':
+        del mesh.nodes[node]
+    elif fault == 'table':
+        mesh.nodes = type('Table', (dict,), {})(mesh.nodes)
+        del mesh.nodes[node]
+    errors = []
+    for route in (production._shell_owner_authority, lambda *args: one_by_one(monkeypatch, *args)):
+        with pytest.raises(Exception) as caught:
+            route(geometry, mesh)
+        errors.append((type(caught.value), str(caught.value), type(caught.value.__cause__), str(caught.value.__cause__)))
+    assert errors[0] == errors[1]
+    if fault != 'row':
+        assert errors[0][0] is production.S3OwnerAuthorityError
+
+
+def test_ids_of_mixed_integer_types_keep_their_own_normals(monkeypatch):
+    geometry, mesh, plate, _ = by_face_fixture()
+    quads = [element for element in mesh.elements_of_face[plate] if element in mesh.quads][::9][:3]
+    ids = (np.int64(1), np.uint64(2**53), np.uint64(2**53 + 1))
+    small = Mesh(nodes=mesh.nodes, quads={new: mesh.quads[old] for new, old in zip(ids, quads)},
+                 elements_of_face={plate: list(ids)})
+    assert repr(production._shell_owner_authority(geometry, small)[0]) == repr(
+        one_by_one(monkeypatch, geometry, small)[0])
+    small.nodes = {**mesh.nodes, small.quads[ids[1]][0]: np.array([np.nan, 0., 0.])}
+    with pytest.raises(production.S3OwnerAuthorityError, match=f'shell element {2**53} has invalid coordinates'):
+        production._shell_owner_authority(geometry, small)
+
+
+@pytest.mark.skipif(not hasattr(np, 'vecdot'), reason='NumPy 1 keeps the single evaluation')
+@pytest.mark.parametrize('reversed', [False, True])
+def test_normals_on_a_trimmed_full_turn_cylinder_are_those_of_the_single_evaluation(monkeypatch, reversed):
+    import math
+    pytest.importorskip('anygeometry.closest_normals')
+    from anygeometry.exact_curves import EllipticArc
+    tilt, first, last = .7, .3, 1.4
+    axis = np.array((math.sin(tilt) * .6, math.sin(tilt) * .8, math.cos(tilt)))
+    x = np.cross((0., 1., 0.), axis)
+    x /= np.linalg.norm(x)
+    y, origin = np.cross(axis, x), np.array((12.3, -4.5, 6.7))
+
+    def world(angle, level, radius=3.):
+        return origin + radius * (math.cos(angle) * x + math.sin(angle) * y) + level * axis
+
+    def model():
+        geometry, ends = GeometryModel(), []
+        for level, slope in ((1., .4), (4., -.3)):
+            arc = EllipticArc(tuple(origin + level * axis), tuple(3. * x + slope * axis), tuple(3. * y),
+                              first, last - first)
+            points = [geometry.add_point(*map(float, arc.evaluate(np.array((t,)))[0])) for t in (0., 1.)]
+            ends.append((*points, geometry.add_curve(*points, arc)))
+        (a, b, low), (d, c, high) = ends
+        seam = (first + last) / 2 - math.pi
+        face = geometry.add_face([low, geometry.add_line(b, c), high, geometry.add_line(d, a)], surface=Cylinder(
+            tuple(origin), tuple(axis), tuple(math.cos(seam) * x + math.sin(seam) * y), 3., 5.))
+        geometry.add_sheet((face,), orientations=(Orientation.REVERSED if reversed else Orientation.FORWARD,))
+        return geometry, face
+    geometry, face = model()
+    nodes = {9 * i + j + 1: world(first + (last - first) * i / 8, 1.5 + 2.2 * j / 8) for i in range(9) for j in range(9)}
+    quads, tris = {}, {}
+    for i in range(8):
+        for j in range(8):
+            a = 9 * i + j + 1
+            if (i + j) % 3:
+                quads[10 * a] = (a, a + 9, a + 10, a + 1)
+            else:
+                tris[10 * a], tris[10 * a + 1] = (a, a + 9, a + 10), (a, a + 10, a + 1)
+    mesh = Mesh(nodes=nodes, quads=quads, tris=tris, elements_of_face={face: [*quads, *tris]})
+    ready = production._owner_normals_by_face(
+        geometry, mesh, dict.fromkeys(mesh.shells, face), production._face_use_ids(geometry), {}, None)
+    assert len(ready) > .9 * len(mesh.shells)
+    made = production._shell_owner_authority(geometry, mesh)
+    other, _ = model()
+    expected = one_by_one(monkeypatch, other, mesh)
+    assert repr(made[0]) == repr(expected[0])
+
+
+def test_a_raised_warning_of_a_later_element_does_not_hide_an_earlier_refusal():
+    import warnings
+    geometry, mesh, plate, _ = by_face_fixture()
+    other = geometry.add_plate(geometry.add_points(((0., 0., -9.), (1., 0., -9.), (1., 1., -9.))))
+    first, *rest = sorted(element for element in mesh.elements_of_face[plate])
+    mesh.elements_of_face = {other: [first], plate: rest}
+    mesh.quads = {k: v for k, v in mesh.quads.items() if k in (first, *rest)}
+    mesh.tris = {k: v for k, v in mesh.tris.items() if k in (first, *rest)}
+    corners = mesh.corners_of(rest[-1])
+    for node, value in zip(corners, (5e-324, 0., 0., 0.)):
+        mesh.nodes[node] = np.array([value, 1., 1.])
+    with np.errstate(under='warn'), warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(production.S3OwnerAuthorityError, match=f'shell element {first} face {other} lacks'):
+            production._shell_owner_authority(geometry, mesh)
+
+
+def test_quadrilaterals_and_triangles_of_a_face_are_asked_together_in_element_order(monkeypatch):
+    closest = pytest.importorskip('anygeometry.closest_normals')
+    import anygeometry
+    geometry, mesh, plate, _ = by_face_fixture()
+    asked = {}
+
+    def seen(model, face, points):
+        assert face not in asked
+        asked[face] = np.array(points)
+        return closest.closest_point_normals(model, face, points)
+    monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
+    production._shell_owner_authority(geometry, mesh)
+    expected = [np.mean([mesh.nodes[node] for node in mesh.corners_of(element)], axis=0)
+                for element in sorted(mesh.elements_of_face[plate])]
+    assert asked[plate].tobytes() == np.array(expected).tobytes()
+
+
+def test_a_later_node_that_is_not_real_does_not_hide_an_earlier_refusal():
+    import warnings
+    geometry, mesh, plate, pipe = by_face_fixture(orientations=())
+    mesh.nodes[mesh.corners_of(max(mesh.elements_of_face[pipe]))[0]] = np.zeros(3, dtype=complex)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(production.S3OwnerAuthorityError, match=f'face {plate} lacks'):
+            production._shell_owner_authority(geometry, mesh)
+
+
+def _mixed_faces():
+    geometry = GeometryModel()
+    points = geometry.add_points(((0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.), (2., .5, 0.)))
+    quad_face, tri_face = geometry.add_plate(points[:4]), geometry.add_plate((points[1], points[4], points[2]))
+    mesh = Mesh(nodes={node: np.array(geometry.vertex_position(node), dtype=float) for node in points},
+                quads={10: tuple(points[:4])}, tris={20: (points[1], points[4], points[2])},
+                elements_of_face={quad_face: [10], tri_face: [20]})
+    return geometry, mesh, quad_face, tri_face
+
+
+def test_a_surface_class_of_the_caller_is_asked_in_element_order():
+    from anygeometry import Plane
+    geometry, mesh, quad_face, tri_face = _mixed_faces()
+
+    class Writing(Plane):
+        def evaluate(self, *args, **kwargs):
+            mesh.nodes[5] = np.array([np.nan, .5, 0.])
+            return super().evaluate(*args, **kwargs)
+    geometry.set_face_surface(tri_face, Plane((0., 0., 0.), (3., 0., 0.), (0., 3., 0.)))
+    geometry.set_face_surface(quad_face, Writing((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
+    geometry.add_sheet((quad_face,))
+    geometry.add_sheet((tri_face,))
+    mesh.nodes[5] = np.array([2., .5, 0.])
+    assert production._owner_normals_by_face(
+        geometry, mesh, {10: quad_face, 20: tri_face}, production._face_use_ids(geometry), {}, None) == {}
+    with pytest.raises(production.S3OwnerAuthorityError, match='shell element 20 has invalid coordinates'):
+        production._shell_owner_authority(geometry, mesh)
+
+
+@pytest.mark.skipif(np.finfo(np.longdouble).maxexp <= 1024, reason='long double is double here')
+def test_a_later_wide_coordinate_does_not_hide_an_earlier_refusal():
+    import warnings
+    geometry, mesh, _, tri_face = _mixed_faces()
+    geometry.add_sheet((tri_face,))
+    mesh.nodes[5] = np.array([np.longdouble(2) ** 1024, .5, 0.])
+    with np.errstate(over='warn'), warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 face 1 lacks'):
+            production._shell_owner_authority(geometry, mesh)
+
+
+@pytest.mark.parametrize('fault', ['use', 'supplied', 'uses', 'coordinate', 'signalling', 'chart', 'call', 'log', 'far'])
+def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monkeypatch, fault):
+    import warnings
+    import anygeometry
+    from anygeometry import Plane
+    closest = pytest.importorskip('anygeometry.closest_normals')
+    geometry, mesh, quad_face, tri_face = _mixed_faces()
+    geometry.set_face_surface(tri_face, Plane((0., 0., 0.), (3., 0., 0.), (0., 3., 0.)))
+    if fault not in ('use', 'supplied', 'signalling'):
+        geometry.add_sheet((quad_face,))
+    if fault == 'uses':
+        geometry.add_sheet((quad_face,), orientations=(Orientation.REVERSED,))
+    geometry.add_sheet((tri_face,))
+    if fault == 'chart':
+        class Named(Plane):
+            pass
+        Named.__module__ = None
+        geometry.set_face_parameterization(quad_face, Named((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
+    elif fault == 'coordinate':
+        mesh.nodes[1] = np.array([np.inf, 0., 0.])
+    elif fault == 'far':
+        for node in mesh.quads[10]:
+            mesh.nodes[node] = mesh.nodes[node] + (0., 0., 1e155)
+        mesh.nodes[5] = np.array([2., .5, 0.])
+    elif fault == 'signalling':
+        mesh.nodes[5] = np.array([0x7f800001, 0x3f000000, 0], dtype=np.uint32).view(np.float32)
+    asked = []
+
+    def seen(model, face, points):
+        asked.append(face)
+        return closest.closest_point_normals(model, face, points)
+    monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
+    supplied = {'_certified_uv': {10: (.5, .5)}} if fault == 'supplied' else {}
+    with np.errstate(over=fault if fault in ('call', 'log') else 'warn', invalid='warn'), warnings.catch_warnings():
+        warnings.simplefilter('error')
+        if fault == 'far':
+            with pytest.raises(RuntimeWarning, match='overflow'):
+                production._shell_owner_authority(geometry, mesh)
+        elif fault in ('chart', 'call', 'log'):
+            production._shell_owner_authority(geometry, mesh)
+        else:
+            with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid|conflicting)'):
+                production._shell_owner_authority(geometry, mesh, **supplied)
+    assert not asked
+
+
+@pytest.mark.parametrize('subset', [False, True])
+@pytest.mark.parametrize('flip', [False, True])
+def test_ids_that_tie_are_asked_in_the_order_of_the_single_evaluations(monkeypatch, subset, flip):
+    import anygeometry
+    closest = pytest.importorskip('anygeometry.closest_normals')
+    geometry, mesh, plate, _ = by_face_fixture()
+    rows = [mesh.quads[element] for element in mesh.elements_of_face[plate] if element in mesh.quads][::9][:2]
+    ids = [np.uint64(2**53 + 1), np.int64(2**53)][::-1 if flip else 1]
+    small = Mesh(nodes=mesh.nodes, quads=dict(zip(ids, rows)), elements_of_face={plate: list(ids)})
+    asked = []
+
+    def seen(model, face, points):
+        asked.append(np.array(points))
+        return closest.closest_point_normals(model, face, points)
+    monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
+    production._shell_owner_authority(geometry, small, **({'_element_ids': ids} if subset else {}))
+    expected = [np.mean([mesh.nodes[node] for node in small.quads[element]], axis=0) for element in sorted(small.shells)]
+    assert len(asked) == 1 and asked[0].tobytes() == np.array(expected).tobytes()

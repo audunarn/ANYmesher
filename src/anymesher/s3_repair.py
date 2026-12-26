@@ -795,14 +795,17 @@ def repair_s3_admission(
                 if replacement is None:
                     _record(attempts, "edge_flip", "rejected", ids, edge, detail)
                     continue
-                candidate = deepcopy(work)
-                candidate.tris.update(replacement)
                 if not report.topology_violations:
-                    local_report = patch_report(candidate, ids, owners)
+                    # Only the two new triangles are read here, so no copy of the mesh is needed to reject them.
+                    local_report = patch_report(
+                        Mesh(nodes={node: work.nodes[node] for row in replacement.values() for node in row},
+                             tris=dict(replacement)), ids, owners)
                     if not local_report.admitted:
                         _record(attempts, "edge_flip", "rejected", ids, edge,
                                 "replacement diagonal does not strictly reduce admission violations")
                         continue
+                candidate = deepcopy(work)
+                candidate.tris.update(replacement)
                 candidate_report = report_for(candidate, selected, owners)
                 candidate_elements = {
                     item.element_id: item for item in candidate_report.elements

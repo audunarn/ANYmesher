@@ -186,13 +186,19 @@ def _directed_edge_violations(
 ) -> tuple[tuple[str, ...], tuple[tuple[int, int], ...]]:
     shells = mesh.shells
     incidence: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
-    for element_id, connectivity in sorted(shells.items()):
-        corners = mesh.corners_of(element_id)
+    rows = []
+    for element_id, _ in sorted(shells.items()):
+        corners = tuple(int(node) for node in mesh.corners_of(element_id))
+        rows.append((element_id, int(element_id) if corners else None, corners))
+    # Only edges of the selected triangles are judged. A shell with such an edge has both of its end nodes.
+    ends = {node for _, element_id, corners in rows if element_id in selected_triangles for node in corners}
+    for _, element_id, corners in rows:
+        if sum(node in ends for node in corners) < min(2, len(corners)):
+            continue
         for index, start in enumerate(corners):
-            end = int(corners[(index + 1) % len(corners)])
-            start = int(start)
+            end = corners[(index + 1) % len(corners)]
             key = (min(start, end), max(start, end))
-            incidence.setdefault(key, []).append((int(element_id), start, end))
+            incidence.setdefault(key, []).append((element_id, start, end))
 
     violations: list[str] = []
     qualified_junction_edges: list[tuple[int, int]] = []

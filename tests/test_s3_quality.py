@@ -495,3 +495,67 @@ def test_floor_limits_beyond_the_angle_never_bind_before_it() -> None:
     assert worst_q == pytest.approx(0.302169, abs=1e-6)
     assert worst_ratio <= floor.maximum_edge_ratio
     assert worst_jacobian >= floor.minimum_scaled_jacobian
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_edges_of_the_selected_triangles_are_judged_as_among_all_shells(seed: int) -> None:
+    from anymesher.s3_quality import _directed_edge_violations
+
+    rng = np.random.default_rng(seed)
+    quads, tris, sheets = {}, {}, {1: [], 2: [], 3: []}
+    for element in rng.permutation(60).tolist():
+        corners = rng.choice(14, 4, replace=False).tolist()
+        if rng.random() < 0.5:
+            tris[element] = tuple(corners[:3])
+        else:
+            quads[element] = tuple(corners)
+        for sheet in rng.choice(3, int(rng.choice((0, 1, 1, 1, 2))), replace=False).tolist():
+            sheets[sheet + 1].append(element)
+    lines = [tuple(rng.choice(14, 2, replace=False).tolist()) for _ in range(40)]
+    mesh = Mesh(nodes={node: rng.random(3) for node in range(14)}, quads=quads, tris=tris,
+                elements_of_sheet=sheets, declared_plate_junction_edges=lines)
+    selected = frozenset(sorted(tris)[: 1 + seed % 5])
+    judged = {tuple(sorted((mesh.tris[element][i], mesh.tris[element][(i + 1) % 3])))
+              for element in selected for i in range(3)}
+    everything, junctions = _directed_edge_violations(mesh, frozenset(mesh.shells))  # no shell is left out
+    found = _directed_edge_violations(mesh, selected)
+    assert found == (
+        tuple(text for text in everything if any(text.startswith(f"edge {edge} ") for edge in judged)),
+        tuple(edge for edge in junctions if edge in judged))
+    assert found[0] or found[1]
+
+
+def test_edge_check_reads_every_shell_as_before() -> None:
+    from anymesher.s3_quality import _directed_edge_violations
+
+    # One ID in both tables: the corners are those of the quad.
+    both = Mesh(tris={10: (5, 6, 7)}, quads={10: (1, 2, 3, 4), 20: (1, 2, 8, 9)})
+    found, _ = _directed_edge_violations(both, frozenset({10}))
+    assert found == ("edge (1, 2) has equal traversal in elements 10 and 20",)
+    text = Mesh(tris={10: (1, 2, 3)}, quads={20: ("1", "2", "4", "5")})
+    assert len(_directed_edge_violations(text, frozenset({10}))[0]) == 1
+    # A faulty shell away from the triangles is still an error.
+    with pytest.raises(ValueError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={20: ("bad", 4, 5, 6)}), frozenset({10}))
+    with pytest.raises(ValueError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={20: (7, 4, 5, 6)},
+                                       elements_of_sheet={"bad": [20]}), frozenset({10}))
+    with pytest.raises(ValueError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={float("inf"): ("bad", 4, 5, 6)}), frozenset({10}))
+    with pytest.raises(OverflowError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={float("inf"): (7, 4, 5, 6)}), frozenset({10}))
+    with pytest.raises(KeyError):
+        _directed_edge_violations(Mesh(tris={20: (1, 2, 3)}, quads={10.5: (1, 2, 4, 5)}), frozenset({20}))
+    same = Mesh(tris={10: (5, 6, 7)}, quads={10.5: (1, 2, 3, 4), 20: (1, 2, 8, 9)}, elements_of_sheet={1: [10, 10.5, 20]})
+    with pytest.raises(KeyError):
+        _directed_edge_violations(Mesh(quads=same.quads, tris={11: (5, 6, 7)}), frozenset({10}))
+    assert _directed_edge_violations(same, frozenset({10}))[0] == (
+        "edge (1, 2) has equal traversal in elements 10 and 20",)
+    single = Mesh(tris={10: (1, 1, 2)}, quads={20: (1,)})
+    assert _directed_edge_violations(single, frozenset({10}))[0] == (
+        "edge (1, 1) has equal traversal in elements 10 and 20",)
+    # The rows are sorted as pairs: IDs that compare equal are an error where their rows cannot be compared.
+    pairs = {np.float32(0.1): (4, 5, 6, 7), 0.1: [8, 9, 10, 11]}
+    if len(pairs) == 2 and np.float32(0.1) == 0.1:
+        with pytest.raises(TypeError):
+            _directed_edge_violations(Mesh(tris={100: (1, 2, 3)}, quads=pairs), frozenset({100}))

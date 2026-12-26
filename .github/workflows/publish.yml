@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYgeometry
-          ref: 65a6b25f6fd6fc38242c1b50e00ffc402ab0909a
+          ref: fa97f33a67523f48407c09cf3063a3ba8fd880df
           path: .ecosystem/ANYgeometry
           persist-credentials: false
       - uses: pypa/cibuildwheel@v4.1.1

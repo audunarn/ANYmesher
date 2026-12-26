@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import fields
 from abc import ABCMeta
 from enum import Enum, EnumType
+from itertools import compress
 from math import tau
 from uuid import UUID
 from numbers import Integral
@@ -291,6 +292,87 @@ def _scalar_owner_replies(geometry, mesh, face_by_element, face_use_ids, project
     return prefetch_scalar_projections(geometry, requests, poll=lambda label: None)
 
 
+def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projected_uv, selected):
+    """Physical owner normals of the elements that need no single evaluation, by face.
+
+    Bit for bit what ``_physical_owner_normal`` returns: ANYgeometry's ``closest_point_normals`` answers a position only
+    with the bits of ``project_to_face`` and ``face_normal``. An element whose closest point lies on the edge of its
+    face, whose data are not ordinary or that would be refused is left out; the single evaluation then
+    answers or refuses it, in element order.
+    """
+    # Data are read here before the element that the single evaluation would refuse first: library data only.
+    if (not _deferred_quad_authority_supported(geometry, mesh, S3RepairPolicy(), DEFAULT_S3_QUALITY_POLICY, None)
+            or np.geterr()['under'] != 'ignore' or 'log' in np.geterr().values()
+            or any(type(table) is not dict for table in (mesh.nodes, mesh.quads, mesh.tris))
+            or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' for point in mesh.nodes.values())
+            or _physical_owner_normal is not _NATIVE_OWNER_NORMAL
+            or getattr(geometry.project_to_face, '__func__', None) is not GeometryModel.project_to_face
+            or getattr(geometry.face_normal, '__func__', None) is not GeometryModel.face_normal):
+        return {}
+    try:
+        from anygeometry import closest_point_normals
+    except ImportError:  # an ANYgeometry without it
+        return {}
+    # What the single evaluation would report, it reports itself.
+    strict = dict.fromkeys(("divide", "over", "invalid"), "raise")
+    made = {}
+    groups: dict[int, list[int]] = {}
+    try:
+        for element_id in sorted(mesh.shells):  # the order of the single evaluations, also where IDs tie
+            if selected is None or element_id in selected:
+                groups.setdefault(face_by_element[element_id], []).append(element_id)
+        # First everything that is refused without a question to the geometry, for all elements.
+        if not float(geometry.tolerance.angular) < 0.5:
+            return {}
+        centroids, orientations = {}, {}
+        for face_id, element_ids in groups.items():
+            orientations[face_id] = [float(int(geometry.face_uses[use].orientation))
+                                     for use in face_use_ids.get(face_id, ())]
+            if len(set(orientations[face_id])) != 1:  # no use, or uses that disagree
+                return {}
+            # Quadrilaterals and triangles together, in element order: a question on a cylinder face can
+            # settle a later one, never an earlier one.
+            rows_of: dict[int, list[int]] = {}
+            for row, element_id in enumerate(element_ids):
+                rows_of.setdefault(len(mesh.corners_of(element_id)), []).append(row)
+            centroids[face_id] = np.empty((len(element_ids), 3))
+            for count, rows in rows_of.items():
+                with np.errstate(**strict):
+                    corners = np.asarray([[mesh.nodes[node] for node in mesh.corners_of(element_ids[row])]
+                                          for row in rows], dtype=float)
+                    # Larger coordinates (and NaN) can have a single evaluation refuse or report an overflow.
+                    if corners.shape != (len(rows), count, 3) or not (np.abs(corners) < 1e100).all():
+                        return {}
+                    total = corners[:, 0]
+                    for corner in range(1, count):  # the order of np.mean(corners, axis=0)
+                        total = total + corners[:, corner]
+                    centroids[face_id][rows] = total / count
+        for face_id, element_ids in groups.items():
+            asked = [projected_uv.get(element_id) is None for element_id in element_ids]
+            if not any(asked):
+                continue
+            element_ids = list(compress(element_ids, asked))
+            normals, known = closest_point_normals(geometry, face_id, centroids[face_id][asked])
+            if not known.any():
+                continue
+            with np.errstate(**strict):
+                geometric = _unit_rows(normals[known])
+                owner, *more = [orientation * geometric for orientation in orientations[face_id]]
+                for candidate in more:
+                    owner = owner + candidate
+                owner = _unit_rows(owner)
+            made.update(zip(compress(element_ids, known.tolist()), map(tuple, owner.tolist())))
+    except (ArithmeticError, GeometryError, KeyError, MeshError, TypeError, ValueError):
+        return {}
+    return made
+
+
+def _unit_rows(rows):
+    """``_vector_tuple`` for rows that are finite and not zero (the caller raises on a zero length)."""
+    unit = rows / np.sqrt(np.vecdot(rows, rows))[:, None]
+    return np.where(unit == 0.0, 0.0, unit)
+
+
 def _shell_owner_authority(
     geometry: GeometryModel,
     mesh: Mesh,
@@ -324,14 +406,15 @@ def _shell_owner_authority(
         _trace.update(face_by_element=face_by_element, face_use_ids=face_use_ids,
                       projected_uv=projected_uv)
     selected = None if _element_ids is None else set(_element_ids)
+    ready = _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projected_uv, selected)
     # Opt-in workers answer only the scalar projections still to run (full pass only).
     replies = None if selected is not None else _scalar_owner_replies(
-        geometry, mesh, face_by_element, face_use_ids, projected_uv)
+        geometry, mesh, face_by_element, face_use_ids, {**projected_uv, **ready} if ready else projected_uv)
     # Replies go only to the original consumer; a replaced one keeps its original kwargs.
     extra = ({"_scalar_replies": replies}
              if replies is not None and _physical_owner_normal is _NATIVE_OWNER_NORMAL else {})
     normals = {
-        element_id: _physical_owner_normal(
+        element_id: ready[element_id] if element_id in ready else _physical_owner_normal(
             geometry,
             mesh,
             element_id=element_id,

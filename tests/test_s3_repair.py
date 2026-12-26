@@ -452,3 +452,23 @@ def test_patch_rejection_filter_preserves_complete_admission_evidence(fixture, m
     monkeypatch.setattr(s3_repair, "_evaluate_s3_admission", full_check)
     assert outcome() == filtered
     assert _signature(original) == before
+
+
+def test_a_flip_rejected_by_its_two_triangles_does_not_copy_the_mesh(monkeypatch):
+    from anymesher import s3_repair
+
+    # Both diagonals of a slender rectangle give slender triangles.
+    mesh = Mesh(
+        nodes={index: np.asarray(point, dtype=float) for index, point in enumerate(
+            ((0.0, 0.0, 0.0), (9.0, 0.0, 0.0), (9.0, 1.0, 0.0), (0.0, 1.0, 0.0)), 1)},
+        tris={10: (1, 2, 3), 20: (1, 3, 4)},
+    )
+    copied, copy = [], s3_repair.deepcopy
+    monkeypatch.setattr(s3_repair, "deepcopy", lambda value: copied.append(value) or copy(value))
+    with pytest.raises(S3RepairError) as caught:
+        repair_s3_admission(mesh, element_owner_normals={10: OWNER, 20: OWNER},
+                            repair_policy=S3RepairPolicy(maximum_refinement_attempts=0))
+    flips = [item for item in caught.value.attempts if item.action == "edge_flip"]
+    assert [(item.status, item.detail) for item in flips] == [
+        ("rejected", "replacement diagonal does not strictly reduce admission violations")]
+    assert len(copied) == 1  # the working copy of the request

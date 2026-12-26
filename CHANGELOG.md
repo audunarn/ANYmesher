@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The triangle stage (S3 qualification) of a large mesh is faster. The surface directions of plate elements, and of
+  elements on trimmed full-turn cylinders, are evaluated by face where the installed ANYgeometry has
+  `closest_point_normals`; the repair copies the mesh only for an edge flip that passes its local check; and the edge
+  check looks only at the shells around the triangles. Meshes, records and refusals are unchanged.
 - With `ANYMESHER_PROJECTION_WORKERS` set, the S3 surface-direction pass no longer sends trimmed full-turn cylinder
   faces to the workers. ANYgeometry now answers them faster than the workers start. Part-turn cylinders and faces with
   holes are sent as before. Meshes and reports are unchanged.
