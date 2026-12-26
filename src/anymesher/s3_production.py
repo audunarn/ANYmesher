@@ -303,7 +303,7 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     """
     # Data are read here before the element that the single evaluation would refuse first: library data only.
     if (not _deferred_quad_authority_supported(geometry, mesh, S3RepairPolicy(), DEFAULT_S3_QUALITY_POLICY, None)
-            or np.geterr()['under'] != 'ignore'
+            or np.geterr()['under'] != 'ignore' or 'log' in np.geterr().values()
             or any(type(table) is not dict for table in (mesh.nodes, mesh.quads, mesh.tris))
             or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' for point in mesh.nodes.values())
             or _physical_owner_normal is not _NATIVE_OWNER_NORMAL
@@ -320,8 +320,7 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     groups: dict[int, list[int]] = {}
     try:
         for element_id in sorted(mesh.shells if selected is None else selected.intersection(mesh.shells)):
-            if projected_uv.get(element_id) is None:
-                groups.setdefault(face_by_element[element_id], []).append(element_id)
+            groups.setdefault(face_by_element[element_id], []).append(element_id)
         # First everything that is refused without a question to the geometry, for all elements.
         if not float(geometry.tolerance.angular) < 0.5:
             return {}
@@ -348,7 +347,11 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
                         total = total + corners[:, corner]
                     centroids[face_id][rows] = total / count
         for face_id, element_ids in groups.items():
-            normals, known = closest_point_normals(geometry, face_id, centroids[face_id])
+            asked = [projected_uv.get(element_id) is None for element_id in element_ids]
+            if not any(asked):
+                continue
+            element_ids = list(compress(element_ids, asked))
+            normals, known = closest_point_normals(geometry, face_id, centroids[face_id][asked])
             if not known.any():
                 continue
             with np.errstate(**strict):

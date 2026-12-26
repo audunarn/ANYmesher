@@ -398,7 +398,7 @@ def test_a_later_wide_coordinate_does_not_hide_an_earlier_refusal():
             production._shell_owner_authority(geometry, mesh)
 
 
-@pytest.mark.parametrize('fault', ['use', 'uses', 'coordinate', 'signalling', 'chart', 'call'])
+@pytest.mark.parametrize('fault', ['use', 'supplied', 'uses', 'coordinate', 'signalling', 'chart', 'call', 'log'])
 def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monkeypatch, fault):
     import warnings
     import anygeometry
@@ -406,7 +406,7 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
     closest = pytest.importorskip('anygeometry.closest_normals')
     geometry, mesh, quad_face, tri_face = _mixed_faces()
     geometry.set_face_surface(tri_face, Plane((0., 0., 0.), (3., 0., 0.), (0., 3., 0.)))
-    if fault not in ('use', 'signalling'):
+    if fault not in ('use', 'supplied', 'signalling'):
         geometry.add_sheet((quad_face,))
     if fault == 'uses':
         geometry.add_sheet((quad_face,), orientations=(Orientation.REVERSED,))
@@ -426,11 +426,12 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
         asked.append(face)
         return closest.closest_point_normals(model, face, points)
     monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
-    with np.errstate(over='call' if fault == 'call' else 'warn', invalid='warn'), warnings.catch_warnings():
+    supplied = {'_certified_uv': {10: (.5, .5)}} if fault == 'supplied' else {}
+    with np.errstate(over=fault if fault in ('call', 'log') else 'warn', invalid='warn'), warnings.catch_warnings():
         warnings.simplefilter('error')
-        if fault in ('chart', 'call'):
+        if fault in ('chart', 'call', 'log'):
             production._shell_owner_authority(geometry, mesh)
         else:
             with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid|conflicting)'):
-                production._shell_owner_authority(geometry, mesh)
+                production._shell_owner_authority(geometry, mesh, **supplied)
     assert not asked
