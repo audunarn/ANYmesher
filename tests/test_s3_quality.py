@@ -523,3 +523,20 @@ def test_edges_of_the_selected_triangles_are_judged_as_among_all_shells(seed: in
         tuple(text for text in everything if any(text.startswith(f"edge {edge} ") for edge in judged)),
         tuple(edge for edge in junctions if edge in judged))
     assert found[0] or found[1]
+
+
+def test_edge_check_reads_every_shell_as_before() -> None:
+    from anymesher.s3_quality import _directed_edge_violations
+
+    # One ID in both tables: the corners are those of the quad.
+    both = Mesh(tris={10: (5, 6, 7)}, quads={10: (1, 2, 3, 4), 20: (1, 2, 8, 9)})
+    found, _ = _directed_edge_violations(both, frozenset({10}))
+    assert found == ("edge (1, 2) has equal traversal in elements 10 and 20",)
+    text = Mesh(tris={10: (1, 2, 3)}, quads={20: ("1", "2", "4", "5")})
+    assert len(_directed_edge_violations(text, frozenset({10}))[0]) == 1
+    # A faulty shell away from the triangles is still an error.
+    with pytest.raises(ValueError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={20: ("bad", 4, 5, 6)}), frozenset({10}))
+    with pytest.raises(ValueError):
+        _directed_edge_violations(Mesh(tris={10: (1, 2, 3)}, quads={20: (7, 4, 5, 6)},
+                                       elements_of_sheet={"bad": [20]}), frozenset({10}))

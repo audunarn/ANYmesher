@@ -250,3 +250,16 @@ def test_refusals_by_face_are_those_of_the_single_evaluation(monkeypatch, fault)
     assert errors[0] == errors[1]
     if fault != 'row':
         assert errors[0][0] is production.S3OwnerAuthorityError
+
+
+def test_ids_of_mixed_integer_types_keep_their_own_normals(monkeypatch):
+    geometry, mesh, plate, _ = by_face_fixture()
+    quads = [element for element in mesh.elements_of_face[plate] if element in mesh.quads][:3]
+    ids = (np.int64(1), np.uint64(2**53), np.uint64(2**53 + 1))
+    small = Mesh(nodes=mesh.nodes, quads={new: mesh.quads[old] for new, old in zip(ids, quads)},
+                 elements_of_face={plate: list(ids)})
+    assert repr(production._shell_owner_authority(geometry, small)[0]) == repr(
+        one_by_one(monkeypatch, geometry, small)[0])
+    small.nodes = {**mesh.nodes, small.quads[ids[1]][0]: np.array([np.nan, 0., 0.])}
+    with pytest.raises(production.S3OwnerAuthorityError, match='has invalid coordinates'):
+        production._shell_owner_authority(geometry, small)

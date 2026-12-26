@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import fields
 from abc import ABCMeta
 from enum import Enum, EnumType
+from itertools import compress
 from math import tau
 from uuid import UUID
 from numbers import Integral
@@ -303,6 +304,7 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     if (type(geometry) is not GeometryModel or type(mesh) is not Mesh
             # Read here before the element that the single evaluation would refuse first.
             or type(geometry.tolerance) is not TolerancePolicy
+            or 'call' in np.geterr().values()
             or any(type(table) is not dict for table in (mesh.nodes, mesh.quads, mesh.tris))
             or any(type(point) is not np.ndarray for point in mesh.nodes.values())
             or _physical_owner_normal is not _NATIVE_OWNER_NORMAL
@@ -350,7 +352,7 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
                 if not agreed.all():
                     continue  # the single evaluation names the element
                 owner = _unit_rows(owner)
-            made.update(zip(np.asarray(element_ids)[known].tolist(), map(tuple, owner.tolist())))
+            made.update(zip(compress(element_ids, known.tolist()), map(tuple, owner.tolist())))
     except (ArithmeticError, GeometryError, KeyError, MeshError, TypeError, ValueError):
         return {}
     return made
