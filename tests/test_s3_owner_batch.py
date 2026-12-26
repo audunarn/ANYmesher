@@ -396,3 +396,39 @@ def test_a_later_wide_coordinate_does_not_hide_an_earlier_refusal():
         warnings.simplefilter('error')
         with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 face 1 lacks'):
             production._shell_owner_authority(geometry, mesh)
+
+
+@pytest.mark.parametrize('fault', ['use', 'coordinate', 'signalling', 'chart', 'call'])
+def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monkeypatch, fault):
+    import warnings
+    import anygeometry
+    from anygeometry import Plane
+    closest = pytest.importorskip('anygeometry.closest_normals')
+    geometry, mesh, quad_face, tri_face = _mixed_faces()
+    geometry.set_face_surface(tri_face, Plane((0., 0., 0.), (3., 0., 0.), (0., 3., 0.)))
+    if fault not in ('use', 'signalling'):
+        geometry.add_sheet((quad_face,))
+    geometry.add_sheet((tri_face,))
+    if fault == 'chart':
+        class Named(Plane):
+            pass
+        Named.__module__ = None
+        geometry.set_face_parameterization(quad_face, Named((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
+    elif fault == 'coordinate':
+        mesh.nodes[1] = np.array([np.inf, 0., 0.])
+    elif fault == 'signalling':
+        mesh.nodes[5] = np.array([0x7f800001, 0x3f000000, 0], dtype=np.uint32).view(np.float32)
+    asked = []
+
+    def seen(model, face, points):
+        asked.append(face)
+        return closest.closest_point_normals(model, face, points)
+    monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
+    with np.errstate(over='call' if fault == 'call' else 'warn', invalid='warn'), warnings.catch_warnings():
+        warnings.simplefilter('error')
+        if fault in ('chart', 'call'):
+            production._shell_owner_authority(geometry, mesh)
+        else:
+            with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid)'):
+                production._shell_owner_authority(geometry, mesh)
+    assert not asked

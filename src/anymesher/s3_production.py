@@ -301,17 +301,11 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     face, whose data are not ordinary or that would be refused is left out; the single evaluation then
     answers or refuses it, in element order.
     """
-    if (type(geometry) is not GeometryModel or type(mesh) is not Mesh
-            # Read here before the element that the single evaluation would refuse first.
-            or type(geometry.tolerance) is not TolerancePolicy
+    # Data are read here before the element that the single evaluation would refuse first: library data only.
+    if (not _deferred_quad_authority_supported(geometry, mesh, S3RepairPolicy(), DEFAULT_S3_QUALITY_POLICY, None)
             or np.geterr()['under'] != 'ignore'
             or any(type(table) is not dict for table in (mesh.nodes, mesh.quads, mesh.tris))
-            or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' or point.dtype.itemsize > 8
-                   for point in mesh.nodes.values())
-            # The evaluation of a surface class of the caller may do anything between two elements.
-            or any(not type(chart).__module__.startswith('anygeometry.')
-                   for face in map(geometry.faces.get, set(face_by_element.values())) if face is not None
-                   for chart in (face.surface, face.parameterization) if chart is not None)
+            or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' for point in mesh.nodes.values())
             or _physical_owner_normal is not _NATIVE_OWNER_NORMAL
             or getattr(geometry.project_to_face, '__func__', None) is not GeometryModel.project_to_face
             or getattr(geometry.face_normal, '__func__', None) is not GeometryModel.face_normal):
@@ -329,27 +323,30 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
         for element_id in sorted(mesh.shells if selected is None else selected.intersection(mesh.shells)):
             if projected_uv.get(element_id) is None:
                 groups.setdefault(face_by_element[element_id], []).append(element_id)
+        # First everything that is refused without a question to the geometry, for all elements.
+        centroids = {}
         for face_id, element_ids in groups.items():
-            uses = face_use_ids.get(face_id)
-            if not uses:
-                continue
+            if not face_use_ids.get(face_id):
+                return {}
             # Quadrilaterals and triangles together, in element order: a question on a cylinder face can
             # settle a later one, never an earlier one.
-            centroids = np.full((len(element_ids), 3), np.nan)
-            shapes: dict[int, list[int]] = {}
+            rows_of: dict[int, list[int]] = {}
             for row, element_id in enumerate(element_ids):
-                shapes.setdefault(len(mesh.corners_of(element_id)), []).append(row)
-            for count, rows in shapes.items():
-                corners = np.asarray([[mesh.nodes[node] for node in mesh.corners_of(element_ids[row])]
-                                      for row in rows], dtype=float)
-                if corners.shape != (len(rows), count, 3):
-                    return {}
+                rows_of.setdefault(len(mesh.corners_of(element_id)), []).append(row)
+            centroids[face_id] = np.empty((len(element_ids), 3))
+            for count, rows in rows_of.items():
                 with np.errstate(**strict):
+                    corners = np.asarray([[mesh.nodes[node] for node in mesh.corners_of(element_ids[row])]
+                                          for row in rows], dtype=float)
+                    if corners.shape != (len(rows), count, 3) or not np.isfinite(corners).all():
+                        return {}
                     total = corners[:, 0]
                     for corner in range(1, count):  # the order of np.mean(corners, axis=0)
                         total = total + corners[:, corner]
-                    centroids[rows] = total / count
-            normals, known = closest_point_normals(geometry, face_id, centroids)
+                    centroids[face_id][rows] = total / count
+        for face_id, element_ids in groups.items():
+            uses = face_use_ids[face_id]
+            normals, known = closest_point_normals(geometry, face_id, centroids[face_id])
             if not known.any():
                 continue
             with np.errstate(**strict):
