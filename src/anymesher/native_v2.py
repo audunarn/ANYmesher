@@ -565,16 +565,8 @@ class MutableT3Topology:
                 return row
         return None
 
-    def _python_insert_with_owners(
-        self,
-        candidate: np.ndarray,
-        *,
-        owner: int = -1,
-        cancellation_check: Callable[[str], None] | None = None,
-        preserve_splittable: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-        if type(preserve_splittable) is not bool:
-            raise MeshError('invalid constraint-preserving insertion option')
+    def _admit_candidate(self, candidate, cancellation_check, preserve_splittable):
+        """Refuse duplicates and points on a constraint; return the constraints and tolerance."""
         require_coordinate_range(self._points)
         require_coordinate_range(candidate)
         nonremovable = (frozenset(self._protected_edges | set(self._splittable_intervals))
@@ -592,6 +584,20 @@ class MutableT3Topology:
                 raise _GeometryLimited(
                     "frontal candidate lies on a registered constraint" if preserve_splittable else
                     "frontal candidate encroaches an unsplittable protected edge")
+        return nonremovable, tolerance
+
+    def _python_insert_with_owners(
+        self,
+        candidate: np.ndarray,
+        *,
+        owner: int = -1,
+        cancellation_check: Callable[[str], None] | None = None,
+        preserve_splittable: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        if type(preserve_splittable) is not bool:
+            raise MeshError('invalid constraint-preserving insertion option')
+        nonremovable, tolerance = self._admit_candidate(
+            candidate, cancellation_check, preserve_splittable)
         bad_triangles = []
         for row, triangle in enumerate(self._triangles):
             if cancellation_check is not None and row % 4096 == 0:
@@ -735,6 +741,7 @@ class MutableT3Topology:
         preserve_splittable: bool = False,
         _validate_candidate=None,
         _near_duplicate_metric: np.ndarray | None = None,
+        _cavity_metric: np.ndarray | None = None,
     ) -> dict[str, Any]:
         if type(preserve_splittable) is not bool:
             raise MeshError('invalid constraint-preserving insertion option')
@@ -746,7 +753,15 @@ class MutableT3Topology:
             # Preserve the established cavity-scan cancellation boundary even
             # when the compiled insertion kernel replaces the Python oracle.
             cancellation_check("native-v2 cavity adjacency scan")
-        native = native_mutable_t3_insert(
+        metric_cavity = None
+        if _cavity_metric is not None:
+            from ._metric_cavity import metric_insertion
+            # Registered splittable sides are always kept: only split_segment moves them.
+            barrier, _tolerance = self._admit_candidate(candidate, cancellation_check, True)
+            metric_cavity = metric_insertion(
+                self, candidate, _cavity_metric, owner=owner, barrier=barrier,
+                canonical=_canonical_triangle, limited=_GeometryLimited, poll=cancellation_check)
+        native = None if metric_cavity is not None else native_mutable_t3_insert(
                 self._points,
                 self._triangles,
                 (self.constraint_edges if preserve_splittable else
@@ -757,7 +772,9 @@ class MutableT3Topology:
                 **({"cancellation_check": cancellation_check}
                    if cancellation_check is not None else {}),
             )
-        if native is None:
+        if metric_cavity is not None:
+            new_triangles, reference_owners, report = metric_cavity
+        elif native is None:
             new_triangles, reference_owners, report = self._python_insert_with_owners(
                 candidate, owner=owner, cancellation_check=cancellation_check,
                 **({'preserve_splittable': True} if preserve_splittable else {}),
@@ -1186,7 +1203,8 @@ def _metric_segment_penetration(candidate, first, second, endpoint_tensors, *, _
 
 
 def _offcentre(coordinates: np.ndarray, tensors: np.ndarray, fallback_size: float, *,
-               short_edge_metric: bool = False, _minimum_angle_target: float | None = None) -> np.ndarray:
+               short_edge_metric: bool = False, _minimum_angle_target: float | None = None,
+               _chart_bound: bool = True) -> np.ndarray:
     if type(short_edge_metric) is not bool:
         raise MeshError('invalid short-edge offcentre option')
     if _minimum_angle_target is not None and (
@@ -1248,7 +1266,8 @@ def _offcentre(coordinates: np.ndarray, tensors: np.ndarray, fallback_size: floa
                 angle_height = (float('inf') if half_tangent == 0. else
                                 .5 * length / half_tangent)
             height = min(angle_height, desired_metric_height,
-                         desired_chart_height / chart_length)
+                         desired_chart_height / chart_length) if _chart_bound else min(
+                             angle_height, desired_metric_height)
             candidate = origin + np.linalg.solve(transform.T, midpoint + height * normal)
         except (np.linalg.LinAlgError, OverflowError) as error:
             raise MeshError('short-edge offcentre metric is singular') from error
@@ -1272,6 +1291,12 @@ def _offcentre(coordinates: np.ndarray, tensors: np.ndarray, fallback_size: floa
     height = sqrt(max(target * target - half * half, (0.35 * target) ** 2))
     candidate = midpoint + normal * height
     return candidate
+
+
+def _refusal_key(candidate, target_size, cavity_metric=None) -> tuple:
+    """Identity of a refused proposal; on a stretched chart the tensor decides too."""
+    key = tuple(np.rint(candidate / max(target_size * 1.0e-8, 1.0e-14)).astype(np.int64))
+    return key if cavity_metric is None else (*key, cavity_metric.tobytes())
 
 
 def _circumcentre(coordinates: np.ndarray) -> np.ndarray | None:
@@ -1447,6 +1472,15 @@ def frontal_delaunay_refine(
     )
     owner_metric_encroachment = (short_edge_offcentre and owner_xyz_eligible
                                  and options.metric_mode == 'isotropic_spatial')
+    # Only faces authored as NURBS: planes and cylinders have even charts, and
+    # generic callables keep the reference insertion. So do extrusions, whose
+    # region can carry a NURBS support as well.
+    stretched_chart = False
+    if owner_metric_encroachment:
+        from ._analytic_metric_chart import NurbsSurface
+        binding = metric_to_physical.__self__.region_binding
+        stretched_chart = (binding is not None and isinstance(binding.region.support, NurbsSurface)
+                           and isinstance(binding.geometry.faces[binding.representative].surface, NurbsSurface))
     growth_limit = None
     if _physical_growth_limit is not None and owner_metric_encroachment:
         from ._material_region_binding import _material_chart_snapshot
@@ -1556,11 +1590,12 @@ def frontal_delaunay_refine(
         splittable_edges=splittable,
         seed_registry=component_seed_registry,
     )
-    rejected: set[tuple[int, int]] = set()
+    rejected: set[tuple] = set()
     insertions = 0
     operations = 0
     geometry_limited = 0
     near_duplicate_rejections = 0
+    metric_insertions = 0
     geometry_limited_triangles: set[tuple[int, int, int]] = set()
     stale_entries = 0
     shared_segment_splits = 0
@@ -1787,10 +1822,20 @@ def frontal_delaunay_refine(
                 and isinstance(provider, SpatialMetricField)
                 else evaluate_metric(coordinates)
             )
+            near_duplicate_metric = np.mean(local_tensors, axis=0)
+            cavity_metric = None
+            if stretched_chart:
+                from ._metric_cavity import is_stretched, metric_circumcentre
+                if is_stretched(near_duplicate_metric):
+                    cavity_metric = near_duplicate_metric
             proposals = ([_offcentre(coordinates, local_tensors, target_size, short_edge_metric=True,
-                                     _minimum_angle_target=minimum_angle_target)]
+                                     _minimum_angle_target=minimum_angle_target,
+                                     # The chart bound takes the shortest chart length for every
+                                     # direction, far too short along the other one when stretched.
+                                     **({'_chart_bound': False} if cavity_metric is not None else {}))]
                          if short_edge_offcentre else [_offcentre(coordinates, local_tensors, target_size)])
-            circumcentre = _circumcentre(coordinates)
+            circumcentre = (_circumcentre(coordinates) if cavity_metric is None else
+                            metric_circumcentre(coordinates, cavity_metric, _circumcentre))
             if circumcentre is not None and guard_proposals:
                 # An off-centre is the nearer alternative to the circumcentre,
                 # not a license to jump past it and seed another thin cavity.
@@ -1809,7 +1854,6 @@ def frontal_delaunay_refine(
                     proposals = []
             if circumcentre is not None:
                 proposals = ([circumcentre,*proposals] if growth_only else [*proposals,circumcentre])
-            near_duplicate_metric = np.mean(local_tensors, axis=0)
             if columns and proposals:
                 # Try the closest unused ruling station in the same local
                 # metric as the front. Keep ordinary proposals on refusal.
@@ -1817,7 +1861,7 @@ def frontal_delaunay_refine(
                 distances = np.einsum('ij,ij->i', delta @ near_duplicate_metric, delta)
                 proposals.insert(0, np.asarray(columns.pop(int(np.argmin(distances)))))
             for candidate in proposals:
-                key = tuple(np.rint(candidate / max(target_size * 1.0e-8, 1.0e-14)).astype(np.int64))
+                key = _refusal_key(candidate, target_size, cavity_metric)
                 if key in rejected:
                     continue
                 all_points = points
@@ -1846,7 +1890,11 @@ def frontal_delaunay_refine(
                         penetration = (_metric_segment_penetration(
                             candidate, first, second, None, _mean=metric_segment_means[edge])
                             if owner_metric_encroachment and not protected else
-                            float((candidate - first) @ (candidate - second)))
+                            float((candidate - first) @ (candidate - second))
+                            if cavity_metric is None else
+                            # On a stretched chart the chart circle over a side is
+                            # an ellipse in space and blocks far too much or little.
+                            _metric_segment_penetration(candidate, first, second, None, _mean=cavity_metric))
                         if penetration < 0.0:
                             if protected:
                                 blocked = True
@@ -1869,6 +1917,7 @@ def frontal_delaunay_refine(
                         cancellation_check=cancellation_check,
                         _near_duplicate_metric=near_duplicate_metric,
                         **({'preserve_splittable': True} if owner_metric_encroachment else {}),
+                        **({'_cavity_metric': cavity_metric} if cavity_metric is not None else {}),
                     )
                 except _GeometryLimited as error:
                     if owner_metric_encroachment and error is callback_failure:
@@ -1878,6 +1927,7 @@ def frontal_delaunay_refine(
                     near_duplicate_rejections += isinstance(error, _NearDuplicateInsertion)
                     continue
                 insertions += 1
+                metric_insertions += cavity_metric is not None
                 growth_insertions += int(growth_only)
                 accepted = True
                 break
@@ -1927,6 +1977,8 @@ def frontal_delaunay_refine(
             for local_node_id, values in sorted(topology.shared_node_ids.items())
         ],
     }
+    if metric_insertions:
+        report["metric_cavity_insertions"] = metric_insertions
     if near_duplicate_rejections:
         report["near_duplicate_rejections"] = near_duplicate_rejections
     if _split_proposal is not None:

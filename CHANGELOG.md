@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Meshing a NURBS face whose chart is stretched more than 1.25 to 1 now ends. The refinement chose and placed points in
+  chart coordinates, kept repairing one spot and ran to its insertion limit, for instance on an ordinary clamped
+  12 x 6 m panel. It now works in the true shape there. **Meshes of such faces change**; planes, cylinders, cones,
+  extrusions and less stretched NURBS faces keep theirs.
 - The triangle stage (S3 qualification) of a large mesh is faster. The surface directions of plate elements, and of
   elements on trimmed full-turn cylinders, are evaluated by face where the installed ANYgeometry has
   `closest_point_normals`; the repair copies the mesh only for an edge flip that passes its local check; and the edge
