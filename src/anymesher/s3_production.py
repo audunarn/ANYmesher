@@ -26,7 +26,6 @@ import numpy as np
 
 from anygeometry.errors import GeometryError
 from anygeometry.model import GeometryModel
-from anygeometry.tolerance import TolerancePolicy
 
 from .errors import MeshError
 from .mapped import oriented_shell_normal_contributions
