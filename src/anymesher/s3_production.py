@@ -318,8 +318,9 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
     made = {}
     groups: dict[int, list[int]] = {}
     try:
-        for element_id in sorted(mesh.shells if selected is None else selected.intersection(mesh.shells)):
-            groups.setdefault(face_by_element[element_id], []).append(element_id)
+        for element_id in sorted(mesh.shells):  # the order of the single evaluations, also where IDs tie
+            if selected is None or element_id in selected:
+                groups.setdefault(face_by_element[element_id], []).append(element_id)
         # First everything that is refused without a question to the geometry, for all elements.
         if not float(geometry.tolerance.angular) < 0.5:
             return {}

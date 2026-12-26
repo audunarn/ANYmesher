@@ -442,3 +442,23 @@ def test_nothing_is_asked_when_an_element_can_be_refused_without_a_question(monk
             with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 .*(lacks|invalid|conflicting)'):
                 production._shell_owner_authority(geometry, mesh, **supplied)
     assert not asked
+
+
+@pytest.mark.parametrize('subset', [False, True])
+@pytest.mark.parametrize('flip', [False, True])
+def test_ids_that_tie_are_asked_in_the_order_of_the_single_evaluations(monkeypatch, subset, flip):
+    import anygeometry
+    closest = pytest.importorskip('anygeometry.closest_normals')
+    geometry, mesh, plate, _ = by_face_fixture()
+    rows = [mesh.quads[element] for element in mesh.elements_of_face[plate] if element in mesh.quads][::9][:2]
+    ids = [np.uint64(2**53 + 1), np.int64(2**53)][::-1 if flip else 1]
+    small = Mesh(nodes=mesh.nodes, quads=dict(zip(ids, rows)), elements_of_face={plate: list(ids)})
+    asked = []
+
+    def seen(model, face, points):
+        asked.append(np.array(points))
+        return closest.closest_point_normals(model, face, points)
+    monkeypatch.setattr(anygeometry, 'closest_point_normals', seen)
+    production._shell_owner_authority(geometry, small, **({'_element_ids': ids} if subset else {}))
+    expected = [np.mean([mesh.nodes[node] for node in small.quads[element]], axis=0) for element in sorted(small.shells)]
+    assert len(asked) == 1 and asked[0].tobytes() == np.array(expected).tobytes()
