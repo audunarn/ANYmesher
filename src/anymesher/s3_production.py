@@ -306,7 +306,12 @@ def _owner_normals_by_face(geometry, mesh, face_by_element, face_use_ids, projec
             or type(geometry.tolerance) is not TolerancePolicy
             or np.geterr()['under'] != 'ignore'
             or any(type(table) is not dict for table in (mesh.nodes, mesh.quads, mesh.tris))
-            or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' for point in mesh.nodes.values())
+            or any(type(point) is not np.ndarray or point.dtype.kind not in 'fiu' or point.dtype.itemsize > 8
+                   for point in mesh.nodes.values())
+            # The evaluation of a surface class of the caller may do anything between two elements.
+            or any(not type(chart).__module__.startswith('anygeometry.')
+                   for face in map(geometry.faces.get, set(face_by_element.values())) if face is not None
+                   for chart in (face.surface, face.parameterization) if chart is not None)
             or _physical_owner_normal is not _NATIVE_OWNER_NORMAL
             or getattr(geometry.project_to_face, '__func__', None) is not GeometryModel.project_to_face
             or getattr(geometry.face_normal, '__func__', None) is not GeometryModel.face_normal):

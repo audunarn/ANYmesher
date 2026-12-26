@@ -355,3 +355,44 @@ def test_a_later_node_that_is_not_real_does_not_hide_an_earlier_refusal():
         warnings.simplefilter('error')
         with pytest.raises(production.S3OwnerAuthorityError, match=f'face {plate} lacks'):
             production._shell_owner_authority(geometry, mesh)
+
+
+def _mixed_faces():
+    geometry = GeometryModel()
+    points = geometry.add_points(((0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.), (2., .5, 0.)))
+    quad_face, tri_face = geometry.add_plate(points[:4]), geometry.add_plate((points[1], points[4], points[2]))
+    mesh = Mesh(nodes={node: np.array(geometry.vertex_position(node), dtype=float) for node in points},
+                quads={10: tuple(points[:4])}, tris={20: (points[1], points[4], points[2])},
+                elements_of_face={quad_face: [10], tri_face: [20]})
+    return geometry, mesh, quad_face, tri_face
+
+
+def test_a_surface_class_of_the_caller_is_asked_in_element_order():
+    from anygeometry import Plane
+    geometry, mesh, quad_face, tri_face = _mixed_faces()
+
+    class Writing(Plane):
+        def evaluate(self, *args, **kwargs):
+            mesh.nodes[5] = np.array([np.nan, .5, 0.])
+            return super().evaluate(*args, **kwargs)
+    geometry.set_face_surface(tri_face, Plane((0., 0., 0.), (3., 0., 0.), (0., 3., 0.)))
+    geometry.set_face_surface(quad_face, Writing((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
+    geometry.add_sheet((quad_face,))
+    geometry.add_sheet((tri_face,))
+    mesh.nodes[5] = np.array([2., .5, 0.])
+    assert production._owner_normals_by_face(
+        geometry, mesh, {10: quad_face, 20: tri_face}, production._face_use_ids(geometry), {}, None) == {}
+    with pytest.raises(production.S3OwnerAuthorityError, match='shell element 20 has invalid coordinates'):
+        production._shell_owner_authority(geometry, mesh)
+
+
+@pytest.mark.skipif(np.finfo(np.longdouble).maxexp <= 1024, reason='long double is double here')
+def test_a_later_wide_coordinate_does_not_hide_an_earlier_refusal():
+    import warnings
+    geometry, mesh, _, tri_face = _mixed_faces()
+    geometry.add_sheet((tri_face,))
+    mesh.nodes[5] = np.array([np.longdouble(2) ** 1024, .5, 0.])
+    with np.errstate(over='warn'), warnings.catch_warnings():
+        warnings.simplefilter('error')
+        with pytest.raises(production.S3OwnerAuthorityError, match='shell element 10 face 1 lacks'):
+            production._shell_owner_authority(geometry, mesh)
