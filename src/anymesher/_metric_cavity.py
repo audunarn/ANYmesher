@@ -37,20 +37,25 @@ def is_stretched(tensor) -> bool:
 
 
 def _transform(tensor):
-    """Chart to true shape. Only the shape matters, so the size is taken out first."""
-    scaled = np.ldexp(tensor, -2*(int(np.frexp(np.max(np.diag(tensor)))[1])//2))
+    """Chart to true shape up to its size, or None if it is flat in floating point."""
+    scaled = tensor/np.max(np.diag(tensor))
     try:
         return np.linalg.cholesky(.5*(scaled+scaled.T))
-    except np.linalg.LinAlgError as error:
-        raise MeshError('metric cavity requires a finite positive definite tensor') from error
+    except np.linalg.LinAlgError:
+        return None
 
 
 def metric_circumcentre(coordinates, tensor, circumcentre):
     """Centre of the circle through the corners, measured in the tensor."""
     transform = _transform(tensor)
+    if transform is None:
+        return None
     origin = coordinates[0]
-    centre = circumcentre((coordinates-origin) @ transform)
-    return None if centre is None else origin+np.linalg.solve(transform.T, centre)
+    # Unit size, so that only the shape decides whether the corners are in line.
+    corners = (coordinates-origin) @ transform
+    size = float(np.max(np.abs(corners)))
+    centre = circumcentre(corners/size) if size > 0. else None
+    return None if centre is None else origin+np.linalg.solve(transform.T, size*centre)
 
 
 def _edge(first, second):
@@ -92,6 +97,8 @@ def metric_cavity(points, cells, attached, barrier, candidate, tensor, limited, 
     if not start:
         raise limited('frontal candidate lies outside the mutable triangulation')
     transform = _transform(tensor)
+    if transform is None:
+        raise limited('metric cavity tensor is flat in floating point')
 
     def encircled(row):
         (ax, ay), (bx, by), (cx, cy) = ((points[cells[row]]-candidate) @ transform).tolist()

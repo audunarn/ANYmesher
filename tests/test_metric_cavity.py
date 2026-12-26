@@ -153,6 +153,23 @@ def test_only_the_shape_of_the_tensor_matters(scale):
     assert topology.insert_point((1., .25), _cavity_metric=scale*tensor)['removed_triangles'] == 2
 
 
+def test_a_nearly_flat_triangle_has_the_same_answer_at_every_size():
+    corners = np.asarray(((0., 0.), (1., 0.), (0., 2e-14)))
+    answers = {metric_circumcentre(size*corners, scale*np.diag((4., 1.)), _circumcentre) is None
+               for scale in (1., 2., 3., 4., 8., 1e-9, 1e9) for size in (1., 1e-3, 7., 1e4)}
+    assert len(answers) == 1
+
+
+def test_a_tensor_too_flat_for_floating_point_is_refused():
+    flat, points = np.diag((1e200, 1e-200)), np.asarray(((0., 0.), (2., 0.), (2., 1.), (0., 1.)))
+    assert is_stretched(flat)
+    assert metric_circumcentre(points[:3], flat, _circumcentre) is None
+    topology = MutableT3Topology(points, [(0, 1, 2), (0, 2, 3)], [(0, 1), (1, 2), (2, 3), (0, 3)])
+    with pytest.raises(_GeometryLimited):
+        topology.insert_point((1., .25), _cavity_metric=flat)
+    assert len(topology._points) == 4 and len(topology._triangles) == 2
+
+
 @pytest.mark.parametrize('preserve', [False, True])
 def test_a_splittable_side_is_kept(preserve):
     points = np.asarray(((0., 0.), (2., 0.), (2., 1.), (0., 1.)))
