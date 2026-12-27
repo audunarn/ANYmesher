@@ -123,11 +123,70 @@ def test_without_a_free_point_the_mesh_is_refused_as_before():
 
 
 def test_a_trial_that_folds_a_cell_is_turned_down():
-    _geometry, mesh, _face = uneven()
+    geometry, mesh, _face = uneven()
     patch = growth._Patch(mesh, OPTIONS)
-    assert patch.shapes_pass(patch.incident[11])
+    surface = growth._movable(geometry, mesh, patch.incident)[11][1]
+    assert patch.shapes_pass(patch.incident[11]) and patch.hold_sides(11, surface) and patch.sides_kept(11, surface)
     patch.place(11, (0.5, 2.5, 0.))
-    assert not patch.shapes_pass(patch.incident[11])
+    assert not patch.shapes_pass(patch.incident[11]) and not patch.sides_kept(11, surface)
+
+
+def sector():
+    """A third of a short tube: the free point P sits just above the lower rim."""
+    from anygeometry.curves import EllipticArc
+    from anygeometry.surfaces import Cylinder
+    geometry = GeometryModel()
+    turn = 2 * np.pi / 3
+    surface = Cylinder((0., 0., 0.), (0., 0., 1.), (1., 0., 0.), 1., .2, 0., turn)
+    a, b, c, d = corners = [geometry.add_point(*surface.evaluate(u, v)) for u, v in ((0, 0), (1, 0), (1, 1), (0, 1))]
+    arc = lambda p, q, z: geometry.add_curve(p, q, EllipticArc((0., 0., z), (1., 0., 0.), (0., 1., 0.), 0., turn))
+    loop = (arc(a, b, 0.), geometry.add_line(b, c), arc(d, c, .2), geometry.add_line(a, d))
+    face = geometry.add_face(loop, corners=(0, 1, 2, 3), surface=surface)
+    p, q = 11, 12
+    mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear",
+                nodes={**{v: np.array(geometry.vertex_position(v)) for v in corners},
+                       p: surface.evaluate(.25, .01), q: surface.evaluate(.25, 1.)},
+                quads={20: (a, p, q, d), 21: (p, b, c, q)}, tris={22: (a, b, p)},
+                node_of_vertex={v: v for v in corners}, elements_of_face={face: [20, 21, 22]},
+                nodes_of_edge={loop[0]: [a, b], loop[1]: [b, c], loop[2]: [d, q, c], loop[3]: [a, d]})
+    return geometry, mesh, p, surface
+
+
+def test_a_point_never_leaves_a_curved_face_either():
+    geometry, mesh, p, surface = sector()
+    options = StructuredMeshingOptions(max_element_growth=3.07, quality_policy=dict(
+        minimum_scaled_jacobian=.001, maximum_aspect_ratio=100., minimum_angle=.5, maximum_angle=179.5,
+        maximum_warpage=1.))
+    quality = _structured_quality_report(mesh, options)
+    assert growth.growth_only(mesh, quality)
+    patch = growth._Patch(mesh, options)
+    movable = growth._movable(geometry, mesh, patch.incident)
+    assert list(movable) == [p]
+    for pair in quality["growth_violation_pairs"]:
+        growth._relax(patch, movable, tuple(pair[:2]))
+    assert 0. < surface.local_uv(patch.nodes[p])[1] < 1.
+    result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
+    assert result is None or 0. < surface.local_uv(result.nodes[p])[1] < 1.
+
+
+def test_the_geometry_decides_whether_a_moved_point_is_on_the_face(monkeypatch):
+    geometry, mesh, p, surface = sector()
+    face = next(iter(geometry.faces))
+    assert growth._inside(geometry, face, surface.evaluate(.4, .5))
+    assert not growth._inside(geometry, face, surface.evaluate(.4, -.05))
+    geometry, mesh, _face = uneven()
+    monkeypatch.setattr(growth, "_inside", lambda *args: False)
+    assert repair(geometry, mesh)[0] is None
+
+
+def test_the_seam_of_a_full_tube_is_no_edge():
+    geometry = cylinder(1.0, 4.0)
+    surface = next(iter(geometry.faces.values())).surface
+    turn = 2 * np.pi / abs(surface.sweep_angle)
+    mesh = Mesh(order="linear", quads={1: (1, 2, 3, 4)},
+                nodes={n: surface.evaluate(u * turn, v) for n, u, v in ((1, .98, .1), (2, .02, .1), (3, .02, .2), (4, .98, .2))})
+    patch = growth._Patch(mesh, OPTIONS)
+    assert patch.hold_sides(1, surface) and patch.sides_kept(1, surface)
 
 
 def test_cancellation_is_seen_between_pairs():
@@ -185,6 +244,26 @@ def test_a_point_never_leaves_the_plate_however_loose_the_shape_limits():
     assert patch.nodes[p][1] > 0.
     result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
     assert result is None or result.nodes[p][1] > 0.
+
+
+def test_pairs_the_report_accepts_do_not_crowd_out_the_repair():
+    """Ratios within the report's own rounding margin are no pairs to repair."""
+    geometry, mesh, face = uneven()
+    corners = geometry.add_points(((10., 0., 0.), (500., 0., 0.), (500., 1., 0.), (10., 1., 0.)))
+    strip = geometry.add_plate(corners)
+    xs = 10. + np.concatenate(([0.], np.cumsum([1., 2.] * 131)))
+    mesh.quads = {**{500 + e: body for e, body in mesh.quads.items()}}
+    mesh.elements_of_face[face] = list(mesh.quads)
+    for i, x in enumerate(xs):
+        mesh.nodes[1000 + i], mesh.nodes[2000 + i] = np.array([x, 0., 0.]), np.array([x, 1., 0.])
+    added = {1 + i: (1000 + i, 1001 + i, 2001 + i, 2000 + i) for i in range(len(xs) - 1)}
+    mesh.quads = {**added, **mesh.quads}
+    mesh.elements_of_face[strip] = list(added)
+    mesh.nodes_of_edge[max(geometry.edges)] = [n for n in mesh.nodes if n >= 1000]
+    options = StructuredMeshingOptions(max_element_growth=float(np.nextafter(1.5, 0.)) / 1.01)
+    quality = _structured_quality_report(mesh, options)
+    assert growth.growth_only(mesh, quality) and quality["growth_violation_count"] < 10
+    assert growth.repair_growth_by_moving_points(geometry, mesh, quality, options)[0] is not None
 
 
 def test_the_work_of_a_round_is_bounded_by_the_reported_pairs(monkeypatch):
@@ -397,3 +476,34 @@ def test_the_repaired_mesh_keeps_the_seeding_of_other_faces():
     edges = [use.edge for use in geometry.faces[square].loop]
     assert seeding.classes[edges[0]] == seeding.classes[edges[2]] != seeding.classes[edges[1]]
     assert seeding.size_field is not None and seeding.sweeps > 0
+
+
+def test_the_repair_keeps_the_fallback_limits_given_at_entry():
+    fallback = {"max_element_growth": 1.35}
+    entry = StructuredMeshingOptions.create(dict(fallback))
+    reached = []
+
+    def loosen(phase):
+        if phase == "automatic meshing: uneven neighbour repair":
+            reached.append(phase)
+            fallback["max_element_growth"] = 1.4
+
+    try:
+        result = generate_automatic_mesh_result(
+            big_ell(), target_size=.85, strategy="AUTO", quality_options={"max_element_growth": 1.4},
+            structured_options={"quality_policy": {"maximum_aspect_ratio": 1.01}}, fallback_structured_options=fallback,
+            structural_preparation={"declare_missing_owners": True}, cancellation_check=loosen)
+    except MeshError:
+        pass
+    else:
+        assert _structured_quality_report(result.result.mesh, entry)["accepted"]
+    assert reached
+
+
+def test_an_unreadable_request_is_only_not_repaired():
+    cycle = []
+    cycle.append(cycle)
+    assert not recovery._readable_again({"structured_options": cycle}, None)
+    assert not recovery._readable_again({"beam_edges": iter(())}, None)
+    assert not recovery._readable_again({}, iter(()))
+    assert recovery._readable_again({"beam_edges": (1, 2), "cancellation_check": print}, {"max_element_growth": 1.4})

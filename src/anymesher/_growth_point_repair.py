@@ -11,16 +11,19 @@ The search is deterministic: fixed directions and steps, ties by node number.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from copy import copy
 from math import cos, dist, fsum, pi, sin
 from typing import Any
 
 import numpy as np
 
+from anygeometry.errors import GeometryError
 from anygeometry.model import GeometryModel
 from anygeometry.surfaces import Cylinder, Plane
 
 from .errors import MeshError
 from .mesh import Mesh
+from .triangulation import orient2d
 
 # Beyond this many pairs the mesh is not "nearly acceptable"; no round looks at more.
 MAXIMUM_PAIRS = 256
@@ -48,7 +51,7 @@ def best_stage(candidates) -> str | None:
 
 
 def _movable(geometry: GeometryModel, mesh: Mesh, incident) -> dict[int, Any]:
-    """The surface each free point may be moved along."""
+    """The face and surface each free point may be moved along."""
 
     fixed = {int(node) for node in mesh.node_of_vertex.values()}
     for table in (mesh.nodes_of_edge, mesh.offset_nodes_of_edge, mesh.nodes_of_member, mesh.beams):
@@ -72,9 +75,9 @@ def _movable(geometry: GeometryModel, mesh: Mesh, incident) -> dict[int, Any]:
     for node, faces in owners.items():
         if node in fixed or len(faces) != 1 or node not in incident:
             continue
-        surface = surfaces.get(next(iter(faces)))
-        if surface is not None:
-            movable[node] = surface
+        face_id = next(iter(faces))
+        if face_id in surfaces:
+            movable[node] = face_id, surfaces[face_id]
     return movable
 
 
@@ -108,39 +111,48 @@ class _Patch:
                 self.neighbours.setdefault(pair[1], []).append(pair[0])
         self.nodes = {node: tuple(map(float, point)) for node, point in mesh.nodes.items()}
         self.size = {element: self.measure(element) for element in self.corners}
-        self.facing: dict[int, tuple[float, ...]] = {}
+        self.facing: dict[int, int] = {}
 
     def measure(self, element: int) -> float:
         points = [self.nodes[node] for node in self.corners[element]]
         return fsum(map(dist, points, points[1:] + points[:1])) / len(points)
 
-    def turns(self, element: int) -> list[tuple[float, float, float]]:
-        """The normal at every corner, as long as twice the corner triangle's area."""
+    def turns(self, element: int, node: int, surface) -> list[int]:
+        """The turn at every corner in the surface's own coordinates: 1, -1, or 0 for straight or unknown."""
 
-        body, made = self.corners[element], []
-        for a, b, c in zip(body[-1:] + body[:-1], body, body[1:] + body[:1]):
-            p, q, r = self.nodes[a], self.nodes[b], self.nodes[c]
-            u, v = [q[i] - p[i] for i in range(3)], [r[i] - q[i] for i in range(3)]
-            made.append((u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]))
-        return made
+        base_u, base_v = surface.local_uv(self.nodes[node])
+        flat = []
+        for corner in self.corners[element]:
+            u, v = surface.local_uv(self.nodes[corner])
+            u, v = u - base_u, v - base_v
+            if type(surface) is Cylinder:
+                turn = u * surface.sweep_angle  # the short way round, across the seam as well
+                turn -= 2.0 * pi * round(turn / (2.0 * pi))
+                if not abs(turn) < 0.5 * pi:
+                    return [0]
+                u = turn / surface.sweep_angle
+            flat.append((u, v))
+        signs = (orient2d(a, b, c) for a, b, c in zip(flat[-1:] + flat[:-1], flat, flat[1:] + flat[:1]))
+        return [(sign > 0.0) - (sign < 0.0) for sign in signs]
 
-    def hold_sides(self, elements) -> None:
-        """Remember which way these cells face before any point is moved."""
+    def hold_sides(self, node: int, surface) -> bool:
+        """Remember how the cells around a free point turn; a point beside an unclear cell stays."""
 
-        for element in elements:
+        for element in self.incident[node]:
             if element not in self.facing:
-                self.facing[element] = tuple(fsum(axis) for axis in zip(*self.turns(element)))
+                turns = set(self.turns(element, node, surface))
+                self.facing[element] = turns.pop() if len(turns) == 1 else 0
+        return all(self.facing[element] for element in self.incident[node])
 
-    def sides_kept(self, elements) -> bool:
-        """Whether every corner still turns the way its cell faced at the start.
+    def sides_kept(self, node: int, surface) -> bool:
+        """Whether every corner around a moved point still turns as its cell did at the start.
 
-        The outline of the cells around a moved point is fixed. As long as none of
-        them turns over, they cover that outline once, so the point cannot leave
-        the material or pass a neighbour.
+        The outline of these cells is fixed. While none of them turns over on the
+        surface they cover that outline once, so the point stays between its neighbours.
         """
 
-        return all(fsum(a * b for a, b in zip(turn, self.facing[element])) > 0.0
-                   for element in elements for turn in self.turns(element))
+        return all(set(self.turns(element, node, surface)) == {self.facing[element]}
+                   for element in self.incident[node])
 
     def excess(self, elements) -> float:
         """How far the pairs touching these elements are above the limit, in sum."""
@@ -194,10 +206,9 @@ def _relax(patch: _Patch, movable, pair) -> int:
     around = {node for element in pair for node in patch.corners[element]}
     ring = {element for node in around for element in patch.incident[node]}
     free = sorted(node for element in ring for node in patch.corners[element] if node in movable)
-    free = list(dict.fromkeys(free))
+    free = [node for node in dict.fromkeys(free) if patch.hold_sides(node, movable[node][1])]
     if not free:
         return 0
-    patch.hold_sides({element for node in free for element in patch.incident[node]})
     length = 0.5 * (patch.size[pair[0]] + patch.size[pair[1]])
     kept = 0
     for step in _STEPS:
@@ -209,7 +220,7 @@ def _relax(patch: _Patch, movable, pair) -> int:
                 if not before:
                     continue
                 for index, (a, b) in enumerate(_DIRECTIONS):
-                    point = tuple(map(float, _moved(movable[node], old, a * step * length, b * step * length)))
+                    point = tuple(map(float, _moved(movable[node][1], old, a * step * length, b * step * length)))
                     patch.place(node, point)
                     gain = before - patch.excess(cells)
                     if gain > 1.0e-9:
@@ -218,7 +229,7 @@ def _relax(patch: _Patch, movable, pair) -> int:
             for _gain, node, _index, point in sorted(trials):
                 old = patch.nodes[node]
                 patch.place(node, point)
-                if patch.sides_kept(patch.incident[node]) and patch.shapes_pass(patch.incident[node]):
+                if patch.sides_kept(node, movable[node][1]) and patch.shapes_pass(patch.incident[node]):
                     kept += 1
                     break
                 patch.place(node, old)
@@ -227,13 +238,30 @@ def _relax(patch: _Patch, movable, pair) -> int:
     return kept
 
 
+def _inside(geometry: GeometryModel, face_id: int, point) -> bool:
+    """Whether the geometry finds a point of a curved face on the trimmed face itself.
+
+    On a plane the turns around the point are exact and hold it inside the mesh's own
+    outline, as for every other point. ``project_to_face`` cannot be asked there: it
+    clips a Plane to its unit patch, which need not cover the plate.
+    """
+
+    if type(geometry.faces[face_id].surface) is Plane:
+        return True
+    try:
+        _closest, _uv, distance = geometry.project_to_face(face_id, point)
+    except GeometryError:
+        return False
+    return bool(distance <= geometry.tolerance.length)
+
+
 def repair_growth_by_moving_points(
     geometry: GeometryModel, mesh: Mesh, quality: Mapping[str, Any], options: Any,
     *, cancellation_check: Callable[[str], None] | None = None,
 ) -> tuple[Mesh | None, Mapping[str, Any], dict[str, Any]]:
     """Return an accepted copy with a few points moved, or ``None``."""
 
-    from .hybrid import (_check_cancellation, _declared_junction_core_edges, _neutral_shell_core,
+    from .hybrid import (_check_cancellation, _declared_junction_core_edges, _element_growth, _neutral_shell_core,
                          _preserve_stage_cancellation, _structured_quality_report)
     from .quality_v2 import assert_valid_mesh
     from .serialize import mesh_from_dict, mesh_to_dict
@@ -247,12 +275,12 @@ def repair_growth_by_moving_points(
         return None, quality, record
     patch = _Patch(mesh, options)
     movable = _movable(geometry, mesh, patch.incident)
+    current = copy(mesh)
     for _round in range(MAXIMUM_ROUNDS):
-        # The pairs the report refuses; each is then brought below the plain limit.
-        pairs = sorted(
-            (a, b) for a, others in patch.neighbours.items() for b in set(others)
-            if a < b and max(patch.size[a], patch.size[b]) > quality["effective_growth_limit"] * min(
-                patch.size[a], patch.size[b]))[:MAXIMUM_PAIRS]
+        # The report's own pairs; each is then brought below the plain limit.
+        current.nodes = {node: np.array(point, dtype=float) for node, point in patch.nodes.items()}
+        pairs = [tuple(pair[:2]) for pair in _element_growth(
+            current, limit=quality["effective_growth_limit"])[1]][:MAXIMUM_PAIRS]
         kept = 0
         for pair in pairs:
             _check_cancellation(cancellation_check, "uneven neighbour repair")
@@ -262,6 +290,10 @@ def repair_growth_by_moving_points(
     moved = [node for node in sorted(movable) if patch.nodes[node] != tuple(map(float, mesh.nodes[node]))]
     if not moved:
         return None, quality, record
+    for node in moved:
+        _check_cancellation(cancellation_check, "uneven neighbour repair")
+        if not _inside(geometry, movable[node][0], patch.nodes[node]):
+            return None, quality, record
     candidate = mesh_from_dict(mesh_to_dict(mesh))
     candidate.hybrid_diagnostics = dict(mesh.hybrid_diagnostics)
     candidate.seeding = mesh.seeding  # divisions and classes: no edge point is moved

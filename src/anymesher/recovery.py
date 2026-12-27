@@ -189,6 +189,16 @@ def _exact_request_value(value: Any) -> bool:
                     NativeMeshingOptions, StructuralPreparationOptions, Refinement, StructuredMeshingOptions)
 
 
+def _readable_again(first: Mapping[str, Any], fallback_structured_options: Any) -> bool:
+    """Whether every value of the request can be read once more, unchanged."""
+
+    try:
+        return _exact_request_value(fallback_structured_options) and all(
+            _exact_request_value(value) for name, value in first.items() if name != "cancellation_check")
+    except Exception:  # an invalid control is the mesher's to refuse, where it always did
+        return False
+
+
 def _seeding_fallback_applies(first: Mapping[str, Any]) -> bool:
     """Whether Automatic may hand this request to quad_first without losing part of it."""
 
@@ -664,8 +674,9 @@ def generate_automatic_mesh_result(
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
     # A value the first attempt could use up must not be read once more.
-    repeatable = not (policy.strict_method or by_face) and all(
-        _exact_request_value(value) for name, value in first.items() if name != "cancellation_check")
+    repeatable = not (policy.strict_method or by_face) and _readable_again(first, fallback_structured_options)
+    entry_fallback = _entry_quality({"structured_options": fallback_structured_options})["structured_options"] if (
+        repeatable) else None
 
     def repair_uneven_neighbours() -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the
@@ -744,10 +755,10 @@ def generate_automatic_mesh_result(
             stage = getattr(error, "_growth_repair", None)
             if stage is not None and growth_repair is None and repeatable:
                 growth_repair = method, dict(recipe, _growth_repair=stage)
+                # The caller's mappings may have changed since the request was made.
                 for name, value in entry_quality.items():
-                    # The caller's mapping may have changed since the request was made.
-                    if value is not None and recipe.get(name) is first.get(name):
-                        growth_repair[1][name] = value
+                    if recipe.get(name) is not None:
+                        growth_repair[1][name] = value if recipe[name] is first.get(name) else entry_fallback
             if policy.strict_method or (
                 not isinstance(error, _RECOVERABLE) and not mapped_rejection
             ):
