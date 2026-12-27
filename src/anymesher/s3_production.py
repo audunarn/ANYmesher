@@ -41,6 +41,7 @@ from .s3_quality import (
 from .s3_repair import (
     DEFAULT_S3_REPAIR_POLICY,
     S3_REPAIR_CONTRACT_ID,
+    S3RepairError,
     S3RepairPolicy,
     repair_s3_admission,
 )
@@ -883,6 +884,10 @@ def prepare_qualified_s3_mesh(
     elif not _owner_inputs_intact(geometry, mesh, revision, snapshot):
         # The original pass 1 can no longer be replayed faithfully.
         raise S3OwnerAuthorityError(_INPUTS_CHANGED)
+    if isinstance(failure, S3RepairError):
+        # Owner decision 2026-12-27: an exhausted triangle repair is refused at
+        # once.  Checking every plate element could only name another refusal.
+        _reraise_unchanged(failure)
     # The original full pass 1 over every shell of the input mesh decides,
     # exactly as before repair: its refusal wins.
     _shell_owner_authority(geometry, mesh, _certified_uv=certified_uv)

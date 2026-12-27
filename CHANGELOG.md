@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Automatic has a last step for a mesh that is refused only because a few neighbouring elements differ too much in size.
+  When every method has been refused, it makes the best mostly four-sided candidate again and moves a few free points
+  beside those pairs along their own plane or cylinder. All limits are unchanged, and points on edges, joints, members
+  and mapped grids stay put. **Some models that were refused now get a mesh**, for instance pipes through plates; a model
+  that got one keeps it. The mesh carries a `growth_point_repair` record.
+- A failed triangle repair (`S3RepairError`) is refused at once, without evaluating the surface directions of all plate
+  elements first. **A mesh with a second fault, in the owner of a plate element, now reports the triangle refusal.**
+  Automatic then goes on to its next method, as after any other triangle refusal.
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
   without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
   requests with a metric provider or a registered triangulator, keep their path and results.

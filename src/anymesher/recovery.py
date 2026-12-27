@@ -662,6 +662,27 @@ def generate_automatic_mesh_result(
         attempts.append({"method": "native", "status": "rejected", "error_type": "NativeSurfaceUnsupported",
                          "reason": str(first_recoverable), "problem_element_ids": []})
         recipes = recipes[1:]
+    growth_repair: tuple[str, Mapping[str, Any]] | None = None
+
+    def repair_uneven_neighbours() -> AutomaticMeshResult | None:
+        # Every method is refused. Make the best candidate refused only for the
+        # size of neighbouring elements once more, with a few points moved. It
+        # passes the same gates as any other mesh, or the refusal stands.
+        if growth_repair is None or curvilinear_recovery_selection is not None:
+            return None
+        method, recipe = growth_repair
+        check_budget("automatic meshing: uneven neighbour repair")
+        try:
+            result = generate_hybrid_mesh_result(clone_prepared_geometry(geometry), **recipe)
+            check_budget("automatic meshing candidate complete", invoke_callback=False)
+        except MeshError as error:
+            if error is callback_error or isinstance(error, (MeshRecoveryIncomplete, _StageCancelled)):
+                raise
+            check_budget("uneven neighbour repair refused", invoke_callback=False)
+            return None
+        return ready(result, method, leading + attempts + [
+            {"method": method, "status": "selected", "repair": "growth_points"}])
+
     pending = list(recipes)
     while pending:
         method, recipe = pending.pop(0)
@@ -717,9 +738,16 @@ def generate_automatic_mesh_result(
                 method == "mapped"
                 and str(error).startswith("explicit mapped strategy")
             )
+            stage = getattr(error, "_growth_repair", None)
+            if stage is not None and growth_repair is None and not (policy.strict_method or by_face):
+                growth_repair = method, dict(recipe, _growth_repair=stage)
             if policy.strict_method or (
                 not isinstance(error, _RECOVERABLE) and not mapped_rejection
             ):
+                if not pending and getattr(error, "_requested_quality_rejection", False):
+                    repaired = repair_uneven_neighbours()
+                    if repaired is not None:
+                        return repaired
                 raise
             if first_recoverable is None:
                 first_recoverable = error
@@ -772,6 +800,9 @@ def generate_automatic_mesh_result(
         _record_curvilinear_recovery(result, curvilinear_recovery_selection, method, recipe)
         return selected
 
+    repaired = repair_uneven_neighbours()
+    if repaired is not None:
+        return repaired
     if policy.allow_inspection and (
         admission_error is not None or inspection_reason is not None
     ):

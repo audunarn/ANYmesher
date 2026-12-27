@@ -2,7 +2,7 @@
 
 Pass 1 evaluates only the triangles' owner normals (the only ones repair
 uses).  Quads are covered by pass 2 when they reach it unchanged; otherwise,
-and on any failure, the original full pass 1 is replayed so that refusals keep
+and on any failure but an exhausted triangle repair, the original full pass 1 is replayed so that refusals keep
 the original type, message and element.  Only the refusal timing changes.
 """
 import numpy as np
@@ -105,12 +105,33 @@ def _failing_repair(*args, **kwargs):
 
 
 @pytest.mark.parametrize('fault', ['missing', 'quad_coordinates'])
-def test_quad_refusal_wins_over_a_later_repair_failure(monkeypatch, fault):
+def test_an_exhausted_repair_is_refused_before_any_quad_is_checked(monkeypatch, fault):
+    """Owner decision 2026-12-27: with two faults the triangle refusal is reported, at once."""
     geometry, mesh, _, _ = mixed(quad_owner=fault != 'missing')
     if fault == 'quad_coordinates':
         mesh.nodes[1] = np.array([np.nan, 0., 0.])
+    assert _original_pass_one_error(geometry, mesh) is not None
+    calls = _count_owner_normals(monkeypatch)
+    failure = S3RepairError('repair exhausted', attempts=())
+
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(production, 'repair_s3_admission', failing)
+    with pytest.raises(S3RepairError) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert made.value is failure and made.value.__context__ is None
+    assert QUAD not in calls
+
+
+def test_another_failure_after_the_repair_still_replays_the_full_pass(monkeypatch):
+    geometry, mesh, _, _ = mixed(quad_owner=False)
     expected = _original_pass_one_error(geometry, mesh)
-    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+
+    def failing(*args, **kwargs):
+        raise ValueError('not a repair refusal')
+
+    monkeypatch.setattr(production, 'repair_s3_admission', failing)
     with pytest.raises(Exception) as made:
         production.prepare_qualified_s3_mesh(mesh, geometry)
     _same_refusal(made.value, expected)
