@@ -190,11 +190,12 @@ def test_the_geometry_decides_whether_a_moved_point_is_on_the_face(monkeypatch):
     assert repair(geometry, mesh)[0] is None
 
 
-def bowed():
+def bowed(curve=None):
     """A plate whose lower edge bows up into it: the free point P sits just above the top of the bow."""
     geometry = GeometryModel()
     a, b, c, d = corners = geometry.add_points(((0., 0., 0.), (2., 0., 0.), (2., .7, 0.), (0., .7, 0.)))
-    loop = (geometry.add_arc(a, geometry.add_point(1., .14, 0.), b), geometry.add_line(b, c),
+    bow = geometry.add_arc(a, geometry.add_point(1., .14, 0.), b) if curve is None else geometry.add_curve(a, b, curve)
+    loop = (bow, geometry.add_line(b, c),
             geometry.add_line(c, d), geometry.add_line(d, a))
     face = geometry.add_face(loop, corners=(0, 1, 2, 3), surface=PlaneSurface((0., 0., 0.), (2., 0., 0.), (0., .7, 0.)))
     p, q = 11, 12
@@ -216,6 +217,38 @@ def test_a_point_never_slips_between_the_mesh_and_a_curved_edge():
     point = (mesh if result is None else result).nodes[p]
     middle = .14 - (1. + .14 ** 2) / .28  # the centre of the bow
     assert np.hypot(point[0] - 1., point[1] - middle) > .14 - middle
+
+
+def test_no_point_moves_on_a_face_with_an_edge_that_samples_can_miss():
+    """A notch in a free-form edge, narrower than the samples; a point went .066 below its top."""
+    from anygeometry.nurbs import NurbsCurve
+    notch = NurbsCurve(1, (0., 0., .508, .512, .516, 1., 1.),
+                       ((0., 0., 0.), (.99, 0., 0.), (1., .14, 0.), (1.01, 0., 0.), (2., 0., 0.)))
+    geometry, mesh, _face, _p = bowed(notch)
+    options = StructuredMeshingOptions(max_element_growth=1.6, quality_policy=LOOSE)
+    quality = _structured_quality_report(mesh, options)
+    assert growth.growth_only(mesh, quality)
+    result, _quality, record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
+    assert result is None and record["moved_node_ids"] == []
+
+
+def test_only_curves_that_follow_their_samples_are_judged():
+    """The bend between two samples is under half the distance between them, up to the flattest ellipse allowed."""
+    from anygeometry.curves import EllipticArc
+    for flat in (1., .3, .1, .06, .05, .01):
+        curve = EllipticArc((0., 0., 0.), (1., .2, 0.), (0., flat, 0.))
+        allowed = growth._follows(curve, 32)
+        t = np.linspace(0., 1., 32 * 64 + 1)
+        fine = curve.evaluate(t)
+        worst = 0.
+        for k in range(32):
+            piece = fine[64 * k:64 * (k + 1) + 1]
+            along = piece[-1] - piece[0]
+            away = np.cross(piece - piece[0], along) / np.linalg.norm(along)
+            worst = max(worst, np.max(np.linalg.norm(away, axis=1)) / np.linalg.norm(along))
+        assert allowed is (flat >= .06)
+        assert not allowed or worst < .5
+    assert not growth._follows(object(), 32)
 
 
 def test_the_true_edges_of_a_plate_decide_what_is_on_it():

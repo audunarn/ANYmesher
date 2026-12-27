@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from anygeometry.curves import Straight
+from anygeometry.curves import Arc, EllipticArc, Straight
 from anygeometry.model import GeometryModel
 from anygeometry.surfaces import Cylinder, Plane
 
@@ -93,21 +93,41 @@ def _moved(surface, point, first: float, second: float):
     return surface.evaluate(u + first / lengths[0], v + second / lengths[1])
 
 
+def _follows(curve, pieces: int) -> bool:
+    """Whether a curve provably stays closer to its even pieces than half a piece is long.
+
+    So for a circle, whose pieces span less than a quarter radian, and for an ellipse not
+    much flatter than one: the bend over an angle d is at most a*d*d/8, a piece at least
+    nearly b*d. Nothing of the kind holds for a free-form or intersection curve.
+    """
+
+    if type(curve) is Arc:
+        return True
+    if type(curve) is not EllipticArc:
+        return False
+    largest, smallest = np.linalg.svd(np.array((curve.u_vector, curve.v_vector)), compute_uv=False)
+    return bool(abs(curve.sweep_angle) / pieces * largest <= 3.5 * smallest)
+
+
 class _Outline:
     """The true edges of a face, sampled much closer than the mesh.
 
     The straight sides of the mesh cut a curved edge short. A point between such a side
     and the curve is inside the mesh's outline and yet off the face. ``project_to_face``
     does not tell: it samples a curved edge coarsely and clips a Plane to its unit patch.
+    Only straight, circular and elliptic edges can be judged; no point of another face is moved.
     """
 
     def __init__(self, geometry: GeometryModel, mesh: Mesh, face_id: int):
         face = geometry.faces[face_id]
         self.surface, starts, ends, curved = face.surface, [], [], []
         for item in (item for loop in (face.loop, *face.holes) for item in loop):
-            straight = type(geometry.edges[item.edge].curve) is Straight
-            sides = max(1, len(mesh.nodes_of_edge.get(item.edge, ())) - 1)
-            points = geometry.sample_edge(item.edge, np.linspace(0.0, 1.0, 1 + (1 if straight else sides * _SAMPLES)))
+            curve = geometry.edges[item.edge].curve
+            straight = type(curve) is Straight
+            pieces = 1 if straight else _SAMPLES * max(1, len(mesh.nodes_of_edge.get(item.edge, ())) - 1)
+            if not straight and not _follows(curve, pieces):
+                raise ValueError("an edge curve that samples cannot stand for")
+            points = geometry.sample_edge(item.edge, np.linspace(0.0, 1.0, pieces + 1))
             starts.append(points[:-1])
             ends.append(points[1:])
             curved.append(np.full(len(points) - 1, not straight))
@@ -295,7 +315,7 @@ def _inside(geometry: GeometryModel, mesh: Mesh, face_id: int, point, outlines: 
     if face_id not in outlines:
         try:
             outlines[face_id] = _Outline(geometry, mesh, face_id)
-        except Exception:  # edges that cannot be sampled: no point of this face is moved
+        except Exception:  # edges that cannot be judged: no point of this face is moved
             outlines[face_id] = None
     outline = outlines[face_id]
     return outline is not None and outline.holds(np.asarray(point, dtype=float))
