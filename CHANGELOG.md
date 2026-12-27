@@ -6,9 +6,10 @@
   element, which took from seconds to many minutes on cut pipes. A plate element whose surface direction cannot be
   evaluated is then no longer reported instead. The full check still runs and decides as before where a plate element has
   a missing or conflicting owner or too few or missing nodes; where a number in the mesh or the geometry is not finite or,
-  unless zero, not between 1e-50 and 1e50; where NumPy or the warning settings let a calculation stop with an error; for
-  several owners under an angular tolerance of one; where the caller has replaced a function of the geometry; and where the
-  kind of refusal decides what Automatic tries next (refined panels) or offers for inspection (quad-first).
+  unless zero, not between 1e-50 and 1e50; where NumPy or the warning settings let a calculation stop with an error, or
+  NumPy is set to report underflow; for several owners under an angular tolerance of one; where the caller has replaced a
+  function of ANYgeometry or NumPy; and where the kind of refusal decides what Automatic tries next (refined panels) or
+  offers for inspection (quad-first).
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
   without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
   requests with a metric provider or a registered triangulator, keep their path and results.

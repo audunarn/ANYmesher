@@ -21,8 +21,6 @@ from enum import Enum, EnumType
 from itertools import compress
 from math import tau
 import sys
-from types import (BuiltinFunctionType, ClassMethodDescriptorType, FunctionType, MethodDescriptorType,
-                   WrapperDescriptorType)
 import warnings
 from uuid import UUID
 from numbers import Integral
@@ -33,6 +31,7 @@ import numpy as np
 from anygeometry.errors import GeometryError
 from anygeometry.model import GeometryModel
 
+from ._library_functions import functions_replaced
 from .errors import MeshError
 from .mapped import oriented_shell_normal_contributions
 from .mesh import Mesh
@@ -963,51 +962,15 @@ def _numerical_trouble_can_stop() -> bool:
     return any(entry[0] == "error" and issubclass(RuntimeWarning, entry[2]) for entry in filters)
 
 
-def _functions_of(kind) -> dict[str, Any]:
-    return {name: value for klass in reversed(kind.__mro__) for name, value in vars(klass).items()
-            if isinstance(value, FunctionType)}
-
-
-_GEOMETRY_FUNCTIONS = _functions_of(GeometryModel)  # as they are before anyone can replace one
-
-
-def _functions_replaced(geometry, faces, edges) -> bool:
-    """Whether a function of the model, or of a surface or curve in use, is no longer the library's own.
-
-    The caller's function can observe and stop an evaluation, so the evaluation
-    must take place.
-    """
-    made = _functions_of(GeometryModel)
-    if len(made) != len(_GEOMETRY_FUNCTIONS) or any(
-            made.get(name) is not value for name, value in _GEOMETRY_FUNCTIONS.items()):
-        return True
-    used = [geometry, *(face.surface for face in faces), *(face.parameterization for face in faces),
-            *(edge.curve for edge in edges)]
-    for kind in {type(value) for value in used}:
-        if kind is not GeometryModel and any(_is_foreign(value) for klass in kind.__mro__ for value in vars(klass).values()):
-            return True
-    return any(isinstance(getattr(type(value), name, None), FunctionType)
-               for value in used for name in getattr(value, "__dict__", ()))
-
-
-def _is_foreign(value) -> bool:
-    """Whether a class attribute is a function that is neither the library's nor one of a dataclass."""
-    if isinstance(value, FunctionType):
-        origin = str(value.__globals__.get("__name__")).partition(".")[0]
-        return origin not in _LIBRARY_ROOTS and origin not in ("dataclasses", "reprlib", "typing", "abc")
-    return callable(value) and not isinstance(value, (type, staticmethod, BuiltinFunctionType, WrapperDescriptorType,
-                                                      MethodDescriptorType, ClassMethodDescriptorType))
-
-
 def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
     A missing or conflicting owner, a shell without corners, a missing node or
     a number in the mesh or its geometry that is not finite or of no possible
-    size.  The original full pass then names it, as it always did.  It also runs where a numerical warning can
-    stop the calculation, which no caller may take for a refusal, and where
-    agreeing owners could conflict by an angular tolerance of one, and where the
-    caller has replaced a function that the evaluation can call.
+    size.  The original full pass then names it, as it always did.  It also runs
+    where a numerical warning can stop the calculation, which no caller may take
+    for a refusal, where agreeing owners could conflict by an angular tolerance
+    of one, and where the caller has replaced a function the evaluation can call.
     """
 
     if _numerical_trouble_can_stop():
@@ -1025,13 +988,15 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
         points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
         if min(map(len, corners)) < 3 or points.shape != (len(nodes), 3):
             return True
-        # Everything the evaluation reads: the shells' faces with their surfaces, the edges and all points.
+        # Everything the evaluation reads: the shells' faces with their surfaces, the edges, all points and the owners.
+        # A function that someone has set on one of these objects is not plain either.
         faces = [geometry.faces[face_id] for face_id in set(traced["face_by_element"].values())]
         edges = [geometry.edges[use.edge] for face in faces for loop in (face.loop, *face.holes) for use in loop]
-        if _functions_replaced(geometry, faces, edges):
+        if functions_replaced(geometry):
             return True
         numbers = [points.ravel()]
-        if not _library_plain([faces, edges, list(geometry.vertices.values())], skip=(geometry,), numbers=numbers):
+        if not _library_plain([faces, edges, list(geometry.vertices.values()), list(geometry.face_uses.values()),
+                               geometry.tolerance], skip=(geometry,), numbers=numbers):
             return True
     except Exception:  # the full pass says what is wrong
         return True
