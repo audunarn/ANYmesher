@@ -464,6 +464,15 @@ def test_automatic_publishes_the_repaired_mesh_with_every_admission(qualified):
         assert mesh.structural_preparation["qualified_s3"]["status"] in ("ADMITTED", "NOT_APPLICABLE_NO_TRIANGLES")
 
 
+@pytest.mark.parametrize("faces", [lambda: range(1, 2), lambda: iter([1])])
+def test_the_form_of_a_face_selection_does_not_matter(faces):
+    limits = {"max_element_growth": 1.4}
+    result = generate_automatic_mesh_result(
+        big_ell(), target_size=.85, structured_options=limits, quality_options=dict(limits), face_ids=faces(),
+        structural_preparation={"declare_missing_owners": True})
+    assert result.attempts[-1].get("repair") == "growth_points"
+
+
 def with_beam():
     geometry = big_ell()
     edge = geometry.add_line(*geometry.add_points(((10., 0., 0.), (11., 0., 0.))))

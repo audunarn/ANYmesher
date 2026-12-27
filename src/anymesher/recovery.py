@@ -555,7 +555,8 @@ def generate_automatic_mesh_result(
 
     entry_quality = _entry_quality(meshing_options)
     # The last repair reads the request once more, with the limits as given here.
-    repeatable = _readable_again(meshing_options, fallback_structured_options)
+    # (Face IDs are read into a tuple below, whatever they came in.)
+    repeatable = _readable_again({**meshing_options, "face_ids": None}, fallback_structured_options)
     entry_fallback = _entry_quality({"structured_options": fallback_structured_options})["structured_options"] if (
         repeatable) else None
     original_callback = meshing_options.get("cancellation_check")
@@ -677,7 +678,8 @@ def generate_automatic_mesh_result(
                          "reason": str(first_recoverable), "problem_element_ids": []})
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
-    repeatable = repeatable and not (policy.strict_method or by_face)
+    repeatable = (repeatable and not (policy.strict_method or by_face)
+                  and _readable_again({"face_ids": first.get("face_ids")}, None))
 
     def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the

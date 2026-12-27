@@ -884,9 +884,9 @@ def prepare_qualified_s3_mesh(
     elif not _owner_inputs_intact(geometry, mesh, revision, snapshot):
         # The original pass 1 can no longer be replayed faithfully.
         raise S3OwnerAuthorityError(_INPUTS_CHANGED)
-    if isinstance(failure, S3RepairError):
+    if isinstance(failure, S3RepairError) and not _owner_visibly_at_fault(geometry, mesh, pass_one):
         # Owner decision 2026-12-27: an exhausted triangle repair is refused at
-        # once.  Checking every plate element could only name another refusal.
+        # once.  Evaluating the normal of every shell could only name another refusal.
         _reraise_unchanged(failure)
     # The original full pass 1 over every shell of the input mesh decides,
     # exactly as before repair: its refusal wins.
@@ -897,6 +897,25 @@ def prepare_qualified_s3_mesh(
 
 
 _INPUTS_CHANGED = "qualified-S3 inputs changed during preparation (prepared geometry or caller mesh)"
+
+
+def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:
+    """Whether some shell has an owner refusal that shows without evaluating a normal.
+
+    A missing or conflicting owner, a missing node or a coordinate that is not
+    finite.  The original full pass then names it, as it always did.
+    """
+
+    uses = traced["face_use_ids"]
+    for face_id in set(traced["face_by_element"].values()):
+        if len({int(geometry.face_uses[use].orientation) for use in uses.get(face_id, ())}) != 1:
+            return True
+    try:
+        nodes = {node for element in mesh.shells for node in mesh.corners_of(element)}
+        points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
+    except Exception:  # the full pass says what is wrong
+        return True
+    return points.shape != (len(nodes), 3) or not bool(np.all(np.isfinite(points)))
 
 
 def _reraise_unchanged(error: BaseException) -> None:

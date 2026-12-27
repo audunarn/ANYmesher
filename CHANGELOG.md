@@ -7,9 +7,9 @@
   beside those pairs along their own plane or cylinder. All limits are unchanged, and points on edges, joints, members
   and mapped grids stay put. **Some models that were refused now get a mesh**, for instance pipes through plates; a model
   that got one keeps it. The mesh carries a `growth_point_repair` record.
-- A failed triangle repair (`S3RepairError`) is refused at once, without evaluating the surface directions of all plate
-  elements first. **A mesh with a second fault, in the owner of a plate element, now reports the triangle refusal.**
-  Automatic then goes on as after any other triangle refusal, so its inspection-only mesh can be the refused one itself.
+- A failed triangle repair (`S3RepairError`) is refused without first evaluating the surface direction of every plate
+  element, which took from seconds to over a minute on cut pipes. A plate element with a missing or conflicting owner or a faulty
+  coordinate is still reported first, as before; only a surface direction that cannot be evaluated no longer is.
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
   without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
   requests with a metric provider or a registered triangulator, keep their path and results.
