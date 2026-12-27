@@ -122,12 +122,15 @@ class _Outline:
         face = geometry.faces[face_id]
         self.surface, starts, ends, curved = face.surface, [], [], []
         for item in (item for loop in (face.loop, *face.holes) for item in loop):
-            curve = geometry.edges[item.edge].curve
+            edge = geometry.edges[item.edge]
+            curve = edge.curve
             straight = type(curve) is Straight
             pieces = 1 if straight else _SAMPLES * max(1, len(mesh.nodes_of_edge.get(item.edge, ())) - 1)
             if not straight and not _follows(curve, pieces):
                 raise ValueError("an edge curve that samples cannot stand for")
-            points = geometry.sample_edge(item.edge, np.linspace(0.0, 1.0, pieces + 1))
+            points = np.array(geometry.sample_edge(item.edge, np.linspace(0.0, 1.0, pieces + 1)))
+            # Edges meet in the vertex itself: a rounded end would leave a gap in the outline.
+            points[0], points[-1] = geometry.vertices[edge.start].position, geometry.vertices[edge.end].position
             starts.append(points[:-1])
             ends.append(points[1:])
             curved.append(np.full(len(points) - 1, not straight))
@@ -148,15 +151,17 @@ class _Outline:
         if not np.all(np.einsum("ij,ij->i", away, away) > square):
             return False
         # Straight up from the point (along the axis of a cylinder) an odd number of edges is crossed.
+        # The side a corner lies on is read from that corner alone, so pieces that share it agree.
         u, v = self.surface.local_uv(point)
-        (first, last), step = self.flat, 0.0
-        if type(self.surface) is Cylinder:
-            step = 2.0 * pi / abs(self.surface.sweep_angle)  # a full turn, in u
-        left, right = first[:, 0] - u, last[:, 0] - first[:, 0]
-        if step:  # the short way round, from the point and along every piece
-            left, right = left - step * np.round(left / step), right - step * np.round(right / step)
-        across = (left > 0.0) != (left + right > 0.0)
-        height = first[across, 1] - left[across] / right[across] * (last[across, 1] - first[across, 1])
+        (first, last), near = self.flat, np.inf
+        left, right = first[:, 0] - u, last[:, 0] - u
+        if type(self.surface) is Cylinder:  # the short way round from the point
+            turn = 2.0 * pi / abs(self.surface.sweep_angle)  # a full turn, in u
+            left, right = left - turn * np.round(left / turn), right - turn * np.round(right / turn)
+            near = 0.5 * turn  # a piece that seems longer passes behind the cylinder
+        across = ((left > 0.0) != (right > 0.0)) & (np.abs(right - left) < near)
+        left, right, first, last = left[across], right[across], first[across, 1], last[across, 1]
+        height = first - left / (right - left) * (last - first)
         return int(np.count_nonzero(height > v)) % 2 == 1
 
 

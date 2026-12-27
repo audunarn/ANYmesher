@@ -219,6 +219,48 @@ def test_a_point_never_slips_between_the_mesh_and_a_curved_edge():
     assert np.hypot(point[0] - 1., point[1] - middle) > .14 - middle
 
 
+def test_a_point_in_line_with_a_corner_is_not_lost_between_two_edges():
+    """The upper edge is split at Q, straight to the left and an arc to the right that ends one digit beside Q."""
+    geometry = GeometryModel()
+    a, b, c, q, d = corners = geometry.add_points(
+        ((0., 0., 0.), (2., 0., 0.), (2., .7, 0.), (1., .7, 0.), (0., .7, 0.)))
+    loop = (geometry.add_arc(a, geometry.add_point(1., .14, 0.), b), geometry.add_line(b, c),
+            geometry.add_arc(c, geometry.add_point(1.25, .705, 0.), q), geometry.add_line(q, d), geometry.add_line(d, a))
+    face = geometry.add_face(loop, corners=(0, 1, 2, 4), surface=PlaneSurface((0., 0., 0.), (2., 0., 0.), (0., .7, 0.)))
+    p = 101
+    mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear",
+                nodes={**{v: np.array(geometry.vertex_position(v)) for v in corners}, p: np.array((1., .16, 0.))},
+                quads={20: (a, p, q, d), 21: (p, b, c, q)}, tris={22: (a, b, p)},
+                node_of_vertex={v: v for v in corners}, elements_of_face={face: [20, 21, 22]},
+                nodes_of_edge={loop[0]: [a, b], loop[1]: [b, c], loop[2]: [c, q], loop[3]: [q, d], loop[4]: [d, a]})
+    outlines = {}
+    for y, on in ((.03, False), (.13, False), (.4, True), (.8, False)):
+        assert growth._inside(geometry, mesh, face, (1., y, 0.), outlines) is on, y
+    options = StructuredMeshingOptions(max_element_growth=1.6, quality_policy=LOOSE)
+    quality = _structured_quality_report(mesh, options)
+    assert growth.growth_only(mesh, quality)
+    result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
+    assert result is None or result.nodes[p][1] > .14
+
+
+def test_a_point_in_line_with_a_corner_of_a_pipe_rim_is_on_it():
+    from anygeometry.curves import EllipticArc
+    from anygeometry.surfaces import Cylinder
+    geometry = GeometryModel()
+    surface = Cylinder((0., 0., 0.), (0., 0., 1.), (1., 0., 0.), 1., 4., 0., .8)
+    a, b, c, m, d = [geometry.add_point(*surface.evaluate(x, y)) for x, y in ((0, 0), (1, 0), (1, 1), (.5, 1), (0, 1))]
+    arc = lambda p, q, z, start, sweep: geometry.add_curve(p, q, EllipticArc(
+        (0., 0., z), (1., 0., 0.), (0., 1., 0.), start, sweep))
+    loop = (arc(a, b, 0., 0., .8), geometry.add_line(b, c), arc(m, c, 4., .4, .4), arc(d, m, 4., 0., .4), geometry.add_line(a, d))
+    face = geometry.add_face(loop, corners=(0, 1, 2, 4), surface=surface)
+    outlines = {}
+    for angle in (.4, np.nextafter(.4, 0.), np.nextafter(.4, 1.), .3, .5):
+        point = lambda z: (np.cos(angle), np.sin(angle), z)
+        assert growth._inside(geometry, Mesh(), face, point(2.), outlines)
+        assert not growth._inside(geometry, Mesh(), face, point(4.5), outlines)
+        assert not growth._inside(geometry, Mesh(), face, point(-.5), outlines)
+
+
 def test_no_point_moves_on_a_face_with_an_edge_that_samples_can_miss():
     """A notch in a free-form edge, narrower than the samples; a point went .066 below its top."""
     from anygeometry.nurbs import NurbsCurve
@@ -267,7 +309,8 @@ def test_the_true_edges_of_a_plate_decide_what_is_on_it():
     hole = [geometry.add_arc(ring[0], over, ring[1]), geometry.add_arc(ring[1], under, ring[0])]
     loops = [tuple(SimpleNamespace(edge=edge) for edge in loop) for loop in (outer, hole)]
     plate = SimpleNamespace(loop=loops[0], holes=loops[1:], surface=PlaneSurface((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
-    geometry = SimpleNamespace(faces={1: plate}, edges=geometry.edges, sample_edge=geometry.sample_edge)
+    geometry = SimpleNamespace(faces={1: plate}, edges=geometry.edges, vertices=geometry.vertices,
+                               sample_edge=geometry.sample_edge)
     outlines = {}
     for x, y, on in ((3.5, 2., False), (3.5, 2.49, False), (3.5, 2.6, True), (5.9, 3.9, True), (.1, .1, True), (6.1, 2., False)):
         assert growth._inside(geometry, Mesh(), 1, (x, y, 0.), outlines) is on, (x, y)
