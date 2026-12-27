@@ -309,6 +309,51 @@ def test_geometry_of_no_possible_size_keeps_the_full_pass(monkeypatch, where, he
     assert (QUAD in calls) is full
 
 
+@pytest.mark.parametrize('level', ['model', 'model class', 'surface', 'surface class'])
+@pytest.mark.parametrize('stop', [KeyboardInterrupt, RuntimeError])
+def test_a_function_the_caller_replaced_still_sees_the_quad(monkeypatch, level, stop):
+    """It may observe and raise, with the same effect as before."""
+    geometry, mesh, quad_face, _ = mixed()
+    surface = geometry.faces[quad_face].surface
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+
+    original = type(geometry).face_normal, type(surface).evaluate
+
+    def replaced(*args, **kwargs):  # the plate of the triangle is evaluated in any case
+        if level.startswith('surface'):
+            if len(args) == 2 or args[0] is surface:
+                raise stop('seen')
+            return original[1](*args, **kwargs)
+        rest = args[1:] if level == 'model class' else args
+        if rest[0] == quad_face:
+            raise stop('seen')
+        return original[0](geometry, *rest, **kwargs)
+
+    if level == 'model':
+        monkeypatch.setitem(vars(geometry), 'face_normal', replaced)
+    elif level == 'model class':
+        monkeypatch.setattr(type(geometry), 'face_normal', replaced)
+    elif level == 'surface':
+        monkeypatch.setitem(vars(surface), 'evaluate', replaced)
+    else:
+        monkeypatch.setattr(type(surface), 'evaluate', replaced)
+    assert production._functions_replaced(geometry, [geometry.faces[quad_face]], [])
+    try:
+        production._shell_owner_authority(geometry, mesh)
+        expected = S3RepairError  # the full pass can answer without the replaced function
+    except BaseException as error:
+        expected = type(error)
+    assert level != 'model' or expected is stop
+    with pytest.raises(BaseException) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert type(made.value) is expected
+
+
+def test_the_functions_of_the_library_are_not_taken_for_replaced_ones():
+    geometry, _, _, _ = mixed()
+    assert not production._functions_replaced(geometry, list(geometry.faces.values()), list(geometry.edges.values()))
+
+
 def _undecided():
     raise ValueError('cannot tell')
 
