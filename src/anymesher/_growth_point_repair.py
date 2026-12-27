@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from anygeometry.errors import GeometryError
+from anygeometry.curves import Straight
 from anygeometry.model import GeometryModel
 from anygeometry.surfaces import Cylinder, Plane
 
@@ -31,6 +31,7 @@ MAXIMUM_ROUNDS = 6
 _STEPS = (0.16, 0.08, 0.04, 0.02)  # of the mean edge length at the pair
 _DIRECTIONS = tuple((cos(k * pi / 4.0), sin(k * pi / 4.0)) for k in range(8))
 _MOVES_PER_STEP = 4
+_SAMPLES = 32  # pieces of a curved edge per element side along it
 
 
 def growth_only(mesh: Any, quality: Mapping[str, Any]) -> bool:
@@ -90,6 +91,53 @@ def _moved(surface, point, first: float, second: float):
     else:
         lengths = surface.radius * surface.sweep_angle, surface.height
     return surface.evaluate(u + first / lengths[0], v + second / lengths[1])
+
+
+class _Outline:
+    """The true edges of a face, sampled much closer than the mesh.
+
+    The straight sides of the mesh cut a curved edge short. A point between such a side
+    and the curve is inside the mesh's outline and yet off the face. ``project_to_face``
+    does not tell: it samples a curved edge coarsely and clips a Plane to its unit patch.
+    """
+
+    def __init__(self, geometry: GeometryModel, mesh: Mesh, face_id: int):
+        face = geometry.faces[face_id]
+        self.surface, starts, ends, curved = face.surface, [], [], []
+        for item in (item for loop in (face.loop, *face.holes) for item in loop):
+            straight = type(geometry.edges[item.edge].curve) is Straight
+            sides = max(1, len(mesh.nodes_of_edge.get(item.edge, ())) - 1)
+            points = geometry.sample_edge(item.edge, np.linspace(0.0, 1.0, 1 + (1 if straight else sides * _SAMPLES)))
+            starts.append(points[:-1])
+            ends.append(points[1:])
+            curved.append(np.full(len(points) - 1, not straight))
+        start, end, bent = np.concatenate(starts), np.concatenate(ends), np.concatenate(curved)
+        self.bent = start[bent], end[bent]
+        self.flat = [np.asarray([self.surface.local_uv(point) for point in points]) for points in (start, end)]
+
+    def holds(self, point) -> bool:
+        """Whether a point is on the face, and farther from every short piece of curve than that is long."""
+
+        start, end = self.bent
+        if type(self.surface) is Plane and not len(start):
+            return True  # straight edges only: the sides of the cells decide exactly
+        along = end - start
+        square = np.einsum("ij,ij->i", along, along)
+        share = np.clip(np.einsum("ij,ij->i", point - start, along) / np.where(square > 0.0, square, 1.0), 0.0, 1.0)
+        away = point - start - share[:, None] * along
+        if not np.all(np.einsum("ij,ij->i", away, away) > square):
+            return False
+        # Straight up from the point (along the axis of a cylinder) an odd number of edges is crossed.
+        u, v = self.surface.local_uv(point)
+        (first, last), step = self.flat, 0.0
+        if type(self.surface) is Cylinder:
+            step = 2.0 * pi / abs(self.surface.sweep_angle)  # a full turn, in u
+        left, right = first[:, 0] - u, last[:, 0] - first[:, 0]
+        if step:  # the short way round, from the point and along every piece
+            left, right = left - step * np.round(left / step), right - step * np.round(right / step)
+        across = (left > 0.0) != (left + right > 0.0)
+        height = first[across, 1] - left[across] / right[across] * (last[across, 1] - first[across, 1])
+        return int(np.count_nonzero(height > v)) % 2 == 1
 
 
 class _Patch:
@@ -202,7 +250,7 @@ class _Patch:
             self.size[element] = self.measure(element)
 
 
-def _relax(patch: _Patch, movable, pair) -> int:
+def _relax(patch: _Patch, movable, pair, inside) -> int:
     """Lower the excess around one pair; return the number of moves kept."""
 
     around = {node for element in pair for node in patch.corners[element]}
@@ -231,7 +279,8 @@ def _relax(patch: _Patch, movable, pair) -> int:
             for _gain, node, _index, point in sorted(trials):
                 old = patch.nodes[node]
                 patch.place(node, point)
-                if patch.sides_kept(node, movable[node][1]) and patch.shapes_pass(patch.incident[node]):
+                if (patch.sides_kept(node, movable[node][1]) and patch.shapes_pass(patch.incident[node])
+                        and inside(node, point)):
                     kept += 1
                     break
                 patch.place(node, old)
@@ -240,21 +289,16 @@ def _relax(patch: _Patch, movable, pair) -> int:
     return kept
 
 
-def _inside(geometry: GeometryModel, face_id: int, point) -> bool:
-    """Whether the geometry finds a point of a curved face on the trimmed face itself.
+def _inside(geometry: GeometryModel, mesh: Mesh, face_id: int, point, outlines: dict[int, _Outline | None]) -> bool:
+    """Whether a moved point is on the trimmed face itself."""
 
-    On a plane the turns around the point are exact and hold it inside the mesh's own
-    outline, as for every other point. ``project_to_face`` cannot be asked there: it
-    clips a Plane to its unit patch, which need not cover the plate.
-    """
-
-    if type(geometry.faces[face_id].surface) is Plane:
-        return True
-    try:
-        _closest, _uv, distance = geometry.project_to_face(face_id, point)
-    except GeometryError:
-        return False
-    return bool(distance <= geometry.tolerance.length)
+    if face_id not in outlines:
+        try:
+            outlines[face_id] = _Outline(geometry, mesh, face_id)
+        except Exception:  # edges that cannot be sampled: no point of this face is moved
+            outlines[face_id] = None
+    outline = outlines[face_id]
+    return outline is not None and outline.holds(np.asarray(point, dtype=float))
 
 
 def repair_growth_by_moving_points(
@@ -277,6 +321,11 @@ def repair_growth_by_moving_points(
         return None, quality, record
     patch = _Patch(mesh, options)
     movable = _movable(geometry, mesh, patch.incident)
+    outlines: dict[int, _Outline | None] = {}
+
+    def inside(node: int, point) -> bool:
+        return _inside(geometry, mesh, movable[node][0], point, outlines)
+
     current = copy(mesh)
     for _round in range(MAXIMUM_ROUNDS):
         # The report's own pairs; each is then brought below the plain limit.
@@ -286,16 +335,12 @@ def repair_growth_by_moving_points(
         kept = 0
         for pair in pairs:
             _check_cancellation(cancellation_check, "uneven neighbour repair")
-            kept += _relax(patch, movable, pair)
+            kept += _relax(patch, movable, pair, inside)
         if not kept:
             break
     moved = [node for node in sorted(movable) if patch.nodes[node] != tuple(map(float, mesh.nodes[node]))]
     if not moved:
         return None, quality, record
-    for node in moved:
-        _check_cancellation(cancellation_check, "uneven neighbour repair")
-        if not _inside(geometry, movable[node][0], patch.nodes[node]):
-            return None, quality, record
     candidate = mesh_from_dict(mesh_to_dict(mesh))
     candidate.hybrid_diagnostics = dict(mesh.hybrid_diagnostics)
     candidate.seeding = mesh.seeding  # divisions and classes: no edge point is moved

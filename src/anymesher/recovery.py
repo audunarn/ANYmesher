@@ -209,9 +209,10 @@ def _own_limits(value: Any) -> Any:
     if value is None:
         return None
     if (type(value) is not StructuredMeshingOptions or type(value.quality_policy) is not MeshQualityPolicy
-            or type(value.allow_detached_partition) is not bool):
+            or not _is_one_of(type(value.allow_detached_partition), (bool, np.bool_))):
         raise TypeError("the limits are not plain")
-    return replace(value, quality_policy=replace(value.quality_policy))
+    return replace(value, allow_detached_partition=bool(value.allow_detached_partition),
+                   quality_policy=replace(value.quality_policy))
 
 
 def _repeat_limits(options: Mapping[str, Any], entry: Mapping[str, Any], fallback: Any) -> dict[str, Any] | None:

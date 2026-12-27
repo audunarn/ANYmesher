@@ -1,11 +1,14 @@
 """Automatic's last step: move a few points beside uneven neighbours, never past an ordinary limit."""
 from copy import deepcopy
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from anygeometry import GeometryModel, to_dict
 from anygeometry.generators import cylinder
+from anygeometry.surfaces import Plane as PlaneSurface
 from anymesher import _growth_point_repair as growth
 from anymesher import recovery
 from anymesher.errors import MeshError, StructuredQualityRejected
@@ -180,11 +183,81 @@ def test_a_point_beside_a_cell_wider_than_a_quarter_turn_stays(at, limit):
 def test_the_geometry_decides_whether_a_moved_point_is_on_the_face(monkeypatch):
     geometry, mesh, p, surface = sector()
     face = next(iter(geometry.faces))
-    assert growth._inside(geometry, face, surface.evaluate(.4, .5))
-    assert not growth._inside(geometry, face, surface.evaluate(.4, -.05))
+    assert growth._inside(geometry, mesh, face, surface.evaluate(.4, .5), {})
+    assert not growth._inside(geometry, mesh, face, surface.evaluate(.4, -.05), {})
     geometry, mesh, _face = uneven()
     monkeypatch.setattr(growth, "_inside", lambda *args: False)
     assert repair(geometry, mesh)[0] is None
+
+
+def bowed():
+    """A plate whose lower edge bows up into it: the free point P sits just above the top of the bow."""
+    geometry = GeometryModel()
+    a, b, c, d = corners = geometry.add_points(((0., 0., 0.), (2., 0., 0.), (2., .7, 0.), (0., .7, 0.)))
+    loop = (geometry.add_arc(a, geometry.add_point(1., .14, 0.), b), geometry.add_line(b, c),
+            geometry.add_line(c, d), geometry.add_line(d, a))
+    face = geometry.add_face(loop, corners=(0, 1, 2, 3), surface=PlaneSurface((0., 0., 0.), (2., 0., 0.), (0., .7, 0.)))
+    p, q = 11, 12
+    mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear",
+                nodes={**{v: np.array(geometry.vertex_position(v)) for v in corners},
+                       p: np.array((1., .16, 0.)), q: np.array((1., .7, 0.))},
+                quads={20: (a, p, q, d), 21: (p, b, c, q)}, tris={22: (a, b, p)},
+                node_of_vertex={v: v for v in corners}, elements_of_face={face: [20, 21, 22]},
+                nodes_of_edge={loop[0]: [a, b], loop[1]: [b, c], loop[2]: [c, q, d], loop[3]: [d, a]})
+    return geometry, mesh, face, p
+
+
+def test_a_point_never_slips_between_the_mesh_and_a_curved_edge():
+    geometry, mesh, _face, p = bowed()
+    options = StructuredMeshingOptions(max_element_growth=1.6, quality_policy=LOOSE)
+    quality = _structured_quality_report(mesh, options)
+    assert growth.growth_only(mesh, quality)
+    result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
+    point = (mesh if result is None else result).nodes[p]
+    middle = .14 - (1. + .14 ** 2) / .28  # the centre of the bow
+    assert np.hypot(point[0] - 1., point[1] - middle) > .14 - middle
+
+
+def test_the_true_edges_of_a_plate_decide_what_is_on_it():
+    geometry, mesh, face, _p = bowed()
+    # Closer to the curve than a thirty-second of an element side is too close to tell.
+    outlines = {}
+    for x, y, on in ((1., .21, True), (1., .16, False), (1., .13, False), (1., .04, False), (.1, .3, True), (1.9, .69, True),
+                     (1., .8, False), (-.1, .3, False), (.05, .012, False), (.05, .1, True)):
+        assert growth._inside(geometry, mesh, face, (x, y, 0.), outlines) is on, (x, y)
+    # Away from the unit patch of its Plane as well, and around a round hole.
+    geometry = GeometryModel()
+    corners = geometry.add_points(((0., 0., 0.), (6., 0., 0.), (6., 4., 0.), (0., 4., 0.)))
+    ring = geometry.add_points(((3., 2., 0.), (4., 2., 0.)))
+    over, under = geometry.add_point(3.5, 2.5, 0.), geometry.add_point(3.5, 1.5, 0.)
+    outer = [geometry.add_line(p, q) for p, q in zip(corners, corners[1:] + corners[:1])]
+    hole = [geometry.add_arc(ring[0], over, ring[1]), geometry.add_arc(ring[1], under, ring[0])]
+    loops = [tuple(SimpleNamespace(edge=edge) for edge in loop) for loop in (outer, hole)]
+    plate = SimpleNamespace(loop=loops[0], holes=loops[1:], surface=PlaneSurface((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
+    geometry = SimpleNamespace(faces={1: plate}, edges=geometry.edges, sample_edge=geometry.sample_edge)
+    outlines = {}
+    for x, y, on in ((3.5, 2., False), (3.5, 2.49, False), (3.5, 2.6, True), (5.9, 3.9, True), (.1, .1, True), (6.1, 2., False)):
+        assert growth._inside(geometry, Mesh(), 1, (x, y, 0.), outlines) is on, (x, y)
+
+
+@pytest.mark.parametrize("start", [0., 1., -np.pi])
+def test_the_true_edges_of_a_tube_decide_what_is_on_it(start):
+    """Rims, a hole and the seam anywhere around it: straight up an odd number of edges is crossed."""
+    from anygeometry.surfaces import Cylinder
+    surface = Cylinder((0., 0., 0.), (0., 0., 1.), (1., 0., 0.), 1., 4., start, 2 * np.pi)
+    at = lambda angle, z: np.array((np.cos(angle), np.sin(angle), z))
+    around = np.linspace(0., 2 * np.pi, 400)
+    hole = np.arcsin(.3 * np.cos(around))
+    loops = [np.array([at(a, 0.) for a in around]), np.array([at(a, 4.) for a in around]),
+             np.array([at(h, 2. + .3 * np.sin(a)) for h, a in zip(hole, around)])]
+    outline = object.__new__(growth._Outline)
+    outline.surface = surface
+    ends = [np.concatenate([loop[:-1] for loop in loops]), np.concatenate([loop[1:] for loop in loops])]
+    outline.bent, outline.flat = ends, [np.array([surface.local_uv(p) for p in part]) for part in ends]
+    for angle, z, on in ((0., 2., False), (0., 1., True), (0., 3., True), (.2, 2., False), (.5, 2., True), (3., 2., True),
+                         (-3., .2, True), (0., 2.28, False), (0., 2.35, True), (1., 4.1, False), (1., -.1, False),
+                         (start, 1., True), (np.pi, 3., True), (0., 2.3, False), (1., 3.999, False)):
+        assert outline.holds(at(angle, z)) is on, (angle, z)
 
 
 def test_the_seam_of_a_full_tube_is_no_edge():
@@ -248,7 +321,7 @@ def test_a_point_never_leaves_the_plate_however_loose_the_shape_limits():
     movable = growth._movable(geometry, mesh, patch.incident)
     assert list(movable) == [p]
     for pair in quality["growth_violation_pairs"]:
-        growth._relax(patch, movable, tuple(pair[:2]))
+        growth._relax(patch, movable, tuple(pair[:2]), lambda node, point: True)
     assert patch.nodes[p][1] > 0.
     result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
     assert result is None or result.nodes[p][1] > 0.
@@ -497,7 +570,8 @@ def test_the_copied_limits_may_come_in_any_accepted_form():
     limits = {"max_element_growth": 1.4}
     result = generate_automatic_mesh_result(
         big_ell(), target_size=.85, structured_options={**limits, "preference": StructurePreference.BALANCED},
-        quality_options=limits, structural_preparation={"declare_missing_owners": True})
+        quality_options={**limits, "allow_detached_partition": np.bool_(True)},
+        structural_preparation={"declare_missing_owners": True})
     assert result.attempts[-1].get("repair") == "growth_points"
 
 
