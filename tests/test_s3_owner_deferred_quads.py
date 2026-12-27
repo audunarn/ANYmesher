@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+from types import MappingProxyType
 import warnings
 
 import numpy as np
@@ -323,6 +324,65 @@ def test_a_refusal_before_the_owners_are_read_is_passed_on():
     geometry.face_uses = _RefusingUses(geometry.face_uses)
     with pytest.raises(S3RepairError, match='refused by the caller'):
         production.prepare_qualified_s3_mesh(mesh, geometry)
+
+
+class _CallersTable(dict):
+    """A table of the caller that cancels when it is read as a whole, or for one entry, after the repair has failed."""
+
+    armed, whole, entry = False, False, None
+
+    def _all(self, read):
+        if self.armed and self.whole:
+            raise KeyboardInterrupt
+        return read(self)
+
+    def values(self):
+        return self._all(dict.values)
+
+    def items(self):
+        return self._all(dict.items)
+
+    def __getitem__(self, key):
+        if self.armed and key == self.entry:
+            raise KeyboardInterrupt
+        return dict.__getitem__(self, key)
+
+
+@pytest.mark.parametrize('view', [False, True])
+@pytest.mark.parametrize('whole', [True, False])
+@pytest.mark.parametrize('name', ['vertices', 'edges', 'faces', 'face_uses'])
+def test_a_table_of_the_caller_is_read_as_the_full_pass_reads_it(monkeypatch, name, whole, view):
+    """It may observe or cancel with the same effect as before: nothing is read more or less than on the full route."""
+    def run(full):
+        geometry, mesh, quad_face, _ = mixed()
+        face = geometry.faces[quad_face]
+        edge = face.loop[0].edge
+        table = _CallersTable(getattr(geometry, name))
+        entries = {'vertices': geometry.edges[edge].start, 'edges': edge, 'faces': quad_face,
+                   'face_uses': production._face_use_ids(geometry)[quad_face][0]}
+        table.whole, table.entry = whole, None if whole else entries[name]
+        setattr(geometry, name, MappingProxyType(table) if view else table)
+
+        def failing(*args, **kwargs):
+            table.armed = True
+            _failing_repair()
+
+        monkeypatch.setattr(production, 'repair_s3_admission', failing)
+        with production.owner_pass_where(lambda: full), pytest.raises(BaseException) as made:
+            production.prepare_qualified_s3_mesh(mesh, geometry)
+        return type(made.value)
+
+    with monkeypatch.context() as main:  # main always runs the full pass
+        main.setattr(production, '_owner_visibly_at_fault', lambda *args: True, raising=False)
+        expected = run(True)
+    assert run(False) is expected
+
+
+def test_the_tables_of_a_model_are_ordinary():
+    geometry, _, _, _ = mixed()
+    assert production._ordinary_tables(geometry)
+    geometry.vertices = MappingProxyType(dict(geometry.vertices))
+    assert not production._ordinary_tables(geometry)
 
 
 def _undecided():
