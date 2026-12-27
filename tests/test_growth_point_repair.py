@@ -464,7 +464,7 @@ def test_automatic_publishes_the_repaired_mesh_with_every_admission(qualified):
         assert mesh.structural_preparation["qualified_s3"]["status"] in ("ADMITTED", "NOT_APPLICABLE_NO_TRIANGLES")
 
 
-@pytest.mark.parametrize("faces", [lambda: range(1, 2), lambda: iter([1])])
+@pytest.mark.parametrize("faces", [lambda: range(1, 2), lambda: iter([1]), lambda: np.array([1])])
 def test_the_form_of_a_face_selection_does_not_matter(faces):
     limits = {"max_element_growth": 1.4}
     result = generate_automatic_mesh_result(

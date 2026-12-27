@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from math import isfinite
+from numbers import Integral
 from time import monotonic
 from collections.abc import Iterator
 from typing import Any, Mapping
@@ -679,7 +680,7 @@ def generate_automatic_mesh_result(
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
     repeatable = (repeatable and not (policy.strict_method or by_face)
-                  and _readable_again({"face_ids": first.get("face_ids")}, None))
+                  and all(isinstance(item, Integral) for item in first.get("face_ids") or ()))
 
     def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the

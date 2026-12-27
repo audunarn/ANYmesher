@@ -906,9 +906,12 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
     finite.  The original full pass then names it, as it always did.
     """
 
-    uses = traced["face_use_ids"]
+    # Equal orientations give equal unit normals, which conflict only for an
+    # angular tolerance that reaches their dot product of one.
+    strict = float(geometry.tolerance.angular) < 0.99
     for face_id in set(traced["face_by_element"].values()):
-        if len({int(geometry.face_uses[use].orientation) for use in uses.get(face_id, ())}) != 1:
+        uses = traced["face_use_ids"].get(face_id, ())
+        if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
             return True
     try:
         nodes = {node for element in mesh.shells for node in mesh.corners_of(element)}

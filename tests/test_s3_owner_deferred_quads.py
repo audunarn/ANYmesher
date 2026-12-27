@@ -13,6 +13,7 @@ from anymesher import s3_production as production
 from anymesher.s3_repair import S3RepairError
 
 from anygeometry import GeometryModel
+from anygeometry.tolerance import TolerancePolicy
 from anygeometry.structural import Orientation
 from anymesher.mesh import Mesh
 
@@ -121,6 +122,17 @@ def test_a_conflicting_quad_owner_still_wins_over_a_repair_failure(monkeypatch):
     geometry, mesh, quad_face, _ = mixed()
     geometry.add_sheet((quad_face,), orientations=(Orientation.REVERSED,))
     expected = _original_pass_one_error(geometry, mesh)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
+
+
+def test_a_conflict_by_angular_tolerance_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, quad_face, _ = mixed(tolerance=TolerancePolicy(angular=1.0))
+    geometry.add_sheet((quad_face,))
+    expected = _original_pass_one_error(geometry, mesh)
+    assert 'conflicting' in str(expected)
     monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
     with pytest.raises(Exception) as made:
         production.prepare_qualified_s3_mesh(mesh, geometry)
