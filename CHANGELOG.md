@@ -7,9 +7,9 @@
   evaluated is then no longer reported instead. The full check still runs and decides as before where a plate element has
   a missing or conflicting owner or too few or missing nodes; where a number in the mesh or the geometry is not finite or,
   unless zero, not between 1e-50 and 1e50; where NumPy or the warning settings let a calculation stop with an error, or
-  NumPy is set to report underflow; for several owners under an angular tolerance of one; where the caller has replaced a
-  function of ANYgeometry or NumPy; and where the kind of refusal decides what Automatic tries next (refined panels) or
-  offers for inspection (quad-first).
+  NumPy is set to report underflow; for several owners under an angular tolerance of one; and where the kind of refusal
+  decides what Automatic tries next (refined panels) or offers for inspection (quad-first). A function that a program has
+  put in the place of one of ANYmesher, ANYgeometry or NumPy may be called for fewer elements.
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
   without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
   requests with a metric provider or a registered triangulator, keep their path and results.

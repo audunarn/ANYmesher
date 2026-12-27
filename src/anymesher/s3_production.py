@@ -31,7 +31,6 @@ import numpy as np
 from anygeometry.errors import GeometryError
 from anygeometry.model import GeometryModel
 
-from ._library_functions import functions_replaced
 from .errors import MeshError
 from .mapped import oriented_shell_normal_contributions
 from .mesh import Mesh
@@ -968,32 +967,31 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
     A missing or conflicting owner, a shell without corners, a missing node or
     a number in the mesh or its geometry that is not finite or of no possible
     size.  The original full pass then names it, as it always did.  It also runs
-    where a numerical warning can stop the calculation, which no caller may take
-    for a refusal, where agreeing owners could conflict by an angular tolerance
-    of one, and where the caller has replaced a function the evaluation can call.
+    where the failure came before the owners were read, where a numerical
+    warning can stop the calculation, which no caller may take for a refusal,
+    and where agreeing owners could conflict by an angular tolerance of one.
+    Library functions that a caller has replaced are not looked for (owner, 2026-12-27).
     """
 
-    if _numerical_trouble_can_stop():
+    if "face_by_element" not in traced or _numerical_trouble_can_stop():
         return True
-    # Equal orientations give equal unit normals, which conflict only for an
-    # angular tolerance that reaches their dot product of one, rounding included.
-    strict = float(geometry.tolerance.angular) < 1.0 - 1.0e-9
-    for face_id in set(traced["face_by_element"].values()):
-        uses = traced["face_use_ids"].get(face_id, ())
-        if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
-            return True
     try:
+        # Equal orientations give equal unit normals, which conflict only for an
+        # angular tolerance that reaches their dot product of one, rounding included.
+        strict = float(geometry.tolerance.angular) < 1.0 - 1.0e-9
+        face_ids = set(traced["face_by_element"].values())
+        for face_id in face_ids:
+            uses = traced["face_use_ids"].get(face_id, ())
+            if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
+                return True
         corners = [mesh.corners_of(element) for element in mesh.shells]
         nodes = {node for body in corners for node in body}
         points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
         if min(map(len, corners)) < 3 or points.shape != (len(nodes), 3):
             return True
         # Everything the evaluation reads: the shells' faces with their surfaces, the edges, all points and the owners.
-        # A function that someone has set on one of these objects is not plain either.
-        faces = [geometry.faces[face_id] for face_id in set(traced["face_by_element"].values())]
+        faces = [geometry.faces[face_id] for face_id in face_ids]
         edges = [geometry.edges[use.edge] for face in faces for loop in (face.loop, *face.holes) for use in loop]
-        if functions_replaced(geometry):
-            return True
         numbers = [points.ravel()]
         if not _library_plain([faces, edges, list(geometry.vertices.values()), list(geometry.face_uses.values()),
                                geometry.tolerance], skip=(geometry,), numbers=numbers):

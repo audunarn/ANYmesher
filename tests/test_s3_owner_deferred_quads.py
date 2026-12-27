@@ -9,12 +9,10 @@ where no owner fault is visible, so a plate whose normal cannot be evaluated is
 then no longer reported instead.  ``owner_pass_where`` keeps the replay for
 callers that go on differently after the two refusals.
 """
-from functools import partial, wraps
 import logging
 import os
 import subprocess
 import sys
-from unittest.mock import Mock
 import warnings
 
 import numpy as np
@@ -22,11 +20,9 @@ import pytest
 
 from anymesher import s3_production as production
 from anymesher.s3_production import S3OwnerAuthorityError
-from anymesher._library_functions import functions_replaced
 from anymesher.s3_repair import S3RepairError
 
-from anygeometry import BezierDirectrix, ExtrudedSurface, GeometryModel
-from anygeometry.surfaces import Plane
+from anygeometry import GeometryModel
 from anygeometry.tolerance import TolerancePolicy
 from anygeometry.structural import Orientation
 from anymesher.mesh import Mesh
@@ -313,106 +309,20 @@ def test_geometry_of_no_possible_size_keeps_the_full_pass(monkeypatch, where, he
     assert (QUAD in calls) is full
 
 
-class _Stop(Exception):
-    pass
+class _RefusingUses(dict):
+    """A mapping of the caller that refuses, with the error of a failed repair, before any owner is known."""
+
+    def __iter__(self):
+        raise S3RepairError('refused by the caller', attempts=())
+
+    items = values = keys = __iter__
 
 
-def _raise(*args, **kwargs):
-    raise _Stop('seen')
-
-
-class _Descriptor:
-    def __get__(self, owner, kind=None):
-        return _raise
-
-
-@wraps(Plane.evaluate)
-def _in_disguise(*args, **kwargs):
-    raise _Stop('seen')
-
-
-def _off_the_plate():
-    """The quad's centroid lies just beside its plate, so that every way to evaluate it is used."""
-    geometry, mesh, quad_face, _ = mixed()
-    for node in (1, 4):
-        mesh.nodes[node] = mesh.nodes[node] - np.array([4., 0., 0.])
-    return geometry, mesh, quad_face
-
-
-REPLACED = {'function': _raise, 'staticmethod': staticmethod(_raise), 'property': property(lambda self: _raise),
-            'descriptor': _Descriptor(), 'partial': partial(_raise), 'disguise': _in_disguise, 'mock': Mock(side_effect=_Stop)}
-
-
-@pytest.mark.parametrize('place, how', [
-    *(('surface class', how) for how in REPLACED), ('model', 'function'), ('model class', 'function'),
-    ('model class', 'property'), ('surface', 'function'), ('numpy', 'function')])
-def test_a_function_the_caller_replaced_still_sees_the_quad(monkeypatch, place, how):
-    """It may observe and raise with the same effect as before, wherever and however it was put there."""
-    geometry, mesh, quad_face = _off_the_plate()
-    surface = geometry.faces[quad_face].surface
-
-    def failing(*args, **kwargs):  # replaced only now, as the plate of the triangle is evaluated in any case
-        target = {'model': geometry, 'model class': type(geometry), 'surface': surface, 'surface class': type(surface),
-                  'numpy': np}[place]
-        name = {'model': 'face_normal', 'surface': 'evaluate', 'numpy': 'mean'}[place.partition(' ')[0]]
-        if place in ('model', 'surface'):
-            monkeypatch.setitem(vars(target), name, REPLACED[how])
-        else:
-            monkeypatch.setattr(target, name, REPLACED[how])
-        _failing_repair()
-
-    monkeypatch.setattr(production, 'repair_s3_admission', failing)
-    with pytest.raises(BaseException) as made:
+def test_a_refusal_before_the_owners_are_read_is_passed_on():
+    geometry, mesh, _, _ = mixed()
+    geometry.face_uses = _RefusingUses(geometry.face_uses)
+    with pytest.raises(S3RepairError, match='refused by the caller'):
         production.prepare_qualified_s3_mesh(mesh, geometry)
-    assert type(made.value) is _Stop
-
-
-@pytest.mark.parametrize('on_class', [True, False])
-def test_a_function_replaced_on_the_curve_of_a_surface_is_seen(monkeypatch, on_class):
-    geometry, controls = GeometryModel(), ((0., 0., 0.), (.5, .02, 0.), (1., 0., 0.))
-    points = geometry.add_points(controls)
-    face = geometry.extrude((geometry.add_spline(points[0], points[1:-1], points[-1]),), (0., 0., 1.))[0]
-    surface = ExtrudedSurface(BezierDirectrix(controls), (0., 0., 1.))
-    geometry.set_face_surface(face, surface)
-    geometry.add_sheet((face,))
-    mesh = Mesh(nodes=dict(enumerate(np.array(((0., 0., 0.), (1., 0., 0.), (1., 0., 1.), (0., 0., 1.))), 1)),
-                quads={QUAD: (1, 2, 3, 4)}, elements_of_face={face: [QUAD]})
-    trace = {'face_by_element': {QUAD: face}, 'face_use_ids': production._face_use_ids(geometry)}
-    assert not production._owner_visibly_at_fault(geometry, mesh, trace)
-    curve = geometry.faces[face].surface.directrix
-    if on_class:
-        monkeypatch.setattr(type(curve), 'point', _raise)
-    else:
-        monkeypatch.setitem(vars(curve), 'point', _raise)
-    assert production._owner_visibly_at_fault(geometry, mesh, trace)
-
-
-def test_a_function_replaced_before_the_mesher_is_imported_is_seen():
-    code = ("import anygeometry\n"
-            "model = anygeometry.GeometryModel\n"
-            "original = model.face_normal\n"
-            "model.face_normal = lambda self, *args: original(self, *args)\n"
-            "from anymesher._library_functions import functions_replaced\n"
-            "assert functions_replaced(model())\n"
-            "model.face_normal = original\n"
-            "assert not functions_replaced(model())\n")
-    subprocess.run([sys.executable, '-c', code], check=True,
-                   env={**os.environ, 'PYTHONPATH': os.pathsep.join(path for path in sys.path if path)})
-
-
-def test_an_ordinary_run_has_no_replaced_functions():
-    """Else every failed repair would be as slow as before; all of the geometry library is loaded here."""
-    import importlib
-    import pkgutil
-    import anygeometry
-    for module in pkgutil.iter_modules(anygeometry.__path__):
-        if module.name != '__main__':
-            try:
-                importlib.import_module('anygeometry.' + module.name)
-            except ImportError:
-                pass
-    geometry, _, _, _ = mixed()
-    assert not functions_replaced(geometry)
 
 
 def _undecided():
@@ -715,6 +625,8 @@ def test_size_field_subclass_copy_hook_keeps_original_refusal():
 
 
 def test_nested_custom_directrix_keeps_original_refusal():
+    from anygeometry import ExtrudedSurface
+    from anygeometry.extrusions import BezierDirectrix
     geometry, mesh, _, tri_face = mixed(quad_owner=False)
 
     class CancelDirectrix(BezierDirectrix):
