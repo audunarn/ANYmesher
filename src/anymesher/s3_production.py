@@ -20,6 +20,7 @@ from abc import ABCMeta
 from enum import Enum, EnumType
 from itertools import compress
 from math import tau
+import sys
 import warnings
 from uuid import UUID
 from numbers import Integral
@@ -933,8 +934,17 @@ def _numerical_trouble_can_stop() -> bool:
     """Whether NumPy or a warning filter is set so that a calculation can end in an error."""
 
     modes = set(np.geterr().values())
-    return bool(modes - {"ignore", "warn", "print"}) or ("warn" in modes and any(
-        entry[0] == "error" and issubclass(RuntimeWarning, entry[2]) for entry in warnings.filters))
+    if modes - {"ignore", "warn", "print"}:
+        return True
+    if "warn" not in modes:
+        return False
+    filters = list(warnings.filters)
+    if getattr(sys.flags, "context_aware_warnings", False):  # filters of the running context are kept apart
+        current = getattr(warnings, "_get_filters", None)
+        if current is None:
+            return True
+        filters += current()
+    return any(entry[0] == "error" and issubclass(RuntimeWarning, entry[2]) for entry in filters)
 
 
 def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:

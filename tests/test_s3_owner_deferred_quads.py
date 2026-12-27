@@ -9,6 +9,9 @@ where no owner fault is visible, so a plate whose normal cannot be evaluated is
 then no longer reported instead.  ``owner_pass_where`` keeps the replay for
 callers that go on differently after the two refusals.
 """
+import os
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -213,6 +216,18 @@ def test_settings_that_let_a_calculation_stop_are_seen(mode, promoted, stops):
     with warnings.catch_warnings(), np.errstate(all=mode):
         warnings.simplefilter('error' if promoted else 'default', RuntimeWarning)
         assert production._numerical_trouble_can_stop() is stops
+
+
+def test_filters_of_the_running_context_are_seen():
+    """Python can keep the filters of ``catch_warnings`` apart from ``warnings.filters``."""
+    code = ("import warnings, numpy as np; from anymesher.s3_production import _numerical_trouble_can_stop as stop\n"
+            "assert not stop()\n"
+            "with warnings.catch_warnings():\n"
+            "    warnings.simplefilter('error', RuntimeWarning)\n"
+            "    assert stop()\n"
+            "assert not stop()\n")
+    subprocess.run([sys.executable, '-X', 'context_aware_warnings=1', '-c', code], check=True,
+                   env={**os.environ, 'PYTHONPATH': os.pathsep.join(path for path in sys.path if path)})
 
 
 def test_a_quad_without_corners_still_wins_over_a_repair_failure(monkeypatch):
