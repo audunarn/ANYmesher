@@ -3,7 +3,8 @@
 Pass 1 evaluates only the triangles' owner normals (the only ones repair
 uses).  Quads are covered by pass 2 when they reach it unchanged; otherwise,
 and on any failure, the original full pass 1 is replayed so that refusals keep
-the original type, message and element.  Only the refusal timing changes.
+the original type, message and element.  Only an exhausted triangle repair of a
+mesh without a visible owner fault is refused without that replay.  Only the refusal timing changes.
 """
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from anymesher import s3_production as production
 from anymesher.s3_repair import S3RepairError
 
 from anygeometry import GeometryModel
+from anygeometry.tolerance import TolerancePolicy
 from anygeometry.structural import Orientation
 from anymesher.mesh import Mesh
 
@@ -114,6 +116,56 @@ def test_quad_refusal_wins_over_a_later_repair_failure(monkeypatch, fault):
     with pytest.raises(Exception) as made:
         production.prepare_qualified_s3_mesh(mesh, geometry)
     _same_refusal(made.value, expected)
+
+
+def test_a_conflicting_quad_owner_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, quad_face, _ = mixed()
+    geometry.add_sheet((quad_face,), orientations=(Orientation.REVERSED,))
+    expected = _original_pass_one_error(geometry, mesh)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
+
+
+def test_a_conflict_by_angular_tolerance_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, quad_face, _ = mixed(tolerance=TolerancePolicy(angular=1.0))
+    geometry.add_sheet((quad_face,))
+    expected = _original_pass_one_error(geometry, mesh)
+    assert 'conflicting' in str(expected)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
+
+
+def test_an_exhausted_repair_is_refused_without_evaluating_any_quad(monkeypatch):
+    """Owner decision 2026-12-27: nothing visible is wrong with the quad, so its normal is not evaluated."""
+    geometry, mesh, _, _ = mixed()
+    calls = _count_owner_normals(monkeypatch)
+    failure = S3RepairError('repair exhausted', attempts=())
+
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(production, 'repair_s3_admission', failing)
+    with pytest.raises(S3RepairError) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert made.value is failure and made.value.__context__ is None
+    assert QUAD not in calls
+
+
+def test_another_failure_after_the_repair_still_replays_the_full_pass(monkeypatch):
+    geometry, mesh, _, _ = mixed()
+    calls = _count_owner_normals(monkeypatch)
+
+    def failing(*args, **kwargs):
+        raise ValueError('not a repair refusal')
+
+    monkeypatch.setattr(production, 'repair_s3_admission', failing)
+    with pytest.raises(ValueError, match='not a repair refusal'):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert QUAD in calls
 
 
 def test_repair_failure_is_kept_when_the_original_pass_one_succeeds(monkeypatch):

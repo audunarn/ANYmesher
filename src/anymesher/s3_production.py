@@ -41,6 +41,7 @@ from .s3_quality import (
 from .s3_repair import (
     DEFAULT_S3_REPAIR_POLICY,
     S3_REPAIR_CONTRACT_ID,
+    S3RepairError,
     S3RepairPolicy,
     repair_s3_admission,
 )
@@ -883,6 +884,10 @@ def prepare_qualified_s3_mesh(
     elif not _owner_inputs_intact(geometry, mesh, revision, snapshot):
         # The original pass 1 can no longer be replayed faithfully.
         raise S3OwnerAuthorityError(_INPUTS_CHANGED)
+    if isinstance(failure, S3RepairError) and not _owner_visibly_at_fault(geometry, mesh, pass_one):
+        # Owner decision 2026-12-27: an exhausted triangle repair is refused at
+        # once.  Evaluating the normal of every shell could only name another refusal.
+        _reraise_unchanged(failure)
     # The original full pass 1 over every shell of the input mesh decides,
     # exactly as before repair: its refusal wins.
     _shell_owner_authority(geometry, mesh, _certified_uv=certified_uv)
@@ -892,6 +897,28 @@ def prepare_qualified_s3_mesh(
 
 
 _INPUTS_CHANGED = "qualified-S3 inputs changed during preparation (prepared geometry or caller mesh)"
+
+
+def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:
+    """Whether some shell has an owner refusal that shows without evaluating a normal.
+
+    A missing or conflicting owner, a missing node or a coordinate that is not
+    finite.  The original full pass then names it, as it always did.
+    """
+
+    # Equal orientations give equal unit normals, which conflict only for an
+    # angular tolerance that reaches their dot product of one.
+    strict = float(geometry.tolerance.angular) < 0.99
+    for face_id in set(traced["face_by_element"].values()):
+        uses = traced["face_use_ids"].get(face_id, ())
+        if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
+            return True
+    try:
+        nodes = {node for element in mesh.shells for node in mesh.corners_of(element)}
+        points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
+    except Exception:  # the full pass says what is wrong
+        return True
+    return points.shape != (len(nodes), 3) or not bool(np.all(np.isfinite(points)))
 
 
 def _reraise_unchanged(error: BaseException) -> None:
