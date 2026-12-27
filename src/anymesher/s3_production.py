@@ -932,9 +932,13 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
     A missing or conflicting owner, a missing node or a coordinate that is not
-    finite.  The original full pass then names it, as it always did.
+    finite.  The original full pass then names it, as it always did.  It also
+    runs where NumPy is set to raise and where agreeing owners could conflict
+    by an angular tolerance of one.
     """
 
+    if "raise" in np.geterr().values():
+        return True  # the evaluation can then stop with an error that is no refusal
     # Equal orientations give equal unit normals, which conflict only for an
     # angular tolerance that reaches their dot product of one, rounding included.
     strict = float(geometry.tolerance.angular) < 1.0 - 1.0e-9

@@ -183,6 +183,17 @@ def test_a_quad_normal_that_cannot_be_evaluated_is_no_longer_reported_instead(mo
         production.prepare_qualified_s3_mesh(mesh, geometry)
 
 
+@pytest.mark.parametrize('mode, expected', [('raise', FloatingPointError), ('ignore', S3RepairError)])
+def test_a_numerical_error_is_not_turned_into_a_refusal(monkeypatch, mode, expected):
+    """Where NumPy raises, evaluating the quad stops with an error that no recovery goes on from."""
+    geometry, mesh, _, _ = mixed()
+    for node in (1, 4):
+        mesh.nodes[node] = np.array([1e308, 1e308, 0.])
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with np.errstate(over=mode, invalid=mode), pytest.raises(expected):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+
+
 def _undecided():
     raise ValueError('cannot tell')
 

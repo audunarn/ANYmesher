@@ -4,7 +4,8 @@
 
 - A failed triangle repair (`S3RepairError`) is refused without first evaluating the surface direction of every plate
   element, which took from seconds to many minutes on cut pipes. Where a plate element has a missing or conflicting owner,
-  a missing node or a faulty coordinate, the full check still runs and decides as before. A plate element whose surface
+  a missing node or a faulty coordinate, the full check still runs and decides as before; so it does where NumPy is set to
+  raise, and for several owners under an angular tolerance of one. A plate element whose surface
   direction cannot be evaluated is no longer reported instead of the failed repair, except where that decides what
   Automatic tries next (refined panels) or offers for inspection (quad-first).
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
