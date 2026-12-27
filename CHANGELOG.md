@@ -3,8 +3,10 @@
 ## Unreleased
 
 - A failed triangle repair (`S3RepairError`) is refused without first evaluating the surface direction of every plate
-  element, which took from seconds to many minutes on cut pipes. A plate element with a missing or conflicting owner or a faulty
-  coordinate is still reported first, as before; only a surface direction that cannot be evaluated no longer is.
+  element, which took from seconds to many minutes on cut pipes. Where a plate element has a missing or conflicting owner,
+  a missing node or a faulty coordinate, the full check still runs and decides as before. A plate element whose surface
+  direction cannot be evaluated is no longer reported instead of the failed repair, except where that decides what
+  Automatic tries next (refined panels) or offers for inspection (quad-first).
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
   without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
   requests with a metric provider or a registered triangulator, keep their path and results.

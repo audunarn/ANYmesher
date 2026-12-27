@@ -11,7 +11,9 @@ owner, an unsupported T6, or exhausted repair raises a typed S3 rejection.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import fields
 from abc import ABCMeta
@@ -884,7 +886,8 @@ def prepare_qualified_s3_mesh(
     elif not _owner_inputs_intact(geometry, mesh, revision, snapshot):
         # The original pass 1 can no longer be replayed faithfully.
         raise S3OwnerAuthorityError(_INPUTS_CHANGED)
-    if isinstance(failure, S3RepairError) and not _owner_visibly_at_fault(geometry, mesh, pass_one):
+    if (isinstance(failure, S3RepairError) and not _owner_visibly_at_fault(geometry, mesh, pass_one)
+            and not _owner_pass_wanted()):
         # Owner decision 2026-12-27: an exhausted triangle repair is refused at
         # once.  Evaluating the normal of every shell could only name another refusal.
         _reraise_unchanged(failure)
@@ -899,6 +902,32 @@ def prepare_qualified_s3_mesh(
 _INPUTS_CHANGED = "qualified-S3 inputs changed during preparation (prepared geometry or caller mesh)"
 
 
+_OWNER_PASS_WANTED: ContextVar[Callable[[], bool] | None] = ContextVar("anymesher_owner_pass_wanted", default=None)
+
+
+@contextmanager
+def owner_pass_where(wanted: Callable[[], bool]):
+    """Keep the full owner pass after a failed repair where ``wanted()`` holds.
+
+    For callers that go on differently after an owner refusal than after a
+    failed repair: they must learn which of the two it is.
+    """
+
+    token = _OWNER_PASS_WANTED.set(wanted)
+    try:
+        yield
+    finally:
+        _OWNER_PASS_WANTED.reset(token)
+
+
+def _owner_pass_wanted() -> bool:
+    wanted = _OWNER_PASS_WANTED.get()
+    try:
+        return wanted is not None and bool(wanted())
+    except Exception:  # undecided: the full pass is the safe answer
+        return True
+
+
 def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
@@ -907,8 +936,8 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
     """
 
     # Equal orientations give equal unit normals, which conflict only for an
-    # angular tolerance that reaches their dot product of one.
-    strict = float(geometry.tolerance.angular) < 0.99
+    # angular tolerance that reaches their dot product of one, rounding included.
+    strict = float(geometry.tolerance.angular) < 1.0 - 1.0e-9
     for face_id in set(traced["face_by_element"].values()):
         uses = traced["face_use_ids"].get(face_id, ())
         if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):

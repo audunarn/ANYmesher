@@ -3,13 +3,17 @@
 Pass 1 evaluates only the triangles' owner normals (the only ones repair
 uses).  Quads are covered by pass 2 when they reach it unchanged; otherwise,
 and on any failure, the original full pass 1 is replayed so that refusals keep
-the original type, message and element.  Only an exhausted triangle repair of a
-mesh without a visible owner fault is refused without that replay.  Only the refusal timing changes.
+the original type, message and element.  One refusal differs from the original
+(owner, 2026-12-27): an exhausted triangle repair is refused without that replay
+where no owner fault is visible, so a plate whose normal cannot be evaluated is
+then no longer reported instead.  ``owner_pass_where`` keeps the replay for
+callers that go on differently after the two refusals.
 """
 import numpy as np
 import pytest
 
 from anymesher import s3_production as production
+from anymesher.s3_production import S3OwnerAuthorityError
 from anymesher.s3_repair import S3RepairError
 
 from anygeometry import GeometryModel
@@ -153,6 +157,55 @@ def test_an_exhausted_repair_is_refused_without_evaluating_any_quad(monkeypatch)
         production.prepare_qualified_s3_mesh(mesh, geometry)
     assert made.value is failure and made.value.__context__ is None
     assert QUAD not in calls
+
+
+def _failing_quad_normal(monkeypatch):
+    real = production._physical_owner_normal
+
+    def normal(geometry, mesh, *, element_id, **kwargs):
+        if element_id == QUAD:
+            raise S3OwnerAuthorityError('quad normal cannot be evaluated')
+        return real(geometry, mesh, element_id=element_id, **kwargs)
+
+    monkeypatch.setattr(production, '_physical_owner_normal', normal)
+    monkeypatch.setattr(production, '_owner_normals_by_face', lambda *args, **kwargs: {})
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+
+
+@pytest.mark.parametrize('owners, angular', [(1, None), (2, None), (2, .995)])
+def test_a_quad_normal_that_cannot_be_evaluated_is_no_longer_reported_instead(monkeypatch, owners, angular):
+    """The one approved difference; more owners that agree change nothing about it."""
+    geometry, mesh, quad_face, _ = mixed(tolerance=None if angular is None else TolerancePolicy(angular=angular))
+    if owners == 2:
+        geometry.add_sheet((quad_face,))
+    _failing_quad_normal(monkeypatch)
+    with pytest.raises(S3RepairError):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+
+
+def _undecided():
+    raise ValueError('cannot tell')
+
+
+@pytest.mark.parametrize('wanted, expected', [
+    (lambda: True, S3OwnerAuthorityError), (_undecided, S3OwnerAuthorityError), (lambda: False, S3RepairError)])
+def test_a_caller_can_ask_for_the_full_pass(monkeypatch, wanted, expected):
+    geometry, mesh, _, _ = mixed()
+    _failing_quad_normal(monkeypatch)
+    with production.owner_pass_where(wanted), pytest.raises(expected) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert type(made.value) is expected
+    assert not production._owner_pass_wanted()
+
+
+def test_quad_first_leaves_nothing_to_inspect_after_an_owner_refusal(monkeypatch):
+    from types import SimpleNamespace
+    from anymesher import hybrid
+    geometry, mesh, _, _ = mixed()
+    _failing_quad_normal(monkeypatch)
+    with pytest.raises(S3OwnerAuthorityError) as made:
+        hybrid._quad_first_apply_qualified_s3(SimpleNamespace(mesh=mesh), geometry, None)
+    assert not hasattr(made.value, 'inspectable_result')
 
 
 def test_another_failure_after_the_repair_still_replays_the_full_pass(monkeypatch):

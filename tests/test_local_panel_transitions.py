@@ -171,6 +171,27 @@ def test_unsupported_patches_keep_original_seeding():
         assert not registry.cut_grids
 
 
+@pytest.mark.parametrize("refined", [True, False])
+def test_a_refined_panel_asks_which_refusal_it_is(monkeypatch, refined):
+    """Only there does a failed triangle repair lead to another method than an owner refusal."""
+    import anymesher.recovery as recovery
+    from anymesher.s3_production import S3OwnerAuthorityError, _owner_pass_wanted
+
+    g, h, control, *_ = _patch(False, 0)
+    seen = []
+
+    def refuse(geometry, **options):
+        seen.append(_owner_pass_wanted())
+        raise S3OwnerAuthorityError("no owner normal")
+
+    monkeypatch.setattr(recovery, "generate_hybrid_mesh_result", refuse)
+    with pytest.raises(S3OwnerAuthorityError):
+        generate_automatic_mesh_result(g, target_size=h, strategy="auto", quality_options=POLICY,
+                                       refinements=[control] if refined else [],
+                                       structural_preparation=NO_CONNECTIONS)
+    assert len(seen) > 1 and seen[0] is refined and not any(seen[1:]) and not _owner_pass_wanted()
+
+
 def test_failed_handoff_stops_after_one_retry(monkeypatch):
     import anymesher.recovery as recovery
 
