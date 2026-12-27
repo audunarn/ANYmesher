@@ -165,12 +165,18 @@ _FALLBACK_NEUTRAL = frozenset({
 })
 
 
-def _exact_request_value(value: Any) -> bool:
+def _is_one_of(kind: type, kinds: tuple[type, ...]) -> bool:
+    """Identity membership: a caller's class has no say in it."""
+
+    return any(kind is candidate for candidate in kinds)
+
+
+def _exact_request_value(value: Any, also: tuple[type, ...] = ()) -> bool:
     """Whether a value can be read again unchanged (decision 2026-12-04).
 
-    Only exact built-in types and the library's own option classes, containers
-    included; subclasses, iterators, NumPy values and any other object do not
-    qualify, so such a request keeps its refusal.
+    Only exact built-in types, the library's own option classes and the types
+    in ``also``, containers included; subclasses, iterators, other NumPy values
+    and any other object do not qualify, so such a request keeps its refusal.
     """
 
     from .hybrid import CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy
@@ -180,27 +186,55 @@ def _exact_request_value(value: Any) -> bool:
     from .structured import StructuredMeshingOptions
 
     kind = type(value)
-    if kind in (type(None), bool, int, float, str):
+    if _is_one_of(kind, (type(None), bool, int, float, str)):
         return True
-    if kind in (tuple, list, set, frozenset):
-        return all(_exact_request_value(item) for item in value)
+    if _is_one_of(kind, (tuple, list, set, frozenset)):
+        return all(_exact_request_value(item, also) for item in value)
     if kind is dict:
-        return all(_exact_request_value(item) for pair in value.items() for item in pair)
-    return kind in (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
-                    NativeMeshingOptions, StructuralPreparationOptions, Refinement, StructuredMeshingOptions)
+        return all(_exact_request_value(item, also) for pair in value.items() for item in pair)
+    return _is_one_of(kind, (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
+                             NativeMeshingOptions, StructuralPreparationOptions, Refinement,
+                             StructuredMeshingOptions, *also))
 
 
 _NUMPY_INTEGERS = tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
+_NUMPY_NUMBERS = _NUMPY_INTEGERS + tuple(np.dtype(code).type for code in "?" + np.typecodes["Float"])
 
 
-def _readable_again(first: Mapping[str, Any], fallback_structured_options: Any) -> bool:
-    """Whether every value of the request can be read once more, unchanged."""
+def _own_limits(value: Any) -> Any:
+    """Checked limits as an own copy of plain numbers; a caller's class is a ``TypeError``."""
 
+    from .structured import MeshQualityPolicy, StructuredMeshingOptions
+
+    if value is None:
+        return None
+    if (type(value) is not StructuredMeshingOptions or type(value.quality_policy) is not MeshQualityPolicy
+            or type(value.allow_detached_partition) is not bool):
+        raise TypeError("the limits are not plain")
+    return replace(value, quality_policy=replace(value.quality_policy))
+
+
+def _repeat_limits(options: Mapping[str, Any], entry: Mapping[str, Any], fallback: Any) -> dict[str, Any] | None:
+    """The limits for reading the request once more, or ``None`` where that is not safe.
+
+    Called before any callback, with the ``_entry_quality`` of the request. The
+    limits are own copies. Every other value must be plain data; face IDs are
+    judged once they are read into a tuple.
+    """
+
+    from .structured import MeshQualityPolicy, StructurePreference
+
+    plain = (StructurePreference, MeshQualityPolicy, *_NUMPY_NUMBERS)
+    apart = {"cancellation_check", "face_ids", *entry}
     try:
-        return _exact_request_value(fallback_structured_options) and all(
-            _exact_request_value(value) for name, value in first.items() if name != "cancellation_check")
+        if not _exact_request_value(fallback, plain) or not all(
+                _exact_request_value(value, plain) for name, value in options.items() if name not in apart):
+            return None
+        limits = {name: _own_limits(value) for name, value in entry.items()}
+        limits["fallback"] = _own_limits(_entry_quality({"structured_options": fallback})["structured_options"])
+        return limits
     except Exception:  # an invalid control is the mesher's to refuse, where it always did
-        return False
+        return None
 
 
 def _seeding_fallback_applies(first: Mapping[str, Any]) -> bool:
@@ -559,11 +593,7 @@ def generate_automatic_mesh_result(
 
     entry_quality = _entry_quality(meshing_options)
     # The last repair reads the request once more, with the limits as given here.
-    # (These are in the copies already, and face IDs are read into a tuple below.)
-    copied = dict.fromkeys(("quality_options", "structured_options", "face_ids"))
-    repeatable = _readable_again({**meshing_options, **copied}, fallback_structured_options)
-    entry_fallback = _entry_quality({"structured_options": fallback_structured_options})["structured_options"] if (
-        repeatable) else None
+    repeat_limits = _repeat_limits(meshing_options, entry_quality, fallback_structured_options)
     original_callback = meshing_options.get("cancellation_check")
     callback_error = None
     from anygeometry import is_cancellation_signal
@@ -683,8 +713,8 @@ def generate_automatic_mesh_result(
                          "reason": str(first_recoverable), "problem_element_ids": []})
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
-    repeatable = (repeatable and not (policy.strict_method or by_face)
-                  and all(type(item) is int or type(item) in _NUMPY_INTEGERS for item in first.get("face_ids") or ()))
+    repeatable = (repeat_limits is not None and not (policy.strict_method or by_face)
+                  and all(_is_one_of(type(item), (int, *_NUMPY_INTEGERS)) for item in first.get("face_ids") or ()))
 
     def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the
@@ -766,9 +796,10 @@ def generate_automatic_mesh_result(
             if stage is not None and growth_repair is None and repeatable:
                 growth_repair = method, dict(recipe, _growth_repair=stage)
                 # The caller's mappings may have changed since the request was made.
-                for name, value in entry_quality.items():
+                for name in entry_quality:
                     if recipe.get(name) is not None:
-                        growth_repair[1][name] = value if recipe[name] is first.get(name) else entry_fallback
+                        growth_repair[1][name] = repeat_limits[
+                            name if recipe[name] is first.get(name) else "fallback"]
             if policy.strict_method or (
                 not isinstance(error, _RECOVERABLE) and not mapped_rejection
             ):

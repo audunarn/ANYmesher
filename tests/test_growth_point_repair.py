@@ -501,6 +501,62 @@ def test_the_copied_limits_may_come_in_any_accepted_form():
     assert result.attempts[-1].get("repair") == "growth_points"
 
 
+class LiveLimits(StructuredMeshingOptions):
+    """Limits that keep following what their maker changes."""
+
+    now = {}
+
+    def __getattribute__(self, name):
+        return LiveLimits.now[name] if name in LiveLimits.now else super().__getattribute__(name)
+
+
+@pytest.mark.parametrize("live", ["quality_options", "structured_options"])
+def test_limits_of_another_class_keep_the_refusal(monkeypatch, live):
+    monkeypatch.setattr(LiveLimits, "now", {})
+    limits = {"quality_options": {"max_element_growth": 1.4}, "structured_options": {"max_element_growth": 1.4}}
+    limits[live] = LiveLimits(max_element_growth=1.35)
+    LiveLimits.now["max_element_growth"] = 1.35
+
+    def loosen(phase):
+        if phase == "automatic meshing: uneven neighbour repair":
+            LiveLimits.now["max_element_growth"] = 1.4
+
+    with pytest.raises(MeshError):
+        generate_automatic_mesh_result(big_ell(), target_size=.85, cancellation_check=loosen, **limits,
+                                       structural_preparation={"declare_missing_owners": True})
+
+
+class SaysNumPy(type):
+    def __eq__(cls, other):
+        return other is np.int64
+
+    __hash__ = type.__hash__
+
+
+def test_a_class_has_no_say_in_whether_it_is_plain():
+    from anymesher import recovery
+    pretender = SaysNumPy("Pretender", (int,), {})(1)
+    assert type(pretender) in (np.int64,)
+    assert not recovery._exact_request_value(pretender, (np.int64,))
+    assert recovery._repeat_limits({"target_size": pretender}, {}, None) is None
+    assert recovery._repeat_limits({"target_size": np.float64(.5)}, {}, None) == {"fallback": None}
+    with pytest.raises(MeshError):
+        generate_automatic_mesh_result(
+            big_ell(), target_size=.85, face_ids=(pretender,), structured_options={"max_element_growth": 1.4},
+            quality_options={"max_element_growth": 1.4}, structural_preparation={"declare_missing_owners": True})
+
+
+def test_fallback_limits_may_come_in_any_accepted_form():
+    from anymesher.structured import MeshQualityPolicy, StructurePreference
+    result = generate_automatic_mesh_result(
+        big_ell(), target_size=np.float64(.85), strategy="AUTO", quality_options={"max_element_growth": 1.4},
+        structured_options={"quality_policy": {"maximum_aspect_ratio": 1.01}},
+        fallback_structured_options={"max_element_growth": np.float64(1.4), "preference": StructurePreference.BALANCED,
+                                     "quality_policy": MeshQualityPolicy()},
+        structural_preparation={"declare_missing_owners": True})
+    assert result.attempts[-1].get("repair") == "growth_points"
+
+
 def with_beam():
     geometry = big_ell()
     edge = geometry.add_line(*geometry.add_points(((10., 0., 0.), (11., 0., 0.))))
@@ -575,7 +631,8 @@ def test_the_repair_keeps_the_fallback_limits_given_at_entry(when):
 def test_an_unreadable_request_is_only_not_repaired():
     cycle = []
     cycle.append(cycle)
-    assert not recovery._readable_again({"structured_options": cycle}, None)
-    assert not recovery._readable_again({"beam_edges": iter(())}, None)
-    assert not recovery._readable_again({}, iter(()))
-    assert recovery._readable_again({"beam_edges": (1, 2), "cancellation_check": print}, {"max_element_growth": 1.4})
+    assert recovery._repeat_limits({"overrides": cycle}, {}, None) is None
+    assert recovery._repeat_limits({"beam_edges": iter(())}, {}, None) is None
+    assert recovery._repeat_limits({}, {}, iter(())) is None
+    limits = recovery._repeat_limits({"beam_edges": (1, 2), "cancellation_check": print}, {}, {"max_element_growth": 1.4})
+    assert limits["fallback"].max_element_growth == 1.4
