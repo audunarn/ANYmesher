@@ -473,6 +473,34 @@ def test_the_form_of_a_face_selection_does_not_matter(faces):
     assert result.attempts[-1].get("repair") == "growth_points"
 
 
+class SwitchingID(int):
+    """An ID that names another face when it is read once more."""
+
+    reads = 0
+
+    def __int__(self):
+        type(self).reads += 1
+        return 1 if type(self).reads <= 4 else 2
+
+
+def test_only_plain_face_numbers_are_read_once_more():
+    SwitchingID.reads = 0
+    limits = {"max_element_growth": 1.4}
+    with pytest.raises(MeshError):
+        generate_automatic_mesh_result(
+            big_ell(), target_size=.85, structured_options=limits, quality_options=dict(limits),
+            face_ids=(SwitchingID(1),), structural_preparation={"declare_missing_owners": True})
+
+
+def test_the_copied_limits_may_come_in_any_accepted_form():
+    from anymesher.structured import StructurePreference
+    limits = {"max_element_growth": 1.4}
+    result = generate_automatic_mesh_result(
+        big_ell(), target_size=.85, structured_options={**limits, "preference": StructurePreference.BALANCED},
+        quality_options=limits, structural_preparation={"declare_missing_owners": True})
+    assert result.attempts[-1].get("repair") == "growth_points"
+
+
 def with_beam():
     geometry = big_ell()
     edge = geometry.add_line(*geometry.add_points(((10., 0., 0.), (11., 0., 0.))))

@@ -9,11 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from math import isfinite
-from numbers import Integral
 from time import monotonic
 from collections.abc import Iterator
 from typing import Any, Mapping
 
+import numpy as np
 from anygeometry import GeometryModel, clone_prepared_geometry
 try:
     from anygeometry.surfaces import ExtrudedSurface
@@ -188,6 +188,9 @@ def _exact_request_value(value: Any) -> bool:
         return all(_exact_request_value(item) for pair in value.items() for item in pair)
     return kind in (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
                     NativeMeshingOptions, StructuralPreparationOptions, Refinement, StructuredMeshingOptions)
+
+
+_NUMPY_INTEGERS = tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
 
 
 def _readable_again(first: Mapping[str, Any], fallback_structured_options: Any) -> bool:
@@ -556,8 +559,9 @@ def generate_automatic_mesh_result(
 
     entry_quality = _entry_quality(meshing_options)
     # The last repair reads the request once more, with the limits as given here.
-    # (Face IDs are read into a tuple below, whatever they came in.)
-    repeatable = _readable_again({**meshing_options, "face_ids": None}, fallback_structured_options)
+    # (These are in the copies already, and face IDs are read into a tuple below.)
+    copied = dict.fromkeys(("quality_options", "structured_options", "face_ids"))
+    repeatable = _readable_again({**meshing_options, **copied}, fallback_structured_options)
     entry_fallback = _entry_quality({"structured_options": fallback_structured_options})["structured_options"] if (
         repeatable) else None
     original_callback = meshing_options.get("cancellation_check")
@@ -680,7 +684,7 @@ def generate_automatic_mesh_result(
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
     repeatable = (repeatable and not (policy.strict_method or by_face)
-                  and all(isinstance(item, Integral) for item in first.get("face_ids") or ()))
+                  and all(type(item) is int or type(item) in _NUMPY_INTEGERS for item in first.get("face_ids") or ()))
 
     def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the
