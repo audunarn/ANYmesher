@@ -131,12 +131,11 @@ def test_a_trial_that_folds_a_cell_is_turned_down():
     assert not patch.shapes_pass(patch.incident[11]) and not patch.sides_kept(11, surface)
 
 
-def sector():
-    """A third of a short tube: the free point P sits just above the lower rim."""
+def sector(turn=np.pi / 3, at=.25):
+    """Part of a short tube: the free point P sits just above the lower rim."""
     from anygeometry.curves import EllipticArc
     from anygeometry.surfaces import Cylinder
     geometry = GeometryModel()
-    turn = 2 * np.pi / 3
     surface = Cylinder((0., 0., 0.), (0., 0., 1.), (1., 0., 0.), 1., .2, 0., turn)
     a, b, c, d = corners = [geometry.add_point(*surface.evaluate(u, v)) for u, v in ((0, 0), (1, 0), (1, 1), (0, 1))]
     arc = lambda p, q, z: geometry.add_curve(p, q, EllipticArc((0., 0., z), (1., 0., 0.), (0., 1., 0.), 0., turn))
@@ -145,28 +144,37 @@ def sector():
     p, q = 11, 12
     mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear",
                 nodes={**{v: np.array(geometry.vertex_position(v)) for v in corners},
-                       p: surface.evaluate(.25, .01), q: surface.evaluate(.25, 1.)},
+                       p: surface.evaluate(at, .01), q: surface.evaluate(at, 1.)},
                 quads={20: (a, p, q, d), 21: (p, b, c, q)}, tris={22: (a, b, p)},
                 node_of_vertex={v: v for v in corners}, elements_of_face={face: [20, 21, 22]},
                 nodes_of_edge={loop[0]: [a, b], loop[1]: [b, c], loop[2]: [d, q, c], loop[3]: [a, d]})
     return geometry, mesh, p, surface
 
 
+LOOSE = dict(minimum_scaled_jacobian=.001, maximum_aspect_ratio=100., minimum_angle=.5, maximum_angle=179.5,
+             maximum_warpage=1.)
+
+
 def test_a_point_never_leaves_a_curved_face_either():
+    """Every way of moving P over the lower rim is turned down, and up is allowed."""
     geometry, mesh, p, surface = sector()
-    options = StructuredMeshingOptions(max_element_growth=3.07, quality_policy=dict(
-        minimum_scaled_jacobian=.001, maximum_aspect_ratio=100., minimum_angle=.5, maximum_angle=179.5,
-        maximum_warpage=1.))
+    patch = growth._Patch(mesh, StructuredMeshingOptions(quality_policy=LOOSE))
+    movable = growth._movable(geometry, mesh, patch.incident)
+    assert list(movable) == [p] and patch.hold_sides(p, surface)
+    for v, kept in ((.02, True), (.5, True), (0., False), (-.01, False), (-.45, False)):
+        patch.place(p, tuple(surface.evaluate(.29, v)))
+        assert patch.sides_kept(p, surface) is kept
+
+
+@pytest.mark.parametrize("at, limit", [(.25, 3.07), (.4, 2.4)])
+def test_a_point_beside_a_cell_wider_than_a_quarter_turn_stays(at, limit):
+    geometry, mesh, p, surface = sector(2 * np.pi / 3, at)
+    options = StructuredMeshingOptions(max_element_growth=limit, quality_policy=LOOSE)
     quality = _structured_quality_report(mesh, options)
     assert growth.growth_only(mesh, quality)
-    patch = growth._Patch(mesh, options)
-    movable = growth._movable(geometry, mesh, patch.incident)
-    assert list(movable) == [p]
-    for pair in quality["growth_violation_pairs"]:
-        growth._relax(patch, movable, tuple(pair[:2]))
-    assert 0. < surface.local_uv(patch.nodes[p])[1] < 1.
-    result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
-    assert result is None or 0. < surface.local_uv(result.nodes[p])[1] < 1.
+    assert not growth._Patch(mesh, options).hold_sides(p, surface)
+    result, _quality, record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
+    assert result is None and record["moved_node_ids"] == []
 
 
 def test_the_geometry_decides_whether_a_moved_point_is_on_the_face(monkeypatch):
@@ -478,13 +486,14 @@ def test_the_repaired_mesh_keeps_the_seeding_of_other_faces():
     assert seeding.size_field is not None and seeding.sweeps > 0
 
 
-def test_the_repair_keeps_the_fallback_limits_given_at_entry():
+@pytest.mark.parametrize("when", ["source geometry validation", "automatic meshing: uneven neighbour repair"])
+def test_the_repair_keeps_the_fallback_limits_given_at_entry(when):
     fallback = {"max_element_growth": 1.35}
     entry = StructuredMeshingOptions.create(dict(fallback))
     reached = []
 
     def loosen(phase):
-        if phase == "automatic meshing: uneven neighbour repair":
+        if phase == when:
             reached.append(phase)
             fallback["max_element_growth"] = 1.4
 

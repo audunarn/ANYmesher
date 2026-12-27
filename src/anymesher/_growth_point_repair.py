@@ -128,10 +128,12 @@ class _Patch:
             if type(surface) is Cylinder:
                 turn = u * surface.sweep_angle  # the short way round, across the seam as well
                 turn -= 2.0 * pi * round(turn / (2.0 * pi))
-                if not abs(turn) < 0.5 * pi:
-                    return [0]
                 u = turn / surface.sweep_angle
             flat.append((u, v))
+        if type(surface) is Cylinder:
+            wide = [u * surface.sweep_angle for u, _v in flat]
+            if not max(wide) - min(wide) < 0.5 * pi:
+                return [0]  # a cell over a quarter turn or more is too coarse to judge
         signs = (orient2d(a, b, c) for a, b, c in zip(flat[-1:] + flat[:-1], flat, flat[1:] + flat[:1]))
         return [(sign > 0.0) - (sign < 0.0) for sign in signs]
 
