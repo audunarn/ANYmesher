@@ -679,7 +679,7 @@ def generate_automatic_mesh_result(
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
     repeatable = repeatable and not (policy.strict_method or by_face)
 
-    def repair_uneven_neighbours() -> AutomaticMeshResult | None:
+    def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the
         # size of neighbouring elements once more, with a few points moved. It
         # passes the same gates as any other mesh, or the refusal stands.
@@ -695,7 +695,9 @@ def generate_automatic_mesh_result(
                 raise
             check_budget("uneven neighbour repair refused", invoke_callback=False)
             return None
-        return ready(result, method, leading + attempts + [
+        if "growth_point_repair" not in result.mesh.hybrid_diagnostics:
+            return None  # nothing was repaired: the refusal stands
+        return ready(result, method, leading + attempts + [*refused,
             {"method": method, "status": "selected", "repair": "growth_points"}])
 
     pending = list(recipes)
@@ -764,7 +766,9 @@ def generate_automatic_mesh_result(
                 not isinstance(error, _RECOVERABLE) and not mapped_rejection
             ):
                 if not pending and getattr(error, "_requested_quality_rejection", False):
-                    repaired = repair_uneven_neighbours()
+                    repaired = repair_uneven_neighbours({
+                        "method": method, "status": "rejected", "error_type": type(error).__name__,
+                        "reason": str(error), "problem_element_ids": []})
                     if repaired is not None:
                         return repaired
                 raise

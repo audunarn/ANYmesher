@@ -337,11 +337,37 @@ def quality_refusal():
 def test_automatic_asks_for_the_repair_only_after_every_method(monkeypatch, last):
     geometry = plate()
     made = generate_hybrid_mesh_result(plate(), target_size=0.5)
+    made.mesh.hybrid_diagnostics["growth_point_repair"] = {"committed": True}
     calls = scripted(monkeypatch, [refused("fallback"), last, made])
     result = generate_automatic_mesh_result(geometry, target_size=0.5)
     assert result.status == "ready" and len(calls) == 3
     assert [call.get("_growth_repair") for call in calls] == [None, None, "fallback"]
     assert result.attempts[-1] == {"method": "auto", "status": "selected", "repair": "growth_points"}
+    assert [(item["method"], item["status"]) for item in result.attempts] == [
+        ("auto", "rejected"), ("native", "rejected"), ("auto", "selected")]
+    assert result.attempts[1]["reason"] == str(last)
+
+
+def test_a_mesh_without_a_repair_is_not_published_as_one(monkeypatch):
+    first = refused()
+    scripted(monkeypatch, [first, StructuredQualityRejected("no native mesh"),
+                           generate_hybrid_mesh_result(plate(), target_size=0.5)])
+    with pytest.raises(StructuredQualityRejected) as caught:
+        generate_automatic_mesh_result(plate(), target_size=0.5)
+    assert caught.value is first
+
+
+def test_limits_tightened_on_the_way_keep_the_refusal():
+    structured = {"max_element_growth": 1.6}
+
+    def tighten(phase):
+        if phase == "source geometry validation":
+            structured["max_element_growth"] = 1.4
+
+    with pytest.raises(MeshError, match="explicit mesh quality policy failed"):
+        generate_automatic_mesh_result(
+            big_ell(), target_size=.85, structured_options=structured, quality_options={"max_element_growth": 1.4},
+            structural_preparation={"declare_missing_owners": True}, cancellation_check=tighten)
 
 
 def test_a_method_that_works_leaves_the_repair_unused(monkeypatch):
