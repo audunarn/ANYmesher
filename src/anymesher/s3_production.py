@@ -930,18 +930,20 @@ def _owner_pass_wanted() -> bool:
         return True
 
 
-_PLAIN_SHOWWARNING = getattr(warnings, "_showwarning_orig", None)  # unknown: every handler counts as someone's own
+# Python's own warning output; where it is unknown every handler counts as someone's own.
+_PLAIN_WARNING_OUTPUT = tuple(getattr(warnings, name, None) for name in ("_showwarning_orig", "_formatwarning_orig"))
 
 
 def _numerical_trouble_can_stop() -> bool:
     """Whether NumPy or a warning filter is set so that a calculation can end in an error."""
 
-    modes = set(np.geterr().values())
-    if modes - {"ignore", "warn"}:
+    settings = np.geterr()
+    modes = set(settings.values())
+    if modes - {"ignore", "warn"} or settings["under"] != "ignore":  # underflow is ignored unless someone asks
         return True
     if "warn" not in modes:
         return False
-    if warnings.showwarning is not _PLAIN_SHOWWARNING:
+    if any(now is not plain for now, plain in zip((warnings.showwarning, warnings.formatwarning), _PLAIN_WARNING_OUTPUT)):
         return True  # someone's own handler, for instance logging, may raise
     filters = list(warnings.filters)
     if getattr(sys.flags, "context_aware_warnings", False):  # filters of the running context are kept apart

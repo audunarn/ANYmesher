@@ -31,10 +31,12 @@ QUAD, TRI = 10, 20
 
 
 @pytest.fixture(autouse=True)
-def _ordinary_warnings():
+def _ordinary_warnings(monkeypatch):
     """The tests choose their own settings, whatever Python was started with."""
     with warnings.catch_warnings(), np.errstate(divide='warn', over='warn', under='ignore', invalid='warn'):
         warnings.resetwarnings()
+        if sys.flags.context_aware_warnings:  # the filters Python was started with are kept apart
+            monkeypatch.setattr(warnings, 'filters', [])
         yield
 
 
@@ -222,7 +224,7 @@ def test_huge_coordinates_end_as_the_full_pass_ends(monkeypatch, mode, promoted)
 @pytest.mark.parametrize('mode, promoted, stops', [
     ('raise', False, True), ('log', False, True), ('warn', True, True), ('warn', False, False), ('ignore', True, False)])
 def test_settings_that_let_a_calculation_stop_are_seen(mode, promoted, stops):
-    with warnings.catch_warnings(), np.errstate(all=mode):
+    with warnings.catch_warnings(), np.errstate(divide=mode, over=mode, invalid=mode):
         warnings.simplefilter('error' if promoted else 'default', RuntimeWarning)
         assert production._numerical_trouble_can_stop() is stops
 
@@ -240,8 +242,21 @@ def test_filters_of_the_running_context_are_seen():
                         'PYTHONPATH': os.pathsep.join(path for path in sys.path if path)})
 
 
+def test_a_function_of_the_caller_that_formats_warnings_is_seen(monkeypatch):
+    assert not production._numerical_trouble_can_stop()
+    monkeypatch.setattr(warnings, 'formatwarning', lambda *args, **kwargs: '')
+    assert production._numerical_trouble_can_stop()
+
+
+def test_underflow_that_is_not_ignored_keeps_the_full_pass():
+    """A plate rising 1e-200 gives underflow warnings from the geometry, not from the coordinates of the mesh."""
+    with np.errstate(under='warn'):
+        assert production._numerical_trouble_can_stop()
+    assert not production._numerical_trouble_can_stop()
+
+
 def test_a_warning_handler_of_the_caller_is_seen():
-    with warnings.catch_warnings(), np.errstate(all='warn'):
+    with warnings.catch_warnings(), np.errstate(divide='warn', over='warn', invalid='warn'):
         warnings.simplefilter('default')
         assert not production._numerical_trouble_can_stop()
         logging.captureWarnings(True)
