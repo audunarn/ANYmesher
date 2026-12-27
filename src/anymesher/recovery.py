@@ -663,6 +663,9 @@ def generate_automatic_mesh_result(
                          "reason": str(first_recoverable), "problem_element_ids": []})
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
+    # A value the first attempt could use up must not be read once more.
+    repeatable = not (policy.strict_method or by_face) and all(
+        _exact_request_value(value) for name, value in first.items() if name != "cancellation_check")
 
     def repair_uneven_neighbours() -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the
@@ -739,8 +742,12 @@ def generate_automatic_mesh_result(
                 and str(error).startswith("explicit mapped strategy")
             )
             stage = getattr(error, "_growth_repair", None)
-            if stage is not None and growth_repair is None and not (policy.strict_method or by_face):
+            if stage is not None and growth_repair is None and repeatable:
                 growth_repair = method, dict(recipe, _growth_repair=stage)
+                for name, value in entry_quality.items():
+                    # The caller's mapping may have changed since the request was made.
+                    if value is not None and recipe.get(name) is first.get(name):
+                        growth_repair[1][name] = value
             if policy.strict_method or (
                 not isinstance(error, _RECOVERABLE) and not mapped_rejection
             ):

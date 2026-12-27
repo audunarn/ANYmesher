@@ -22,7 +22,7 @@ from anygeometry.surfaces import Cylinder, Plane
 from .errors import MeshError
 from .mesh import Mesh
 
-# Beyond this many pairs the mesh is not "nearly acceptable".
+# Beyond this many pairs the mesh is not "nearly acceptable"; no round looks at more.
 MAXIMUM_PAIRS = 256
 MAXIMUM_ROUNDS = 6
 _STEPS = (0.16, 0.08, 0.04, 0.02)  # of the mean edge length at the pair
@@ -108,10 +108,39 @@ class _Patch:
                 self.neighbours.setdefault(pair[1], []).append(pair[0])
         self.nodes = {node: tuple(map(float, point)) for node, point in mesh.nodes.items()}
         self.size = {element: self.measure(element) for element in self.corners}
+        self.facing: dict[int, tuple[float, ...]] = {}
 
     def measure(self, element: int) -> float:
         points = [self.nodes[node] for node in self.corners[element]]
         return fsum(map(dist, points, points[1:] + points[:1])) / len(points)
+
+    def turns(self, element: int) -> list[tuple[float, float, float]]:
+        """The normal at every corner, as long as twice the corner triangle's area."""
+
+        body, made = self.corners[element], []
+        for a, b, c in zip(body[-1:] + body[:-1], body, body[1:] + body[:1]):
+            p, q, r = self.nodes[a], self.nodes[b], self.nodes[c]
+            u, v = [q[i] - p[i] for i in range(3)], [r[i] - q[i] for i in range(3)]
+            made.append((u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]))
+        return made
+
+    def hold_sides(self, elements) -> None:
+        """Remember which way these cells face before any point is moved."""
+
+        for element in elements:
+            if element not in self.facing:
+                self.facing[element] = tuple(fsum(axis) for axis in zip(*self.turns(element)))
+
+    def sides_kept(self, elements) -> bool:
+        """Whether every corner still turns the way its cell faced at the start.
+
+        The outline of the cells around a moved point is fixed. As long as none of
+        them turns over, they cover that outline once, so the point cannot leave
+        the material or pass a neighbour.
+        """
+
+        return all(fsum(a * b for a, b in zip(turn, self.facing[element])) > 0.0
+                   for element in elements for turn in self.turns(element))
 
     def excess(self, elements) -> float:
         """How far the pairs touching these elements are above the limit, in sum."""
@@ -168,6 +197,7 @@ def _relax(patch: _Patch, movable, pair) -> int:
     free = list(dict.fromkeys(free))
     if not free:
         return 0
+    patch.hold_sides({element for node in free for element in patch.incident[node]})
     length = 0.5 * (patch.size[pair[0]] + patch.size[pair[1]])
     kept = 0
     for step in _STEPS:
@@ -188,7 +218,7 @@ def _relax(patch: _Patch, movable, pair) -> int:
             for _gain, node, _index, point in sorted(trials):
                 old = patch.nodes[node]
                 patch.place(node, point)
-                if patch.shapes_pass(patch.incident[node]):
+                if patch.sides_kept(patch.incident[node]) and patch.shapes_pass(patch.incident[node]):
                     kept += 1
                     break
                 patch.place(node, old)
@@ -218,10 +248,11 @@ def repair_growth_by_moving_points(
     patch = _Patch(mesh, options)
     movable = _movable(geometry, mesh, patch.incident)
     for _round in range(MAXIMUM_ROUNDS):
+        # The pairs the report refuses; each is then brought below the plain limit.
         pairs = sorted(
             (a, b) for a, others in patch.neighbours.items() for b in set(others)
-            if a < b and max(patch.size[a], patch.size[b]) > options.max_element_growth * min(
-                patch.size[a], patch.size[b]))
+            if a < b and max(patch.size[a], patch.size[b]) > quality["effective_growth_limit"] * min(
+                patch.size[a], patch.size[b]))[:MAXIMUM_PAIRS]
         kept = 0
         for pair in pairs:
             _check_cancellation(cancellation_check, "uneven neighbour repair")
@@ -233,6 +264,7 @@ def repair_growth_by_moving_points(
         return None, quality, record
     candidate = mesh_from_dict(mesh_to_dict(mesh))
     candidate.hybrid_diagnostics = dict(mesh.hybrid_diagnostics)
+    candidate.seeding = mesh.seeding  # divisions and classes: no edge point is moved
     for node in moved:
         candidate.nodes[node] = np.array(patch.nodes[node], dtype=float)
     try:

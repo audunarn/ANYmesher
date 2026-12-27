@@ -9,7 +9,7 @@
   that got one keeps it. The mesh carries a `growth_point_repair` record.
 - A failed triangle repair (`S3RepairError`) is refused at once, without evaluating the surface directions of all plate
   elements first. **A mesh with a second fault, in the owner of a plate element, now reports the triangle refusal.**
-  Automatic then goes on to its next method, as after any other triangle refusal.
+  Automatic then goes on as after any other triangle refusal, so its inspection-only mesh can be the refused one itself.
 - An ANYgeometry `CancellationSignal` no longer changes the mesh of a NURBS face or slows it down: it is meshed as
   without one, and the signal is checked beside it. **Meshes and refusals made with a signal change.** Ordinary callbacks, and
   requests with a metric provider or a registered triangulator, keep their path and results.

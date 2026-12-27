@@ -157,6 +157,61 @@ def test_the_candidate_with_the_fewest_pairs_is_chosen(monkeypatch):
     assert growth.best_stage((("a", 0, q(0)),)) is None
 
 
+def test_a_point_never_leaves_the_plate_however_loose_the_shape_limits():
+    """Moving P below the lower edge would even out the sizes and turn the triangle over."""
+    geometry = GeometryModel()
+    corners = geometry.add_points(((0., 0., 0.), (2., 0., 0.), (2., .7, 0.), (0., .7, 0.)))
+    face = geometry.add_plate(corners)
+    a, b, c, d = corners
+    p, q = 11, 12
+    mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear",
+                nodes={**{v: np.array(geometry.vertex_position(v)) for v in corners},
+                       p: np.array([1., .03, 0.]), q: np.array([1., .7, 0.])},
+                quads={20: (a, p, q, d), 21: (p, b, c, q)}, tris={22: (a, b, p)},
+                node_of_vertex={v: v for v in corners}, elements_of_face={face: [20, 21, 22]})
+    for edge, body in geometry.edges.items():
+        ends = [body.start, body.end]
+        mesh.nodes_of_edge[edge] = [ends[0], q, ends[1]] if set(ends) == {c, d} else ends
+    options = StructuredMeshingOptions(max_element_growth=1.5, quality_policy=dict(
+        minimum_scaled_jacobian=.001, maximum_aspect_ratio=100., minimum_angle=.5, maximum_angle=179.5,
+        maximum_warpage=.1))
+    quality = _structured_quality_report(mesh, options)
+    assert growth.growth_only(mesh, quality)
+    patch, movable = growth._Patch(mesh, options), None
+    movable = growth._movable(geometry, mesh, patch.incident)
+    assert list(movable) == [p]
+    for pair in quality["growth_violation_pairs"]:
+        growth._relax(patch, movable, tuple(pair[:2]))
+    assert patch.nodes[p][1] > 0.
+    result, _quality, _record = growth.repair_growth_by_moving_points(geometry, mesh, quality, options)
+    assert result is None or result.nodes[p][1] > 0.
+
+
+def test_the_work_of_a_round_is_bounded_by_the_reported_pairs(monkeypatch):
+    """Many pairs between the plain and the effective limit are allowed and stay out of the queue."""
+    widths = [1., 2.01] * 70
+    widths[71] = 2.04
+    xs = np.concatenate(([0.], np.cumsum(widths)))
+    n = len(xs)
+    geometry = GeometryModel()
+    corners = geometry.add_points(((0., 0., 0.), (xs[-1], 0., 0.), (xs[-1], 3., 0.), (0., 3., 0.)))
+    face = geometry.add_plate(corners)
+    mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear")
+    mesh.nodes = {1 + i + n * j: np.array([x, float(j), 0.]) for j in range(4) for i, x in enumerate(xs)}
+    mesh.quads = {1 + i + (n - 1) * j: (1 + i + n * j, 2 + i + n * j, 2 + i + n * (j + 1), 1 + i + n * (j + 1))
+                  for j in range(3) for i in range(n - 1)}
+    mesh.elements_of_face = {face: list(mesh.quads)}
+    mesh.nodes_of_edge = {edge: [node for node in mesh.nodes if (node - 1) // n in (0, 3) or (node - 1) % n in (0, n - 1)]
+                          for edge in geometry.edges}
+    quality = _structured_quality_report(mesh, OPTIONS)
+    assert quality["growth_violation_count"] == 6
+    queued, relax = [], growth._relax
+    monkeypatch.setattr(growth, "_relax", lambda *args: queued.append(args[2]) or relax(*args))
+    growth.repair_growth_by_moving_points(geometry, mesh, quality, OPTIONS)
+    assert set(queued[:6]) == {tuple(pair[:2]) for pair in quality["growth_violation_pairs"]}
+    assert len(queued) <= 6 * growth.MAXIMUM_ROUNDS
+
+
 # --- Automatic -------------------------------------------------------------------------------------------------
 
 def refused(stage="structured"):
@@ -274,3 +329,71 @@ def test_automatic_keeps_the_mesh_of_another_method():
     result = generate_automatic_mesh_result(ell(), target_size=0.25, structured_options={"max_element_growth": 1.2})
     assert result.attempts[-1] == {"method": "native", "status": "selected"}
     assert "growth_point_repair" not in result.result.mesh.hybrid_diagnostics
+
+
+def big_ell():
+    geometry = GeometryModel()
+    geometry.add_plate(geometry.add_points(
+        ((0., 0., 0.), (5., 0., 0.), (5., 2., 0.), (2., 2., 0.), (2., 4., 0.), (0., 4., 0.))))
+    return geometry
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_automatic_publishes_the_repaired_mesh_with_every_admission(qualified):
+    limits = {"max_element_growth": 1.4}
+    result = generate_automatic_mesh_result(
+        big_ell(), target_size=.85, structured_options=limits, quality_options=dict(limits), qualified_s3=qualified,
+        structural_preparation={"declare_missing_owners": True})
+    assert result.status == "ready" and result.attempts[-1].get("repair") == "growth_points"
+    mesh = result.result.mesh
+    assert _structured_quality_report(mesh, StructuredMeshingOptions.create(limits))["accepted"]
+    if qualified:
+        assert mesh.structural_preparation["qualified_s3"]["status"] in ("ADMITTED", "NOT_APPLICABLE_NO_TRIANGLES")
+
+
+def with_beam():
+    geometry = big_ell()
+    edge = geometry.add_line(*geometry.add_points(((10., 0., 0.), (11., 0., 0.))))
+    return geometry, edge
+
+
+def test_a_request_that_can_be_read_only_once_is_not_repaired():
+    options = dict(target_size=.85, structured_options={"max_element_growth": 1.4},
+                   quality_options={"max_element_growth": 1.4},
+                   structural_preparation={"declare_missing_owners": True})
+    geometry, edge = with_beam()
+    assert len(generate_automatic_mesh_result(geometry, beam_edges=(edge,), **options).result.mesh.beams) == 1
+    geometry, edge = with_beam()
+    with pytest.raises(MeshError):
+        generate_automatic_mesh_result(geometry, beam_edges=iter([edge]), **options)
+
+
+def test_the_repair_keeps_the_limits_given_at_entry():
+    quality = {"max_element_growth": 1.35}
+    entry = StructuredMeshingOptions.create(dict(quality))
+
+    def loosen(phase):
+        if phase == "automatic meshing: uneven neighbour repair":
+            quality["max_element_growth"] = 1.4
+
+    try:
+        result = generate_automatic_mesh_result(
+            big_ell(), target_size=.85, structured_options={"max_element_growth": 1.4}, quality_options=quality,
+            structural_preparation={"declare_missing_owners": True}, cancellation_check=loosen)
+    except MeshError:
+        pass
+    else:
+        assert _structured_quality_report(result.result.mesh, entry)["accepted"]
+    assert quality["max_element_growth"] == 1.4, "the repair was reached"
+
+
+def test_the_repaired_mesh_keeps_the_seeding_of_other_faces():
+    geometry = ell()
+    square = geometry.add_plate(geometry.add_points(((5., 0., 0.), (6., 0., 0.), (6., 1., 0.), (5., 1., 0.))))
+    limits = {"max_element_growth": 1.2}
+    result = generate_hybrid_mesh_result(geometry, target_size=.25, structured_options=limits,
+                                         _growth_repair="structured")
+    seeding = result.mesh.seeding
+    edges = [use.edge for use in geometry.faces[square].loop]
+    assert seeding.classes[edges[0]] == seeding.classes[edges[2]] != seeding.classes[edges[1]]
+    assert seeding.size_field is not None and seeding.sweeps > 0
