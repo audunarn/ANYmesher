@@ -20,6 +20,7 @@ from abc import ABCMeta
 from enum import Enum, EnumType
 from itertools import compress
 from math import tau
+import warnings
 from uuid import UUID
 from numbers import Integral
 from typing import Any
@@ -928,17 +929,26 @@ def _owner_pass_wanted() -> bool:
         return True
 
 
+def _numerical_trouble_can_stop() -> bool:
+    """Whether NumPy or a warning filter is set so that a calculation can end in an error."""
+
+    modes = set(np.geterr().values())
+    return bool(modes - {"ignore", "warn", "print"}) or ("warn" in modes and any(
+        entry[0] == "error" and issubclass(RuntimeWarning, entry[2]) for entry in warnings.filters))
+
+
 def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
-    A missing or conflicting owner, a missing node or a coordinate that is not
-    finite.  The original full pass then names it, as it always did.  It also
-    runs where NumPy is set to raise and where agreeing owners could conflict
-    by an angular tolerance of one.
+    A missing or conflicting owner, a shell without corners, a missing node or
+    a coordinate that is not finite or beyond any model.  The original full pass
+    then names it, as it always did.  It also runs where a numerical warning can
+    stop the calculation, which no caller may take for a refusal, and where
+    agreeing owners could conflict by an angular tolerance of one.
     """
 
-    if "raise" in np.geterr().values():
-        return True  # the evaluation can then stop with an error that is no refusal
+    if _numerical_trouble_can_stop():
+        return True
     # Equal orientations give equal unit normals, which conflict only for an
     # angular tolerance that reaches their dot product of one, rounding included.
     strict = float(geometry.tolerance.angular) < 1.0 - 1.0e-9
@@ -947,11 +957,14 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
         if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
             return True
     try:
-        nodes = {node for element in mesh.shells for node in mesh.corners_of(element)}
+        corners = [mesh.corners_of(element) for element in mesh.shells]
+        nodes = {node for body in corners for node in body}
         points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
     except Exception:  # the full pass says what is wrong
         return True
-    return points.shape != (len(nodes), 3) or not bool(np.all(np.isfinite(points)))
+    # The bound is false for a value that is not a number; squares and sums below it stay finite.
+    return (min(map(len, corners)) < 3 or points.shape != (len(nodes), 3)
+            or not bool(np.all(np.abs(points) < 1.0e100)))
 
 
 def _reraise_unchanged(error: BaseException) -> None:

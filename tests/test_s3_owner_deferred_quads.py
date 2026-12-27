@@ -9,6 +9,8 @@ where no owner fault is visible, so a plate whose normal cannot be evaluated is
 then no longer reported instead.  ``owner_pass_where`` keeps the replay for
 callers that go on differently after the two refusals.
 """
+import warnings
+
 import numpy as np
 import pytest
 
@@ -183,15 +185,44 @@ def test_a_quad_normal_that_cannot_be_evaluated_is_no_longer_reported_instead(mo
         production.prepare_qualified_s3_mesh(mesh, geometry)
 
 
-@pytest.mark.parametrize('mode, expected', [('raise', FloatingPointError), ('ignore', S3RepairError)])
-def test_a_numerical_error_is_not_turned_into_a_refusal(monkeypatch, mode, expected):
-    """Where NumPy raises, evaluating the quad stops with an error that no recovery goes on from."""
+def _main_outcome(geometry, mesh):
+    with pytest.raises(Exception) as made:
+        production._shell_owner_authority(geometry, mesh)
+    return type(made.value)
+
+
+@pytest.mark.parametrize('mode, promoted', [
+    ('raise', False), ('warn', True), ('log', False), ('ignore', False), ('warn', False)])
+def test_huge_coordinates_end_as_the_full_pass_ends(monkeypatch, mode, promoted):
+    """A calculation that stops, by any setting, is never turned into a refusal a recovery goes on from."""
     geometry, mesh, _, _ = mixed()
     for node in (1, 4):
         mesh.nodes[node] = np.array([1e308, 1e308, 0.])
     monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
-    with np.errstate(over=mode, invalid=mode), pytest.raises(expected):
+    with warnings.catch_warnings(), np.errstate(over=mode, invalid=mode):
+        warnings.simplefilter('error' if promoted else 'ignore', RuntimeWarning)
+        expected = _main_outcome(geometry, mesh)
+        with pytest.raises(Exception) as made:
+            production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert type(made.value) is expected
+
+
+@pytest.mark.parametrize('mode, promoted, stops', [
+    ('raise', False, True), ('log', False, True), ('warn', True, True), ('warn', False, False), ('ignore', True, False)])
+def test_settings_that_let_a_calculation_stop_are_seen(mode, promoted, stops):
+    with warnings.catch_warnings(), np.errstate(all=mode):
+        warnings.simplefilter('error' if promoted else 'default', RuntimeWarning)
+        assert production._numerical_trouble_can_stop() is stops
+
+
+def test_a_quad_without_corners_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, _, _ = mixed()
+    mesh.quads[QUAD] = ()
+    expected = _original_pass_one_error(geometry, mesh)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
         production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
 
 
 def _undecided():
