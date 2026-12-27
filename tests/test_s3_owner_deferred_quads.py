@@ -289,6 +289,26 @@ def test_coordinates_of_no_possible_size_keep_the_full_pass(monkeypatch, value, 
     assert (QUAD in calls) is full
 
 
+@pytest.mark.parametrize('height, full', [(1e155, True), (1e80, True), (1e-200, True), (np.inf, True), (3., False)])
+@pytest.mark.parametrize('where', ['surface', 'point'])
+def test_geometry_of_no_possible_size_keeps_the_full_pass(monkeypatch, where, height, full):
+    """The evaluation reads the surface and the points of a plate, not only the nodes of the mesh."""
+    geometry, mesh, quad_face, _ = mixed()
+    if where == 'surface':
+        surface = geometry.faces[quad_face].surface
+        object.__setattr__(surface, 'origin', np.array([0., 0., height]))
+    else:
+        vertex = geometry.edges[geometry.faces[quad_face].loop[0].edge].start
+        object.__setattr__(geometry.vertices[vertex], 'position', np.array([0., 0., height]))
+    calls = _count_owner_normals(monkeypatch)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with pytest.raises(Exception):
+            production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert (QUAD in calls) is full
+
+
 def _undecided():
     raise ValueError('cannot tell')
 

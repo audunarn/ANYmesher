@@ -484,7 +484,7 @@ def _is_one_of(kind, kinds) -> bool:
     return False
 
 
-def _library_plain(roots, *, skip=()) -> bool:
+def _library_plain(roots, *, skip=(), numbers=None) -> bool:
     """Whether everything reachable from ``roots`` is library data or plain data.
 
     Exact builtin scalars, exact containers, exact NumPy arrays and scalars of
@@ -493,7 +493,8 @@ def _library_plain(roots, *, skip=()) -> bool:
     compared by identity and only classes with a plain metaclass are inspected
     further; instance state is read through ``object.__getattribute__``.  So no
     caller code runs here (defence in depth; caller hooks are not defended by
-    the contract).  Anything else fails.
+    the contract).  Anything else fails.  ``numbers`` collects the floating
+    point values met on the way, as arrays.
     """
     stack = list(roots)
     seen = {id(value) for value in skip}
@@ -506,6 +507,8 @@ def _library_plain(roots, *, skip=()) -> bool:
         if not _is_one_of(type(kind), _PLAIN_METACLASSES):
             return False
         if _is_one_of(kind, _PLAIN_SCALARS):
+            if numbers is not None and kind is float:
+                numbers.append(np.array([value]))
             continue
         if _is_one_of(kind, _PLAIN_CONTAINERS):
             if kind is dict:
@@ -517,10 +520,14 @@ def _library_plain(roots, *, skip=()) -> bool:
         if kind is np.ndarray:
             if value.dtype.kind not in _NUMERIC_KINDS:
                 return False
+            if numbers is not None and value.dtype.kind in "fc":
+                numbers.append(value.ravel())
             continue
         if issubclass(kind, np.generic):
             if kind.__module__ != "numpy" or np.dtype(kind).kind not in _NUMERIC_KINDS:
                 return False
+            if numbers is not None and np.dtype(kind).kind in "fc":
+                numbers.append(np.array([value]))
             continue
         module = kind.__module__
         if type(module) is not str or module.partition(".")[0] not in _LIBRARY_ROOTS:
@@ -958,8 +965,8 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
     A missing or conflicting owner, a shell without corners, a missing node or
-    a coordinate that is not finite or of no possible size.  The original full pass
-    then names it, as it always did.  It also runs where a numerical warning can
+    a number in the mesh or its geometry that is not finite or of no possible
+    size.  The original full pass then names it, as it always did.  It also runs where a numerical warning can
     stop the calculation, which no caller may take for a refusal, and where
     agreeing owners could conflict by an angular tolerance of one.
     """
@@ -977,13 +984,20 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
         corners = [mesh.corners_of(element) for element in mesh.shells]
         nodes = {node for body in corners for node in body}
         points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
+        if min(map(len, corners)) < 3 or points.shape != (len(nodes), 3):
+            return True
+        # Everything the evaluation reads: the shells' faces with their surfaces, the edges and all points.
+        faces = [geometry.faces[face_id] for face_id in set(traced["face_by_element"].values())]
+        edges = [geometry.edges[use.edge] for face in faces for loop in (face.loop, *face.holes) for use in loop]
+        numbers = [points.ravel()]
+        if not _library_plain([faces, edges, list(geometry.vertices.values())], skip=(geometry,), numbers=numbers):
+            return True
     except Exception:  # the full pass says what is wrong
         return True
-    # Sums and products of up to three coordinates within these bounds neither overflow nor
-    # underflow, so no numerical warning comes from them. False for what is not a number.
-    size = np.abs(points)
-    return (min(map(len, corners)) < 3 or points.shape != (len(nodes), 3)
-            or not bool(np.all((size == 0.0) | ((size > 1.0e-100) & (size < 1.0e100)))))
+    # The squared length of a normal is of the fourth order in these; up to the sixth order nothing
+    # within the bounds overflows or underflows. False for what is not a number.
+    size = np.abs(np.concatenate(numbers))
+    return not bool(np.all((size == 0.0) | ((size > 1.0e-50) & (size < 1.0e50))))
 
 
 def _reraise_unchanged(error: BaseException) -> None:
