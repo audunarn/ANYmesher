@@ -930,14 +930,19 @@ def _owner_pass_wanted() -> bool:
         return True
 
 
+_PLAIN_SHOWWARNING = getattr(warnings, "_showwarning_orig", None)  # unknown: every handler counts as someone's own
+
+
 def _numerical_trouble_can_stop() -> bool:
     """Whether NumPy or a warning filter is set so that a calculation can end in an error."""
 
     modes = set(np.geterr().values())
-    if modes - {"ignore", "warn", "print"}:
+    if modes - {"ignore", "warn"}:
         return True
     if "warn" not in modes:
         return False
+    if warnings.showwarning is not _PLAIN_SHOWWARNING:
+        return True  # someone's own handler, for instance logging, may raise
     filters = list(warnings.filters)
     if getattr(sys.flags, "context_aware_warnings", False):  # filters of the running context are kept apart
         current = getattr(warnings, "_get_filters", None)
@@ -951,7 +956,7 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
     A missing or conflicting owner, a shell without corners, a missing node or
-    a coordinate that is not finite or beyond any model.  The original full pass
+    a coordinate that is not finite or of no possible size.  The original full pass
     then names it, as it always did.  It also runs where a numerical warning can
     stop the calculation, which no caller may take for a refusal, and where
     agreeing owners could conflict by an angular tolerance of one.
@@ -972,9 +977,11 @@ def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping
         points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
     except Exception:  # the full pass says what is wrong
         return True
-    # The bound is false for a value that is not a number; squares and sums below it stay finite.
+    # Sums and products of up to three coordinates within these bounds neither overflow nor
+    # underflow, so no numerical warning comes from them. False for what is not a number.
+    size = np.abs(points)
     return (min(map(len, corners)) < 3 or points.shape != (len(nodes), 3)
-            or not bool(np.all(np.abs(points) < 1.0e100)))
+            or not bool(np.all((size == 0.0) | ((size > 1.0e-100) & (size < 1.0e100)))))
 
 
 def _reraise_unchanged(error: BaseException) -> None:

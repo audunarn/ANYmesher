@@ -9,6 +9,7 @@ where no owner fault is visible, so a plate whose normal cannot be evaluated is
 then no longer reported instead.  ``owner_pass_where`` keeps the replay for
 callers that go on differently after the two refusals.
 """
+import logging
 import os
 import subprocess
 import sys
@@ -27,6 +28,14 @@ from anygeometry.structural import Orientation
 from anymesher.mesh import Mesh
 
 QUAD, TRI = 10, 20
+
+
+@pytest.fixture(autouse=True)
+def _ordinary_warnings():
+    """The tests choose their own settings, whatever Python was started with."""
+    with warnings.catch_warnings(), np.errstate(divide='warn', over='warn', under='ignore', invalid='warn'):
+        warnings.resetwarnings()
+        yield
 
 
 def mixed(*, quad_owner=True, tolerance=None):
@@ -227,7 +236,20 @@ def test_filters_of_the_running_context_are_seen():
             "    assert stop()\n"
             "assert not stop()\n")
     subprocess.run([sys.executable, '-X', 'context_aware_warnings=1', '-c', code], check=True,
-                   env={**os.environ, 'PYTHONPATH': os.pathsep.join(path for path in sys.path if path)})
+                   env={**{name: value for name, value in os.environ.items() if name != 'PYTHONWARNINGS'},
+                        'PYTHONPATH': os.pathsep.join(path for path in sys.path if path)})
+
+
+def test_a_warning_handler_of_the_caller_is_seen():
+    with warnings.catch_warnings(), np.errstate(all='warn'):
+        warnings.simplefilter('default')
+        assert not production._numerical_trouble_can_stop()
+        logging.captureWarnings(True)
+        try:
+            assert production._numerical_trouble_can_stop()
+        finally:
+            logging.captureWarnings(False)
+        assert not production._numerical_trouble_can_stop()
 
 
 def test_a_quad_without_corners_still_wins_over_a_repair_failure(monkeypatch):
@@ -238,6 +260,18 @@ def test_a_quad_without_corners_still_wins_over_a_repair_failure(monkeypatch):
     with pytest.raises(Exception) as made:
         production.prepare_qualified_s3_mesh(mesh, geometry)
     _same_refusal(made.value, expected)
+
+
+@pytest.mark.parametrize('value, full', [(5e-324, True), (-1e-120, True), (1e120, True), (np.nan, True),
+                                         (6e-17, False), (0., False), (-0., False), (1e6, False)])
+def test_coordinates_of_no_possible_size_keep_the_full_pass(monkeypatch, value, full):
+    geometry, mesh, _, _ = mixed()
+    mesh.nodes[1] = np.array([value, 0., 0.])
+    calls = _count_owner_normals(monkeypatch)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert (QUAD in calls) is full
 
 
 def _undecided():
