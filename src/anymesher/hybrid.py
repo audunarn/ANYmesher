@@ -9245,6 +9245,8 @@ def generate_hybrid_mesh_result(
 
     if _growth_repair == "structured":
         repaired, _quality = moved_points(candidate, gate_quality, "structured")
+        # Any admission given before the points moved is gone: ask for it on the final mesh.
+        repaired.defer_qualified_s3 = qualified_s3
         return _finalize_hybrid_candidate(repaired, cancellation_check=cancellation_check)
     if strategy is MeshingStrategy.MAPPED:
         raise MeshError(

@@ -1,5 +1,6 @@
 """Automatic's last step: move a few points beside uneven neighbours, never past an ordinary limit."""
 from copy import deepcopy
+from dataclasses import replace
 
 from types import SimpleNamespace
 
@@ -623,6 +624,26 @@ def test_automatic_publishes_the_repaired_mesh_with_every_admission(qualified):
     assert _structured_quality_report(mesh, StructuredMeshingOptions.create(limits))["accepted"]
     if qualified:
         assert mesh.structural_preparation["qualified_s3"]["status"] in ("ADMITTED", "NOT_APPLICABLE_NO_TRIANGLES")
+
+
+@pytest.mark.parametrize("stage", ["structured", "fallback", "growth_limited"])
+def test_a_repaired_mesh_is_admitted_anew_when_it_was_admitted_early(monkeypatch, stage):
+    """S3 preparation itself may leave the uneven neighbours that the repair then removes."""
+    from anymesher import hybrid
+    judge, options, calls = hybrid._structured_quality_report, {"max_element_growth": 1.4}, []
+
+    def first_look_is_fine(mesh, limits):
+        calls.append(limits)
+        return judge(mesh, replace(limits, max_element_growth=9.) if len(calls) == 1 else limits)
+
+    monkeypatch.setattr(hybrid, "_structured_quality_report", first_look_is_fine)
+    mesh = generate_hybrid_mesh_result(big_ell(), target_size=.85, structured_options=options, qualified_s3=True,
+                                       structural_preparation={"declare_missing_owners": True},
+                                       _growth_repair=stage).mesh
+    assert mesh.tris and "growth_point_repair" in mesh.hybrid_diagnostics
+    record = mesh.structural_preparation["qualified_s3"]
+    assert record["status"] == "ADMITTED" and sorted(record["element_ids"]) == sorted(mesh.tris)
+    assert judge(mesh, StructuredMeshingOptions.create(options))["accepted"]
 
 
 @pytest.mark.parametrize("faces", [lambda: range(1, 2), lambda: iter([1]), lambda: np.array([1])])
