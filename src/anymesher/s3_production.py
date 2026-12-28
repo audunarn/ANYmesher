@@ -11,13 +11,19 @@ owner, an unsupported T6, or exhausted repair raises a typed S3 rejection.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import fields
 from abc import ABCMeta
 from enum import Enum, EnumType
+from gc import get_referents
 from itertools import compress
 from math import tau
+import sys
+from types import MappingProxyType
+import warnings
 from uuid import UUID
 from numbers import Integral
 from typing import Any
@@ -480,7 +486,7 @@ def _is_one_of(kind, kinds) -> bool:
     return False
 
 
-def _library_plain(roots, *, skip=()) -> bool:
+def _library_plain(roots, *, skip=(), numbers=None) -> bool:
     """Whether everything reachable from ``roots`` is library data or plain data.
 
     Exact builtin scalars, exact containers, exact NumPy arrays and scalars of
@@ -489,7 +495,8 @@ def _library_plain(roots, *, skip=()) -> bool:
     compared by identity and only classes with a plain metaclass are inspected
     further; instance state is read through ``object.__getattribute__``.  So no
     caller code runs here (defence in depth; caller hooks are not defended by
-    the contract).  Anything else fails.
+    the contract).  Anything else fails.  ``numbers`` collects the floating
+    point values met on the way, as arrays.
     """
     stack = list(roots)
     seen = {id(value) for value in skip}
@@ -502,6 +509,8 @@ def _library_plain(roots, *, skip=()) -> bool:
         if not _is_one_of(type(kind), _PLAIN_METACLASSES):
             return False
         if _is_one_of(kind, _PLAIN_SCALARS):
+            if numbers is not None and kind is float:
+                numbers.append(np.array([value]))
             continue
         if _is_one_of(kind, _PLAIN_CONTAINERS):
             if kind is dict:
@@ -513,10 +522,14 @@ def _library_plain(roots, *, skip=()) -> bool:
         if kind is np.ndarray:
             if value.dtype.kind not in _NUMERIC_KINDS:
                 return False
+            if numbers is not None and value.dtype.kind in "fc":
+                numbers.append(value.ravel())
             continue
         if issubclass(kind, np.generic):
             if kind.__module__ != "numpy" or np.dtype(kind).kind not in _NUMERIC_KINDS:
                 return False
+            if numbers is not None and np.dtype(kind).kind in "fc":
+                numbers.append(np.array([value]))
             continue
         module = kind.__module__
         if type(module) is not str or module.partition(".")[0] not in _LIBRARY_ROOTS:
@@ -884,7 +897,8 @@ def prepare_qualified_s3_mesh(
     elif not _owner_inputs_intact(geometry, mesh, revision, snapshot):
         # The original pass 1 can no longer be replayed faithfully.
         raise S3OwnerAuthorityError(_INPUTS_CHANGED)
-    if isinstance(failure, S3RepairError) and not _owner_visibly_at_fault(geometry, mesh, pass_one):
+    if (isinstance(failure, S3RepairError) and not _owner_visibly_at_fault(geometry, mesh, pass_one)
+            and not _owner_pass_wanted()):
         # Owner decision 2026-12-27: an exhausted triangle repair is refused at
         # once.  Evaluating the normal of every shell could only name another refusal.
         _reraise_unchanged(failure)
@@ -899,26 +913,117 @@ def prepare_qualified_s3_mesh(
 _INPUTS_CHANGED = "qualified-S3 inputs changed during preparation (prepared geometry or caller mesh)"
 
 
+_OWNER_PASS_WANTED: ContextVar[Callable[[], bool] | None] = ContextVar("anymesher_owner_pass_wanted", default=None)
+
+
+@contextmanager
+def owner_pass_where(wanted: Callable[[], bool]):
+    """Keep the full owner pass after a failed repair where ``wanted()`` holds.
+
+    For callers that go on differently after an owner refusal than after a
+    failed repair: they must learn which of the two it is.
+    """
+
+    token = _OWNER_PASS_WANTED.set(wanted)
+    try:
+        yield
+    finally:
+        _OWNER_PASS_WANTED.reset(token)
+
+
+def _owner_pass_wanted() -> bool:
+    wanted = _OWNER_PASS_WANTED.get()
+    try:
+        return wanted is not None and bool(wanted())
+    except Exception:  # undecided: the full pass is the safe answer
+        return True
+
+
+# Python's own warning output; where it is unknown every handler counts as someone's own.
+_PLAIN_WARNING_OUTPUT = tuple(getattr(warnings, name, None) for name in ("_showwarning_orig", "_formatwarning_orig"))
+
+
+def _numerical_trouble_can_stop() -> bool:
+    """Whether NumPy or a warning filter is set so that a calculation can end in an error."""
+
+    settings = np.geterr()
+    modes = set(settings.values())
+    if modes - {"ignore", "warn"} or settings["under"] != "ignore":  # underflow is ignored unless someone asks
+        return True
+    if "warn" not in modes:
+        return False
+    if any(now is not plain for now, plain in zip((warnings.showwarning, warnings.formatwarning), _PLAIN_WARNING_OUTPUT)):
+        return True  # someone's own handler, for instance logging, may raise
+    filters = list(warnings.filters)
+    if getattr(sys.flags, "context_aware_warnings", False):  # filters of the running context are kept apart
+        current = getattr(warnings, "_get_filters", None)
+        if current is None:
+            return True
+        filters += current()
+    return any(entry[0] == "error" and issubclass(RuntimeWarning, entry[2]) for entry in filters)
+
+
+def _ordinary_tables(geometry: GeometryModel) -> bool:
+    """Whether the model holds only objects of Python, NumPy and the library, and its views show its own tables.
+
+    A table of the caller's own may do anything when it is read, so only types are looked at.
+    """
+
+    state = vars(geometry)
+    for value in state.values():
+        module = type(value).__module__
+        if type(module) is not str or module.partition(".")[0] not in ("builtins", "uuid", "numpy", *_LIBRARY_ROOTS):
+            return False
+    return all(type(state.get("_" + name)) is dict and type(state.get(name)) is MappingProxyType
+               and [table is state["_" + name] for table in get_referents(state[name])] == [True]
+               for name in ("vertices", "edges", "faces", "face_uses"))
+
+
 def _owner_visibly_at_fault(geometry: GeometryModel, mesh: Mesh, traced: Mapping[str, Any]) -> bool:
     """Whether some shell has an owner refusal that shows without evaluating a normal.
 
-    A missing or conflicting owner, a missing node or a coordinate that is not
-    finite.  The original full pass then names it, as it always did.
+    A missing or conflicting owner, a shell without corners, a missing node or
+    a number in the mesh or its geometry that is not finite or of no possible
+    size.  The original full pass then names it, as it always did.  It also runs
+    where the failure came before the owners were read, where the model holds a
+    table or another object of the caller's own, where a numerical warning can stop the calculation, which no caller may take for a refusal,
+    and where agreeing owners could conflict by an angular tolerance of one.
+    Library functions that a caller has replaced are not looked for (owner, 2026-12-27).
     """
 
-    # Equal orientations give equal unit normals, which conflict only for an
-    # angular tolerance that reaches their dot product of one.
-    strict = float(geometry.tolerance.angular) < 0.99
-    for face_id in set(traced["face_by_element"].values()):
-        uses = traced["face_use_ids"].get(face_id, ())
-        if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
-            return True
+    if "face_by_element" not in traced or _numerical_trouble_can_stop() or not _ordinary_tables(geometry):
+        return True
     try:
-        nodes = {node for element in mesh.shells for node in mesh.corners_of(element)}
+        # Everything the evaluation reads: the shells' faces with their surfaces, the edges, all points and the owners.
+        # The mesh was found plain before the first evaluation.  Nothing is read from an object before it is, too.
+        face_ids = set(traced["face_by_element"].values())
+        faces = [geometry.faces[face_id] for face_id in face_ids]
+        numbers: list[np.ndarray] = []
+        if not _library_plain([faces, geometry._vertices, geometry._face_uses, geometry._tolerance,
+                               list(geometry._faces), list(geometry._edges)], skip=(geometry,), numbers=numbers):
+            return True
+        edges = [geometry.edges[use.edge] for face in faces for loop in (face.loop, *face.holes) for use in loop]
+        if not _library_plain(edges, skip=(geometry,), numbers=numbers):
+            return True
+        # Equal orientations give equal unit normals, which conflict only for an
+        # angular tolerance that reaches their dot product of one, rounding included.
+        strict = float(geometry.tolerance.angular) < 1.0 - 1.0e-9
+        for face_id in face_ids:
+            uses = traced["face_use_ids"].get(face_id, ())
+            if len({int(geometry.face_uses[use].orientation) for use in uses}) != 1 or (len(uses) > 1 and not strict):
+                return True
+        corners = [mesh.corners_of(element) for element in mesh.shells]
+        nodes = {node for body in corners for node in body}
         points = np.asarray([mesh.nodes[node] for node in nodes], dtype=float)
+        if min(map(len, corners)) < 3 or points.shape != (len(nodes), 3):
+            return True
+        numbers.append(points.ravel())
     except Exception:  # the full pass says what is wrong
         return True
-    return points.shape != (len(nodes), 3) or not bool(np.all(np.isfinite(points)))
+    # The squared length of a normal is of the fourth order in these; up to the sixth order nothing
+    # within the bounds overflows or underflows. False for what is not a number.
+    size = np.abs(np.concatenate(numbers))
+    return not bool(np.all((size == 0.0) | ((size > 1.0e-50) & (size < 1.0e50))))
 
 
 def _reraise_unchanged(error: BaseException) -> None:

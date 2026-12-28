@@ -99,7 +99,7 @@ from .quad.public_integration import (
 )
 from .quad.state import QuadMeshState
 from .quad.validate import QuadQualityRejected, validate_planar_quad_result
-from .s3_production import prepare_qualified_s3_mesh
+from .s3_production import owner_pass_where, prepare_qualified_s3_mesh
 from .s3_repair import S3RepairError
 from .seeding import Seeding, SeedingConflict, SeedingInfeasible, edge_distribution, solve_seeding
 from .serialize import mesh_from_dict, mesh_to_dict
@@ -3897,7 +3897,8 @@ def _quad_first_apply_qualified_s3(
     """Attach the established qualified-S3 admission to a quad-first result."""
     _check_cancellation(cancellation_check, "quad-first qualified S3 preparation start")
     try:
-        prepared_mesh, record = prepare_qualified_s3_mesh(result.mesh, source_geometry)
+        with owner_pass_where(lambda: True):  # an owner refusal must not leave a mesh to inspect
+            prepared_mesh, record = prepare_qualified_s3_mesh(result.mesh, source_geometry)
     except S3RepairError as error:
         # The geometry-valid candidate has already passed the quad-first
         # publication audit. Keep it available to the opt-in recovery caller;
