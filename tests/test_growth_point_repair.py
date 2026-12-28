@@ -699,7 +699,6 @@ def test_a_class_has_no_say_in_whether_it_is_plain():
     from anymesher import recovery
     pretender = SaysNumPy("Pretender", (int,), {})(1)
     assert type(pretender) in (np.int64,)
-    assert not recovery._exact_request_value(pretender, (np.int64,))
     assert not recovery._readable_again(pretender)
     assert recovery._readable_again(np.float64(.5))
     assert recovery._repeat_limits({}, None) == {"fallback": None}
@@ -774,6 +773,16 @@ def test_a_long_list_is_judged_by_every_kind_in_it():
     assert readable((np.int64(1),) * 5 + (2, 2.5, (np.int64(3), 4), "a", None, 1))
     for odd in (iter(()), object(), (1, object()), {"a": object()}, np.array([1])):
         assert not readable((1, np.int64(1), np.int64(1), odd)) and not readable([(1,), odd, 1])
+
+
+def test_nothing_is_read_through_at_entry(monkeypatch):
+    monkeypatch.setattr(recovery, "_readable_again", lambda value: pytest.fail("read too early"))
+    geometry, edge = with_beam()
+    fallback = {"allow_detached_partition": (True, .5) * 1000}
+    result = generate_automatic_mesh_result(geometry, target_size=.85, fallback_structured_options=fallback)
+    assert result.status == "ready"
+    assert recovery._repeat_limits({}, fallback) is None
+    assert recovery._repeat_limits({}, {"quality_policy": iter(())}) is None
 
 
 def test_a_miss_of_stricter_final_limits_alone_is_refused_as_before():

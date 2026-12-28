@@ -166,18 +166,12 @@ _FALLBACK_NEUTRAL = frozenset({
 })
 
 
-def _is_one_of(kind: type, kinds: tuple[type, ...]) -> bool:
-    """Identity membership: a caller's class has no say in it."""
-
-    return any(kind is candidate for candidate in kinds)
-
-
-def _exact_request_value(value: Any, also: tuple[type, ...] = ()) -> bool:
+def _exact_request_value(value: Any) -> bool:
     """Whether a value can be read again unchanged (decision 2026-12-04).
 
-    Only exact built-in types, the library's own option classes and the types
-    in ``also``, containers included; subclasses, iterators, other NumPy values
-    and any other object do not qualify, so such a request keeps its refusal.
+    Only exact built-in types and the library's own option classes, containers
+    included; subclasses, iterators, NumPy values and any other object do not
+    qualify, so such a request keeps its refusal.
     """
 
     from .hybrid import CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy
@@ -187,23 +181,14 @@ def _exact_request_value(value: Any, also: tuple[type, ...] = ()) -> bool:
     from .structured import StructuredMeshingOptions
 
     kind = type(value)
-    if _is_one_of(kind, (type(None), bool, int, float, str)):
+    if kind in (type(None), bool, int, float, str):
         return True
-    if _is_one_of(kind, (tuple, list, set, frozenset)):
-        known = int
-        for item in value:
-            if type(item) is known:
-                continue  # a type that is accepted as such: lists of members can be very long
-            if not _exact_request_value(item, also):
-                return False
-            if not _is_one_of(type(item), (tuple, list, set, frozenset, dict)):
-                known = type(item)
-        return True
+    if kind in (tuple, list, set, frozenset):
+        return all(_exact_request_value(item) for item in value)
     if kind is dict:
-        return all(_exact_request_value(item, also) for pair in value.items() for item in pair)
-    return _is_one_of(kind, (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
-                             NativeMeshingOptions, StructuralPreparationOptions, Refinement,
-                             StructuredMeshingOptions, *also))
+        return all(_exact_request_value(item) for pair in value.items() for item in pair)
+    return kind in (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
+                    NativeMeshingOptions, StructuralPreparationOptions, Refinement, StructuredMeshingOptions)
 
 
 _NUMPY_INTEGERS = tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
@@ -224,13 +209,39 @@ def _own_limits(value: Any) -> Any:
                    quality_policy=replace(value.quality_policy))
 
 
-def _readable_again(value: Any) -> bool:
-    """Whether the last repair may read a value of the request once more."""
+def _is_one_of(kind: type, kinds: tuple[type, ...]) -> bool:
+    """Identity membership: a caller's class has no say in it."""
 
-    from .structured import MeshQualityPolicy, StructurePreference
+    return any(kind is candidate for candidate in kinds)
+
+
+def _readable_again(value: Any) -> bool:
+    """Whether the last repair may read a value of the request once more.
+
+    As ``_exact_request_value``, and also plain NumPy numbers, ranges and limits.
+    """
+
+    from .hybrid import CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy
+    from .native_v2 import NativeMeshingOptions
+    from .preparation import StructuralPreparationOptions
+    from .refinement import Refinement
+    from .structured import MeshQualityPolicy, StructuredMeshingOptions, StructurePreference
+
+    plain = {id(kind) for kind in (
+        type(None), bool, int, float, str, range, *_NUMPY_NUMBERS, CertificationMode, GeometryMutationPolicy,
+        MeshingStrategy, OverlapPolicy, NativeMeshingOptions, StructuralPreparationOptions, Refinement,
+        MeshQualityPolicy, StructuredMeshingOptions, StructurePreference)}
+
+    def read(item: Any) -> bool:
+        kind = type(item)
+        if id(kind) in plain:
+            return True
+        if _is_one_of(kind, (tuple, list, set, frozenset)):
+            return all(map(read, item))
+        return kind is dict and all(map(read, item)) and all(map(read, item.values()))
 
     try:
-        return _exact_request_value(value, (range, StructurePreference, MeshQualityPolicy, *_NUMPY_NUMBERS))
+        return read(value)
     except Exception:  # a list that holds itself
         return False
 
@@ -238,10 +249,17 @@ def _readable_again(value: Any) -> bool:
 def _repeat_limits(entry: Mapping[str, Any], fallback: Any) -> dict[str, Any] | None:
     """Own copies of the limits for a last repair, or ``None`` where they are not plain.
 
-    Called before any callback, with the ``_entry_quality`` of the request.
+    Called before any callback, with the ``_entry_quality`` of the request. It
+    looks at the kind of each limit only, so it takes no time worth mentioning.
     """
 
-    if not _readable_again(fallback):
+    from .structured import MeshQualityPolicy, StructuredMeshingOptions
+
+    if type(fallback) is dict:
+        policy = fallback.get("quality_policy")
+        if not _is_one_of(type(policy), (type(None), dict, MeshQualityPolicy)):
+            return None
+    elif fallback is not None and type(fallback) is not StructuredMeshingOptions:
         return None
     try:
         limits = {name: _own_limits(value) for name, value in entry.items()}
