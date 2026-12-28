@@ -3,19 +3,42 @@
 Pass 1 evaluates only the triangles' owner normals (the only ones repair
 uses).  Quads are covered by pass 2 when they reach it unchanged; otherwise,
 and on any failure, the original full pass 1 is replayed so that refusals keep
-the original type, message and element.  Only the refusal timing changes.
+the original type, message and element.  One refusal differs from the original
+(owner, 2026-12-27): an exhausted triangle repair is refused without that replay
+where no owner fault is visible, so a plate whose normal cannot be evaluated is
+then no longer reported instead.  ``owner_pass_where`` keeps the replay for
+callers that go on differently after the two refusals.
 """
+import logging
+import os
+import subprocess
+import sys
+from types import MappingProxyType
+import warnings
+
 import numpy as np
 import pytest
 
 from anymesher import s3_production as production
+from anymesher.s3_production import S3OwnerAuthorityError
 from anymesher.s3_repair import S3RepairError
 
 from anygeometry import GeometryModel
+from anygeometry.tolerance import TolerancePolicy
 from anygeometry.structural import Orientation
 from anymesher.mesh import Mesh
 
 QUAD, TRI = 10, 20
+
+
+@pytest.fixture(autouse=True)
+def _ordinary_warnings(monkeypatch):
+    """The tests choose their own settings, whatever Python was started with."""
+    with warnings.catch_warnings(), np.errstate(divide='warn', over='warn', under='ignore', invalid='warn'):
+        warnings.resetwarnings()
+        if sys.flags.context_aware_warnings:  # the filters Python was started with are kept apart
+            monkeypatch.setattr(warnings, 'filters', [])
+        yield
 
 
 def mixed(*, quad_owner=True, tolerance=None):
@@ -114,6 +137,290 @@ def test_quad_refusal_wins_over_a_later_repair_failure(monkeypatch, fault):
     with pytest.raises(Exception) as made:
         production.prepare_qualified_s3_mesh(mesh, geometry)
     _same_refusal(made.value, expected)
+
+
+def test_a_conflicting_quad_owner_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, quad_face, _ = mixed()
+    geometry.add_sheet((quad_face,), orientations=(Orientation.REVERSED,))
+    expected = _original_pass_one_error(geometry, mesh)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
+
+
+def test_a_conflict_by_angular_tolerance_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, quad_face, _ = mixed(tolerance=TolerancePolicy(angular=1.0))
+    geometry.add_sheet((quad_face,))
+    expected = _original_pass_one_error(geometry, mesh)
+    assert 'conflicting' in str(expected)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
+
+
+def test_an_exhausted_repair_is_refused_without_evaluating_any_quad(monkeypatch):
+    """Owner decision 2026-12-27: nothing visible is wrong with the quad, so its normal is not evaluated."""
+    geometry, mesh, _, _ = mixed()
+    calls = _count_owner_normals(monkeypatch)
+    failure = S3RepairError('repair exhausted', attempts=())
+
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(production, 'repair_s3_admission', failing)
+    with pytest.raises(S3RepairError) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert made.value is failure and made.value.__context__ is None
+    assert QUAD not in calls
+
+
+def _failing_quad_normal(monkeypatch):
+    real = production._physical_owner_normal
+
+    def normal(geometry, mesh, *, element_id, **kwargs):
+        if element_id == QUAD:
+            raise S3OwnerAuthorityError('quad normal cannot be evaluated')
+        return real(geometry, mesh, element_id=element_id, **kwargs)
+
+    monkeypatch.setattr(production, '_physical_owner_normal', normal)
+    monkeypatch.setattr(production, '_owner_normals_by_face', lambda *args, **kwargs: {})
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+
+
+@pytest.mark.parametrize('owners, angular', [(1, None), (2, None), (2, .995)])
+def test_a_quad_normal_that_cannot_be_evaluated_is_no_longer_reported_instead(monkeypatch, owners, angular):
+    """The one approved difference; more owners that agree change nothing about it."""
+    geometry, mesh, quad_face, _ = mixed(tolerance=None if angular is None else TolerancePolicy(angular=angular))
+    if owners == 2:
+        geometry.add_sheet((quad_face,))
+    _failing_quad_normal(monkeypatch)
+    with pytest.raises(S3RepairError):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+
+
+def _main_outcome(geometry, mesh):
+    with pytest.raises(Exception) as made:
+        production._shell_owner_authority(geometry, mesh)
+    return type(made.value)
+
+
+@pytest.mark.parametrize('mode, promoted', [
+    ('raise', False), ('warn', True), ('log', False), ('ignore', False), ('warn', False)])
+def test_huge_coordinates_end_as_the_full_pass_ends(monkeypatch, mode, promoted):
+    """A calculation that stops, by any setting, is never turned into a refusal a recovery goes on from."""
+    geometry, mesh, _, _ = mixed()
+    for node in (1, 4):
+        mesh.nodes[node] = np.array([1e308, 1e308, 0.])
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with warnings.catch_warnings(), np.errstate(over=mode, invalid=mode):
+        warnings.simplefilter('error' if promoted else 'ignore', RuntimeWarning)
+        expected = _main_outcome(geometry, mesh)
+        with pytest.raises(Exception) as made:
+            production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert type(made.value) is expected
+
+
+@pytest.mark.parametrize('mode, promoted, stops', [
+    ('raise', False, True), ('log', False, True), ('warn', True, True), ('warn', False, False), ('ignore', True, False)])
+def test_settings_that_let_a_calculation_stop_are_seen(mode, promoted, stops):
+    with warnings.catch_warnings(), np.errstate(divide=mode, over=mode, invalid=mode):
+        warnings.simplefilter('error' if promoted else 'default', RuntimeWarning)
+        assert production._numerical_trouble_can_stop() is stops
+
+
+def test_filters_of_the_running_context_are_seen():
+    """Python can keep the filters of ``catch_warnings`` apart from ``warnings.filters``."""
+    code = ("import warnings, numpy as np; from anymesher.s3_production import _numerical_trouble_can_stop as stop\n"
+            "assert not stop()\n"
+            "with warnings.catch_warnings():\n"
+            "    warnings.simplefilter('error', RuntimeWarning)\n"
+            "    assert stop()\n"
+            "assert not stop()\n")
+    subprocess.run([sys.executable, '-X', 'context_aware_warnings=1', '-c', code], check=True,
+                   env={**{name: value for name, value in os.environ.items() if name != 'PYTHONWARNINGS'},
+                        'PYTHONPATH': os.pathsep.join(path for path in sys.path if path)})
+
+
+def test_a_function_of_the_caller_that_formats_warnings_is_seen(monkeypatch):
+    assert not production._numerical_trouble_can_stop()
+    monkeypatch.setattr(warnings, 'formatwarning', lambda *args, **kwargs: '')
+    assert production._numerical_trouble_can_stop()
+
+
+def test_underflow_that_is_not_ignored_keeps_the_full_pass():
+    """A plate rising 1e-200 gives underflow warnings from the geometry, not from the coordinates of the mesh."""
+    with np.errstate(under='warn'):
+        assert production._numerical_trouble_can_stop()
+    assert not production._numerical_trouble_can_stop()
+
+
+def test_a_warning_handler_of_the_caller_is_seen():
+    with warnings.catch_warnings(), np.errstate(divide='warn', over='warn', invalid='warn'):
+        warnings.simplefilter('default')
+        assert not production._numerical_trouble_can_stop()
+        logging.captureWarnings(True)
+        try:
+            assert production._numerical_trouble_can_stop()
+        finally:
+            logging.captureWarnings(False)
+        assert not production._numerical_trouble_can_stop()
+
+
+def test_a_quad_without_corners_still_wins_over_a_repair_failure(monkeypatch):
+    geometry, mesh, _, _ = mixed()
+    mesh.quads[QUAD] = ()
+    expected = _original_pass_one_error(geometry, mesh)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    _same_refusal(made.value, expected)
+
+
+@pytest.mark.parametrize('value, full', [(5e-324, True), (-1e-120, True), (1e120, True), (np.nan, True),
+                                         (6e-17, False), (0., False), (-0., False), (1e6, False)])
+def test_coordinates_of_no_possible_size_keep_the_full_pass(monkeypatch, value, full):
+    geometry, mesh, _, _ = mixed()
+    mesh.nodes[1] = np.array([value, 0., 0.])
+    calls = _count_owner_normals(monkeypatch)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with pytest.raises(Exception):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert (QUAD in calls) is full
+
+
+@pytest.mark.parametrize('height, full', [(1e155, True), (1e80, True), (1e-200, True), (np.inf, True), (3., False)])
+@pytest.mark.parametrize('where', ['surface', 'point'])
+def test_geometry_of_no_possible_size_keeps_the_full_pass(monkeypatch, where, height, full):
+    """The evaluation reads the surface and the points of a plate, not only the nodes of the mesh."""
+    geometry, mesh, quad_face, _ = mixed()
+    if where == 'surface':
+        surface = geometry.faces[quad_face].surface
+        object.__setattr__(surface, 'origin', np.array([0., 0., height]))
+    else:
+        vertex = geometry.edges[geometry.faces[quad_face].loop[0].edge].start
+        object.__setattr__(geometry.vertices[vertex], 'position', np.array([0., 0., height]))
+    calls = _count_owner_normals(monkeypatch)
+    monkeypatch.setattr(production, 'repair_s3_admission', _failing_repair)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with pytest.raises(Exception):
+            production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert (QUAD in calls) is full
+
+
+class _RefusingUses(dict):
+    """A mapping of the caller that refuses, with the error of a failed repair, before any owner is known."""
+
+    def __iter__(self):
+        raise S3RepairError('refused by the caller', attempts=())
+
+    items = values = keys = __iter__
+
+
+def test_a_refusal_before_the_owners_are_read_is_passed_on():
+    geometry, mesh, _, _ = mixed()
+    geometry.face_uses = _RefusingUses(geometry.face_uses)
+    with pytest.raises(S3RepairError, match='refused by the caller'):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+
+
+class _CallersTable(dict):
+    """A table of the caller that cancels when it is read as a whole, or for one entry, after the repair has failed."""
+
+    armed, whole, entry = False, False, None
+
+    def _all(self, read):
+        if self.armed and self.whole:
+            raise KeyboardInterrupt
+        return read(self)
+
+    def values(self):
+        return self._all(dict.values)
+
+    def items(self):
+        return self._all(dict.items)
+
+    def __getitem__(self, key):
+        if self.armed and key == self.entry:
+            raise KeyboardInterrupt
+        return dict.__getitem__(self, key)
+
+
+@pytest.mark.parametrize('view', [False, True])
+@pytest.mark.parametrize('whole', [True, False])
+@pytest.mark.parametrize('name', ['vertices', 'edges', 'faces', 'face_uses'])
+def test_a_table_of_the_caller_is_read_as_the_full_pass_reads_it(monkeypatch, name, whole, view):
+    """It may observe or cancel with the same effect as before: nothing is read more or less than on the full route."""
+    def run(full):
+        geometry, mesh, quad_face, _ = mixed()
+        face = geometry.faces[quad_face]
+        edge = face.loop[0].edge
+        table = _CallersTable(getattr(geometry, name))
+        entries = {'vertices': geometry.edges[edge].start, 'edges': edge, 'faces': quad_face,
+                   'face_uses': production._face_use_ids(geometry)[quad_face][0]}
+        table.whole, table.entry = whole, None if whole else entries[name]
+        setattr(geometry, name, MappingProxyType(table) if view else table)
+
+        def failing(*args, **kwargs):
+            table.armed = True
+            _failing_repair()
+
+        monkeypatch.setattr(production, 'repair_s3_admission', failing)
+        with production.owner_pass_where(lambda: full), pytest.raises(BaseException) as made:
+            production.prepare_qualified_s3_mesh(mesh, geometry)
+        return type(made.value)
+
+    with monkeypatch.context() as main:  # main always runs the full pass
+        main.setattr(production, '_owner_visibly_at_fault', lambda *args: True, raising=False)
+        expected = run(True)
+    assert run(False) is expected
+
+
+def test_the_tables_of_a_model_are_ordinary():
+    geometry, _, _, _ = mixed()
+    assert production._ordinary_tables(geometry)
+    geometry.vertices = MappingProxyType(dict(geometry.vertices))
+    assert not production._ordinary_tables(geometry)
+
+
+def _undecided():
+    raise ValueError('cannot tell')
+
+
+@pytest.mark.parametrize('wanted, expected', [
+    (lambda: True, S3OwnerAuthorityError), (_undecided, S3OwnerAuthorityError), (lambda: False, S3RepairError)])
+def test_a_caller_can_ask_for_the_full_pass(monkeypatch, wanted, expected):
+    geometry, mesh, _, _ = mixed()
+    _failing_quad_normal(monkeypatch)
+    with production.owner_pass_where(wanted), pytest.raises(expected) as made:
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert type(made.value) is expected
+    assert not production._owner_pass_wanted()
+
+
+def test_quad_first_leaves_nothing_to_inspect_after_an_owner_refusal(monkeypatch):
+    from types import SimpleNamespace
+    from anymesher import hybrid
+    geometry, mesh, _, _ = mixed()
+    _failing_quad_normal(monkeypatch)
+    with pytest.raises(S3OwnerAuthorityError) as made:
+        hybrid._quad_first_apply_qualified_s3(SimpleNamespace(mesh=mesh), geometry, None)
+    assert not hasattr(made.value, 'inspectable_result')
+
+
+def test_another_failure_after_the_repair_still_replays_the_full_pass(monkeypatch):
+    geometry, mesh, _, _ = mixed()
+    calls = _count_owner_normals(monkeypatch)
+
+    def failing(*args, **kwargs):
+        raise ValueError('not a repair refusal')
+
+    monkeypatch.setattr(production, 'repair_s3_admission', failing)
+    with pytest.raises(ValueError, match='not a repair refusal'):
+        production.prepare_qualified_s3_mesh(mesh, geometry)
+    assert QUAD in calls
 
 
 def test_repair_failure_is_kept_when_the_original_pass_one_succeeds(monkeypatch):

@@ -27,6 +27,7 @@ from .hybrid import (HybridMeshResult, _geometry_plate_junction_edge_ids, _reque
 from .quality import verify_mesh_quality
 from .quad.front import FrontNoCandidate, FrontRejected
 from .quad.public_integration import QuadCapabilityMissing, QuadPublicUnsupported
+from .s3_production import owner_pass_where
 from .s3_quality import S3QualityError
 from .s3_repair import S3RepairError
 from .seeding import SeedingConflict, SeedingInfeasible
@@ -237,12 +238,16 @@ def _quad_first_honours(first: Mapping[str, Any]) -> bool:
 
 def _local_panel_rejection(geometry, first, error):
     """Limit the extra Automatic handoff to measured failures on refined panels."""
-    from anygeometry.surfaces import Cylinder, Plane
-    from .quad._polygon_chart import MAX_PANEL_EDGES
-    from .refinement import Refinement
     if not ((getattr(error, "_requested_quality_rejection", False)
              and getattr(error, "_quality_report", None)) or isinstance(error, S3RepairError)):
         return False
+    return _is_refined_panel(geometry, first)
+
+
+def _is_refined_panel(geometry, first):
+    from anygeometry.surfaces import Cylinder, Plane
+    from .quad._polygon_chart import MAX_PANEL_EDGES
+    from .refinement import Refinement
     controls = first.get("refinements")
     if (not controls or first.get("quality_options") is None or first.get("overrides")
             or geometry.attachments or first.get("beam_edges") or first.get("member_ids")
@@ -676,7 +681,10 @@ def generate_automatic_mesh_result(
             if speculative_error is not None and recipe is speculative_recipe:
                 # Same recipe on the same input: replay the speculative outcome.
                 raise speculative_error
-            result = generate_hybrid_mesh_result(clone_prepared_geometry(geometry), **recipe)
+            # On a refined panel a failed repair goes on to quad-first and an owner refusal does not.
+            with owner_pass_where(lambda: seeding_fallback_allowed and method == "auto"
+                                  and _is_refined_panel(geometry, first)):
+                result = generate_hybrid_mesh_result(clone_prepared_geometry(geometry), **recipe)
             # Check elapsed time/passive state after work without executing
             # arbitrary caller code after the engine's final proof frontier.
             check_budget("automatic meshing candidate complete", invoke_callback=False)
