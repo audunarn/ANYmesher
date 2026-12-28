@@ -646,6 +646,39 @@ def test_a_repaired_mesh_is_admitted_anew_when_it_was_admitted_early(monkeypatch
     assert judge(mesh, StructuredMeshingOptions.create(options))["accepted"]
 
 
+def test_a_repaired_mesh_can_be_given_permanent_numbers():
+    from anymesher.regional_update import remap_mesh_ids
+    limits, geometry = {"max_element_growth": 1.2}, GeometryModel()
+    geometry.add_plate(geometry.add_points(
+        ((0., 0., 0.), (2., 0., 0.), (2., 1., 0.), (1., 1., 0.), (1., 2., 0.), (0., 2., 0.))))
+    result = generate_automatic_mesh_result(geometry, target_size=.4, structured_options=limits,
+                                            quality_options=dict(limits),
+                                            structural_preparation={"declare_missing_owners": True})
+    mesh = result.result.mesh
+    record = mesh.hybrid_diagnostics["growth_point_repair"]
+    assert record["candidate"] == "structured" and record["moved_node_ids"]
+    nodes = {node: 5000 - node for node in mesh.nodes}
+    elements = {element: 9000 - element for element in (*mesh.quads, *mesh.tris, *mesh.beams)}
+    made = remap_mesh_ids(mesh, nodes, elements)
+    moved = made.hybrid_diagnostics["growth_point_repair"]["moved_node_ids"]
+    assert moved == sorted(nodes[node] for node in record["moved_node_ids"])
+    assert made.hybrid_diagnostics["automation"]["attempts"][-1]["repair"] == "growth_points"
+    good = mesh.hybrid_diagnostics
+
+    def refused_with(change):
+        mesh.hybrid_diagnostics = {**good, "growth_point_repair": deepcopy(good["growth_point_repair"]),
+                                   "automation": deepcopy(good["automation"])}
+        change(mesh.hybrid_diagnostics)
+        with pytest.raises(MeshError):
+            remap_mesh_ids(mesh, nodes, elements)
+
+    for wrong in ({"moved_node_ids": [10 ** 6]}, {"committed": False}, {"candidate": "other"}, {"more": 1},
+                  {"largest_move": float("nan")}):
+        refused_with(lambda diagnostics: diagnostics["growth_point_repair"].update(wrong))
+    for index, repair in ((-1, "other"), (0, "growth_points")):
+        refused_with(lambda diagnostics: diagnostics["automation"]["attempts"][index].update(repair=repair))
+
+
 @pytest.mark.parametrize("faces", [lambda: range(1, 2), lambda: iter([1]), lambda: np.array([1])])
 def test_the_form_of_a_face_selection_does_not_matter(faces):
     limits = {"max_element_growth": 1.4}

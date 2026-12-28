@@ -763,7 +763,10 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
     for index, attempt in enumerate(_list(record["attempts"], f"{where}.attempts")):
         here = f"{where}.attempts[{index}]"
         attempt = _mapping(attempt, here)
-        if attempt.get("status") not in _ATTEMPT_SHAPES or set(attempt) != _ATTEMPT_SHAPES[attempt["status"]]:
+        shape = _ATTEMPT_SHAPES.get(attempt.get("status"))
+        if shape is not None and "repair" in attempt:
+            shape = _ATTEMPT_SHAPES["selected"] | {"repair"} if attempt["repair"] == "growth_points" else None
+        if shape is None or set(attempt) != shape or ("repair" in attempt and attempt["status"] != "selected"):
             raise MeshError(f"{here} is not a documented attempt record")
         made = {}
         for name, item in attempt.items():
@@ -833,7 +836,34 @@ _HYBRID_SCHEMA = {
     else _string(None, "completed_phases (a list)"),
     "runtime": _v_runtime,
 }
-_HYBRID_ID_SCHEMA = {"structured_quality": _x_structured_quality, "automation": _x_automation}
+
+
+def _x_growth_point_repair(value: Any, ids: _Ids) -> Any:
+    """_growth_point_repair's record of a committed repair: the moved nodes are mesh ids."""
+
+    where = "hybrid_diagnostics.growth_point_repair"
+    record = _mapping(value, where)
+    if set(record) != _GROWTH_REPAIR_KEYS:
+        raise MeshError(f"{where} is not the documented record ({sorted(set(record) ^ _GROWTH_REPAIR_KEYS, key=str)})")
+    if record["kind"] != "growth_point_repair" or record["committed"] is not True \
+            or record["candidate"] not in ("structured", "fallback", "growth_limited"):
+        raise MeshError(f"{where} is not a committed repair")
+    for name in ("initial_growth_violation_count", "final_growth_violation_count"):
+        _count(record[name], f"{where}.{name}")
+    for name in ("largest_move", "initial_maximum_growth", "final_maximum_growth"):
+        _finite(record[name], f"{where}.{name}", positive=True)
+    out = copy.deepcopy(dict(record))
+    out["moved_node_ids"] = sorted(
+        ids.node(node, f"{where}.moved_node_ids item") for node in _list(record["moved_node_ids"], where))
+    return out
+
+
+_GROWTH_REPAIR_KEYS = frozenset({
+    "kind", "committed", "candidate", "moved_node_ids", "largest_move", "initial_growth_violation_count",
+    "initial_maximum_growth", "final_growth_violation_count", "final_maximum_growth",
+})
+_HYBRID_ID_SCHEMA = {"structured_quality": _x_structured_quality, "automation": _x_automation,
+                     "growth_point_repair": _x_growth_point_repair}
 
 # ---- structural_preparation (hybrid._preparation_payload + s3_production record)
 
@@ -1363,6 +1393,7 @@ MESH_ID_BEARING_METADATA = (
     "structural_preparation.structured_layout.quality",
     "hybrid_diagnostics.structured_quality",
     "hybrid_diagnostics.automation",
+    "hybrid_diagnostics.growth_point_repair",
     "hybrid_diagnostics.quad_first",
     "hybrid_diagnostics.q5",
     "hybrid_diagnostics.quadratic_promotion",
