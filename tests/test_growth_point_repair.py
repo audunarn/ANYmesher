@@ -760,6 +760,22 @@ def test_a_request_is_not_read_through_unless_a_repair_is_wanted(monkeypatch, au
     assert (edge,) not in read
 
 
+def test_a_request_is_not_read_through_while_another_method_is_left(monkeypatch):
+    monkeypatch.setattr(recovery, "_readable_again", lambda value: value is None or pytest.fail("read too early"))
+    geometry = ell()
+    edge = geometry.add_line(*geometry.add_points(((10., 0., 0.), (11., 0., 0.))))
+    result = generate_automatic_mesh_result(geometry, beam_edges=(np.int64(edge),), target_size=.25,
+                                            structured_options={"max_element_growth": 1.2})
+    assert [item["status"] for item in result.attempts] == ["rejected", "selected"]
+
+
+def test_a_long_list_is_judged_by_every_kind_in_it():
+    readable = recovery._readable_again
+    assert readable((np.int64(1),) * 5 + (2, 2.5, (np.int64(3), 4), "a", None, 1))
+    for odd in (iter(()), object(), (1, object()), {"a": object()}, np.array([1])):
+        assert not readable((1, np.int64(1), np.int64(1), odd)) and not readable([(1,), odd, 1])
+
+
 def test_a_miss_of_stricter_final_limits_alone_is_refused_as_before():
     with pytest.raises(MeshError, match="explicit mesh quality policy failed"):
         generate_automatic_mesh_result(big_ell(), target_size=.85, structured_options={"max_element_growth": 1.6},

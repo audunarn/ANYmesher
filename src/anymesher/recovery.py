@@ -190,7 +190,15 @@ def _exact_request_value(value: Any, also: tuple[type, ...] = ()) -> bool:
     if _is_one_of(kind, (type(None), bool, int, float, str)):
         return True
     if _is_one_of(kind, (tuple, list, set, frozenset)):
-        return all(_exact_request_value(item, also) for item in value if type(item) is not int)
+        known = int
+        for item in value:
+            if type(item) is known:
+                continue  # a type that is accepted as such: lists of members can be very long
+            if not _exact_request_value(item, also):
+                return False
+            if not _is_one_of(type(item), (tuple, list, set, frozenset, dict)):
+                known = type(item)
+        return True
     if kind is dict:
         return all(_exact_request_value(item, also) for pair in value.items() for item in pair)
     return _is_one_of(kind, (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
@@ -725,9 +733,8 @@ def generate_automatic_mesh_result(
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
 
     def repeatable() -> bool:
-        # Read only when a repair is wanted: a request may name very many members.
-        return (repeat_limits is not None and not by_face
-                and all(_is_one_of(type(item), (int, *_NUMPY_INTEGERS)) for item in first.get("face_ids") or ())
+        # Read only once every method is refused: a request may name very many members.
+        return (all(_is_one_of(type(item), (int, *_NUMPY_INTEGERS)) for item in first.get("face_ids") or ())
                 and all(_readable_again(value) for name, value in meshing_options.items()
                         if name not in ("cancellation_check", "face_ids", *entry_quality)))
 
@@ -735,7 +742,7 @@ def generate_automatic_mesh_result(
         # Every method is refused. Make the best candidate refused only for the
         # size of neighbouring elements once more, with a few points moved. It
         # passes the same gates as any other mesh, or the refusal stands.
-        if growth_repair is None or curvilinear_recovery_selection is not None:
+        if growth_repair is None or curvilinear_recovery_selection is not None or not repeatable():
             return None
         method, recipe = growth_repair
         check_budget("automatic meshing: uneven neighbour repair")
@@ -811,7 +818,7 @@ def generate_automatic_mesh_result(
                 and str(error).startswith("explicit mapped strategy")
             )
             stage = getattr(error, "_growth_repair", None)
-            if stage is not None and growth_repair is None and repeatable():
+            if stage is not None and growth_repair is None and repeat_limits is not None and not by_face:
                 growth_repair = method, dict(recipe, _growth_repair=stage)
                 # The caller's mappings may have changed since the request was made.
                 for name in entry_quality:
