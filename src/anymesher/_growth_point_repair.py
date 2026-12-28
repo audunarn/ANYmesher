@@ -21,6 +21,11 @@ from anygeometry.curves import Arc, EllipticArc, Straight
 from anygeometry.model import GeometryModel
 from anygeometry.surfaces import Cylinder, Plane
 
+try:
+    from anygeometry.line_ranges import LineRange
+except ImportError:  # older supported ANYgeometry builds
+    LineRange = Straight
+
 from .errors import MeshError
 from .mesh import Mesh
 from .triangulation import orient2d
@@ -124,7 +129,7 @@ class _Outline:
         for item in (item for loop in (face.loop, *face.holes) for item in loop):
             edge = geometry.edges[item.edge]
             curve = edge.curve
-            straight = type(curve) is Straight
+            straight = type(curve) in (Straight, LineRange)
             pieces = 1 if straight else _SAMPLES * max(1, len(mesh.nodes_of_edge.get(item.edge, ())) - 1)
             if not straight and not _follows(curve, pieces):
                 raise ValueError("an edge curve that samples cannot stand for")
@@ -161,7 +166,8 @@ class _Outline:
             near = 0.5 * turn  # a piece that seems longer passes behind the cylinder
         across = ((left > 0.0) != (right > 0.0)) & (np.abs(right - left) < near)
         left, right, first, last = left[across], right[across], first[across, 1], last[across, 1]
-        height = first - left / (right - left) * (last - first)
+        # A corner straight above is itself, to the digit, for both edges that meet there.
+        height = np.where(right == 0.0, last, first - left / (right - left) * (last - first))
         return int(np.count_nonzero(height > v)) % 2 == 1
 
 

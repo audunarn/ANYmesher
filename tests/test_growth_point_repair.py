@@ -261,6 +261,18 @@ def test_a_point_in_line_with_a_corner_of_a_pipe_rim_is_on_it():
         assert not growth._inside(geometry, Mesh(), face, point(-.5), outlines)
 
 
+def test_two_edges_that_meet_above_a_point_meet_at_one_height():
+    geometry = GeometryModel()
+    a, b, c = geometry.add_points(((10., 100., 0.), (0., .1, 0.), (10., -10., 0.)))
+    edges = geometry.add_line(a, b), geometry.add_line(b, c), geometry.add_arc(c, geometry.add_points(((10.2, 45., 0.),))[0], a)
+    face = geometry.add_face(edges, surface=PlaneSurface((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)))
+    mesh = Mesh(geometry_model_id=geometry.model_id, geometry_revision=geometry.revision, order="linear")
+    outline = growth._Outline(geometry, mesh, face)
+    for below in (np.nextafter(.1, 0.), .05):
+        assert not outline.holds(np.array([0., below, 0.]))
+    assert outline.holds(np.array([5., 10., 0.]))
+
+
 def test_no_point_moves_on_a_face_with_an_edge_that_samples_can_miss():
     """A notch in a free-form edge, narrower than the samples; a point went .066 below its top."""
     from anygeometry.nurbs import NurbsCurve
@@ -688,8 +700,9 @@ def test_a_class_has_no_say_in_whether_it_is_plain():
     pretender = SaysNumPy("Pretender", (int,), {})(1)
     assert type(pretender) in (np.int64,)
     assert not recovery._exact_request_value(pretender, (np.int64,))
-    assert recovery._repeat_limits({"target_size": pretender}, {}, None) is None
-    assert recovery._repeat_limits({"target_size": np.float64(.5)}, {}, None) == {"fallback": None}
+    assert not recovery._readable_again(pretender)
+    assert recovery._readable_again(np.float64(.5))
+    assert recovery._repeat_limits({}, None) == {"fallback": None}
     with pytest.raises(MeshError):
         generate_automatic_mesh_result(
             big_ell(), target_size=.85, face_ids=(pretender,), structured_options={"max_element_growth": 1.4},
@@ -711,6 +724,47 @@ def with_beam():
     geometry = big_ell()
     edge = geometry.add_line(*geometry.add_points(((10., 0., 0.), (11., 0., 0.))))
     return geometry, edge
+
+
+def test_a_straight_edge_of_another_kind_is_as_straight():
+    """ANYgeometry gives the cut of a plate along a pipe a ``LineRange``."""
+    from anygeometry.line_ranges import LineRange
+    corners = (0., 0., 0.), (5., 0., 0.), (5., 2., 0.), (2., 2., 0.), (2., 4., 0.), (0., 4., 0.)
+    geometry = GeometryModel()
+    points = geometry.add_points(corners)
+    edges = [geometry.add_curve(points[0], points[1], LineRange(*corners[:2]))]
+    edges += [geometry.add_line(a, b) for a, b in zip(points[1:], points[2:] + points[:1])]
+    geometry.add_face(edges, surface=PlaneSurface((0., 0., 0.), (5., 0., 0.), (0., 4., 0.)))
+    assert not geometry.validate_topology()
+    result = generate_automatic_mesh_result(
+        geometry, target_size=.85, structured_options={"max_element_growth": 1.4},
+        quality_options={"max_element_growth": 1.4}, structural_preparation={"declare_missing_owners": True})
+    assert result.attempts[-1].get("repair") == "growth_points"
+
+
+def test_a_range_of_members_can_be_read_again():
+    geometry, edge = with_beam()
+    result = generate_automatic_mesh_result(
+        geometry, beam_edges=range(edge, edge + 1), target_size=.85, structured_options={"max_element_growth": 1.4},
+        quality_options={"max_element_growth": 1.4}, structural_preparation={"declare_missing_owners": True})
+    assert result.attempts[-1].get("repair") == "growth_points" and len(result.result.mesh.beams) == 1
+
+
+@pytest.mark.parametrize("automation", [None, MeshAutomationOptions(strict_method=True)])
+def test_a_request_is_not_read_through_unless_a_repair_is_wanted(monkeypatch, automation):
+    read = []
+    monkeypatch.setattr(recovery, "_readable_again", lambda value: read.append(value) or True)
+    geometry, edge = with_beam()
+    generate_automatic_mesh_result(geometry, beam_edges=(edge,), target_size=.85, automation=automation,
+                                   structural_preparation={"declare_missing_owners": True})
+    assert (edge,) not in read
+
+
+def test_a_miss_of_stricter_final_limits_alone_is_refused_as_before():
+    with pytest.raises(MeshError, match="explicit mesh quality policy failed"):
+        generate_automatic_mesh_result(big_ell(), target_size=.85, structured_options={"max_element_growth": 1.6},
+                                       quality_options={"max_element_growth": 1.25},
+                                       structural_preparation={"declare_missing_owners": True})
 
 
 def test_a_request_that_can_be_read_only_once_is_not_repaired():
@@ -781,8 +835,8 @@ def test_the_repair_keeps_the_fallback_limits_given_at_entry(when):
 def test_an_unreadable_request_is_only_not_repaired():
     cycle = []
     cycle.append(cycle)
-    assert recovery._repeat_limits({"overrides": cycle}, {}, None) is None
-    assert recovery._repeat_limits({"beam_edges": iter(())}, {}, None) is None
-    assert recovery._repeat_limits({}, {}, iter(())) is None
-    limits = recovery._repeat_limits({"beam_edges": (1, 2), "cancellation_check": print}, {}, {"max_element_growth": 1.4})
+    assert not recovery._readable_again(cycle) and not recovery._readable_again(iter(()))
+    assert recovery._readable_again((1, 2)) and recovery._readable_again(range(1, 2))
+    assert recovery._repeat_limits({}, iter(())) is None
+    limits = recovery._repeat_limits({}, {"max_element_growth": 1.4})
     assert limits["fallback"].max_element_growth == 1.4

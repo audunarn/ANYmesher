@@ -190,7 +190,7 @@ def _exact_request_value(value: Any, also: tuple[type, ...] = ()) -> bool:
     if _is_one_of(kind, (type(None), bool, int, float, str)):
         return True
     if _is_one_of(kind, (tuple, list, set, frozenset)):
-        return all(_exact_request_value(item, also) for item in value)
+        return all(_exact_request_value(item, also) for item in value if type(item) is not int)
     if kind is dict:
         return all(_exact_request_value(item, also) for pair in value.items() for item in pair)
     return _is_one_of(kind, (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
@@ -216,22 +216,26 @@ def _own_limits(value: Any) -> Any:
                    quality_policy=replace(value.quality_policy))
 
 
-def _repeat_limits(options: Mapping[str, Any], entry: Mapping[str, Any], fallback: Any) -> dict[str, Any] | None:
-    """The limits for reading the request once more, or ``None`` where that is not safe.
-
-    Called before any callback, with the ``_entry_quality`` of the request. The
-    limits are own copies. Every other value must be plain data; face IDs are
-    judged once they are read into a tuple.
-    """
+def _readable_again(value: Any) -> bool:
+    """Whether the last repair may read a value of the request once more."""
 
     from .structured import MeshQualityPolicy, StructurePreference
 
-    plain = (StructurePreference, MeshQualityPolicy, *_NUMPY_NUMBERS)
-    apart = {"cancellation_check", "face_ids", *entry}
     try:
-        if not _exact_request_value(fallback, plain) or not all(
-                _exact_request_value(value, plain) for name, value in options.items() if name not in apart):
-            return None
+        return _exact_request_value(value, (range, StructurePreference, MeshQualityPolicy, *_NUMPY_NUMBERS))
+    except Exception:  # a list that holds itself
+        return False
+
+
+def _repeat_limits(entry: Mapping[str, Any], fallback: Any) -> dict[str, Any] | None:
+    """Own copies of the limits for a last repair, or ``None`` where they are not plain.
+
+    Called before any callback, with the ``_entry_quality`` of the request.
+    """
+
+    if not _readable_again(fallback):
+        return None
+    try:
         limits = {name: _own_limits(value) for name, value in entry.items()}
         limits["fallback"] = _own_limits(_entry_quality({"structured_options": fallback})["structured_options"])
         return limits
@@ -599,7 +603,7 @@ def generate_automatic_mesh_result(
 
     entry_quality = _entry_quality(meshing_options)
     # The last repair reads the request once more, with the limits as given here.
-    repeat_limits = _repeat_limits(meshing_options, entry_quality, fallback_structured_options)
+    repeat_limits = None if policy.strict_method else _repeat_limits(entry_quality, fallback_structured_options)
     original_callback = meshing_options.get("cancellation_check")
     callback_error = None
     from anygeometry import is_cancellation_signal
@@ -719,8 +723,13 @@ def generate_automatic_mesh_result(
                          "reason": str(first_recoverable), "problem_element_ids": []})
         recipes = recipes[1:]
     growth_repair: tuple[str, Mapping[str, Any]] | None = None
-    repeatable = (repeat_limits is not None and not (policy.strict_method or by_face)
-                  and all(_is_one_of(type(item), (int, *_NUMPY_INTEGERS)) for item in first.get("face_ids") or ()))
+
+    def repeatable() -> bool:
+        # Read only when a repair is wanted: a request may name very many members.
+        return (repeat_limits is not None and not by_face
+                and all(_is_one_of(type(item), (int, *_NUMPY_INTEGERS)) for item in first.get("face_ids") or ())
+                and all(_readable_again(value) for name, value in meshing_options.items()
+                        if name not in ("cancellation_check", "face_ids", *entry_quality)))
 
     def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
         # Every method is refused. Make the best candidate refused only for the
@@ -802,7 +811,7 @@ def generate_automatic_mesh_result(
                 and str(error).startswith("explicit mapped strategy")
             )
             stage = getattr(error, "_growth_repair", None)
-            if stage is not None and growth_repair is None and repeatable:
+            if stage is not None and growth_repair is None and repeatable():
                 growth_repair = method, dict(recipe, _growth_repair=stage)
                 # The caller's mappings may have changed since the request was made.
                 for name in entry_quality:

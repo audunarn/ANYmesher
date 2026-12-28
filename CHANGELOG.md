@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Automatic has a last step for a mesh that is refused only because a few neighbouring elements differ too much in size.
+- Automatic has a last step for a mesh that misses `structured_options` only because a few neighbouring elements differ
+  too much in size. (A mesh that meets those limits and misses stricter `quality_options` is refused as before.)
   When every method has been refused, it makes the best mostly four-sided candidate again and moves a few free points
   beside those pairs along their own plane or cylinder. All limits are unchanged, and points on edges, joints, members
   and mapped grids stay put. **Some models that were refused now get a mesh**, for instance pipes through plates; a model
