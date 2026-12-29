@@ -386,7 +386,7 @@ def _v_native_diagnostics(value, path):
 # poor_element_ids, identify rows in each candidate's own MeshCore. Keep them
 # in that namespace. The enclosing whole-mesh structured_quality and S3
 # records are different: their cell IDs require global translation.
-_LOCAL_QUALITY = {
+_LOCAL_QUALITY_FIELDS = {
     **_report_fields("elements_above_aspect_ratio_5 elements_above_maximum_angle "
                      "elements_above_maximum_growth elements_below_minimum_angle "
                      "elements_below_minimum_scaled_jacobian invalid_element_count "
@@ -394,6 +394,18 @@ _LOCAL_QUALITY = {
     **_report_fields("max_angle max_aspect_ratio max_element_growth min_angle min_scaled_jacobian", _finite),
     "poor_element_ids": [_count], "repair_element_ids": [_count],
 }
+_LOCAL_VIOLATIONS = _report_fields("aspect_ratio maximum_angle minimum_angle scaled_jacobian warpage", _count)
+
+
+def _LOCAL_QUALITY(value, path):
+    # Cells measured on the physical surface say so, and may list their violations.
+    record = _mapping(value, path)
+    scope = {"quality_scope": _string} if "quality_scope" in record else {}
+    if scope and "violation_counts" in record:
+        scope["violation_counts"] = _LOCAL_VIOLATIONS
+    _validate_report(record, path, {**_LOCAL_QUALITY_FIELDS, **scope})
+
+
 _LOCAL_WORK = _report_fields("full_triangulations optimization_noop_short_circuits quality_evaluations", _count)
 _LATTICE_SEARCH = _report_fields("accepted_points candidate_points distance_checks "
                                  "naive_distance_checks protected_segments", _count)
@@ -439,7 +451,7 @@ _LOCAL_OPTIMIZATION = {
 }
 # A face that publishes other cells than its triangulation, or measures them on the physical
 # surface, keeps the quality of the triangulation beside that of the published cells.
-_REMEASURED = {"triangulation_quality": _LOCAL_QUALITY, "final_quality": {**_LOCAL_QUALITY, "quality_scope": _string}}
+_REMEASURED = {"triangulation_quality": _LOCAL_QUALITY, "final_quality": {**_LOCAL_QUALITY_FIELDS, "quality_scope": _string}}
 
 
 def _v_optimization(value, path):
@@ -451,8 +463,7 @@ _NATIVE_FACE_REPORT = {
     "quality_optimization": _v_optimization,
     "quality_policy": {
         "accepted": _boolean, "poor_element_ids": [_count], "thresholds": _LOCAL_LIMITS,
-        "worst": _LOCAL_LIMITS, "violation_counts": _report_fields(
-            "aspect_ratio maximum_angle minimum_angle scaled_jacobian warpage", _count),
+        "worst": _LOCAL_LIMITS, "violation_counts": _LOCAL_VIOLATIONS,
     },
     "lattice_alignment": _string, "metric_tensor": _v_metric_tensor, "max_lattice_points": _count,
     "recombination": {
@@ -830,11 +841,14 @@ _ATTEMPT_SHAPES = {
 }
 
 
+_PUBLISHED_ATTEMPT = {"ready": "selected", "inspection_only": "inspection_only"}
+
+
 def _x_automation(value: Any, ids: _Ids) -> Any:
     """recovery.AutomaticMeshResult.to_dict(): strings, per-family element counts and
-    an attempt log whose only element ids are ``problem_element_ids``.  They are translated
-    where they name the published mesh.  Once another method is selected, a rejected attempt
-    names elements of its own refused mesh, and its numbers are kept.
+    an attempt log whose only element ids are ``problem_element_ids``.  The last attempt is the
+    published mesh, and an inspection attempt names its elements: they are translated.  A
+    rejected attempt names elements of its own mesh, whose numbers are kept.
     Free-text ``reason``/warnings are retained verbatim: they are prose, not data."""
 
     where = "hybrid_diagnostics.automation"
@@ -852,7 +866,11 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
     for index, attempt in enumerate(_list(record["attempts"], f"{where}.attempts")):
         here = f"{where}.attempts[{index}]"
         attempt = _mapping(attempt, here)
-        shape = _ATTEMPT_SHAPES.get(attempt.get("status"))
+        _string(attempt.get("status"), f"{here}.status")
+        shape = _ATTEMPT_SHAPES.get(attempt["status"])
+        last = index == len(record["attempts"]) - 1
+        if attempt["status"] != (_PUBLISHED_ATTEMPT.get(record["status"]) if last else "rejected"):
+            raise MeshError(f"{here} does not fit a log of rejected attempts and the published one")
         if attempt.get("speculative") is True and attempt["status"] == "rejected":
             shape = shape | {"speculative"}  # Quad-first tried first, its refusal kept for later
         if shape is not None and "repair" in attempt:
@@ -861,8 +879,7 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
             raise MeshError(f"{here} is not a documented attempt record")
         made = {}
         for name, item in attempt.items():
-            if name == "problem_element_ids" and attempt["status"] == "rejected" \
-                    and record["status"] != "inspection_only":
+            if name == "problem_element_ids" and attempt["status"] == "rejected":
                 made[name] = [_count(x, f"{here}.problem_element_ids item") for x in _list(item, here)]
             elif name == "speculative":
                 made[name] = item
@@ -1274,7 +1291,7 @@ def _x_qualified_s3(value: Any, ids: _Ids, where: str) -> Any:
 def _idkey(key: Any) -> Any:
     """JSON object keys carry mesh ids as decimal text; accept that and plain ints."""
 
-    return int(key) if isinstance(key, str) and key.isdigit() else key
+    return int(key) if isinstance(key, str) and key.isascii() and key.isdigit() else key
 
 
 def _checked_str(value: Any) -> str:
@@ -1398,9 +1415,12 @@ def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[A
         here = f"{label} hybrid_diagnostics[{key}]"
         out[key] = _backend_record(record[key], here, False, ids)
         # Merges used to leave the numbers from before the merge in these receipts, and such a
-        # number can name some other node.  A station lies on its own edge.
+        # number can name some other node.  Merged rows now say so, and lie on their own edge.
         for row in _shared_stations(record[key]):
-            if row["node_id"] not in mesh.nodes_of_edge.get(row["edge_id"], ()):
+            chain = mesh.nodes_of_edge.get(row["edge_id"], ())
+            if 0 < row["station"][0] < row["station"][1]:
+                chain = chain[1:-1]
+            if row.get("numbering") != "merged" or row["node_id"] not in chain:
                 raise MeshError(f"{here} has a shared station that is not on its edge; metadata is stale")
     nested = _mapping(record["quad_first"], f"{label} hybrid_diagnostics.quad_first")
     view = _quad_first_view(mesh, set(quad_faces))

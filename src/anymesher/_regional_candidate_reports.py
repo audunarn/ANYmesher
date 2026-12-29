@@ -48,13 +48,15 @@ def _pair(value, path):
 
 
 def kept_quality(value, path):
-    """A quality record in another candidate's numbering: every field known, content unchanged.
-
-    Nothing can check its numbers against a mesh, so it must be exactly the record
-    ``hybrid._structured_quality_report`` writes.
-    """
+    """Exactly the record of ``hybrid._structured_quality_report``, in another candidate's numbering."""
     _validate_report(value, path, _QUALITY)
     return deepcopy(value)
+
+
+def _quality(value, ids, path):
+    """The same record about the published mesh: translated."""
+    _validate_report(value, path, _QUALITY)
+    return _quality_walk(value, ids, path)
 
 
 def _by_face(check):
@@ -140,8 +142,9 @@ def native_v2(value, ids, path):
     _with_optional(_NATIVE_V2, _NATIVE_V2_OPTIONAL)(record, path)
     rows = []
     for row in stations:
-        _validate_report(row, f"{path}.shared_nodes item",
-                         {"local_node_id": _count, "node_id": _as_int, "edge_id": _as_int, "station": _station})
+        merged = {"numbering": _string} if "numbering" in _mapping(row, f"{path}.shared_nodes item") else {}
+        _validate_report(row, f"{path}.shared_nodes item", {
+            "local_node_id": _count, "node_id": _as_int, "edge_id": _as_int, "station": _station, **merged})
         rows.append({**row, "node_id": ids.node(row["node_id"], f"{path}.shared_nodes node_id")})
     record["shared_nodes"] = rows
     return record
@@ -199,7 +202,7 @@ def _x_planar_growth_fan_repair(value, ids):
             ids.element(item, f"{path}.replaced_quads item", True)
             for item in _list(triangles, f"{path}.replaced_quads[{quad}]")]
     record["replaced_quads"] = made
-    record["final_quality"] = _quality_walk(_mapping(quality, f"{path}.final_quality"), ids, f"{path}.final_quality")
+    record["final_quality"] = _quality(quality, ids, f"{path}.final_quality")
     return record
 
 
@@ -231,18 +234,13 @@ def _x_alignment_repaired(value, ids):
             record["aligned_selected_strategy_by_face"], f"{path}.aligned_selected_strategy_by_face"),
         # Moving points keeps every number of the aligned candidate; making the mesh
         # again does not, and then the first quality record belongs to the refused one.
-        "initial_quality": (_quality_walk(_mapping(record["initial_quality"], where), ids, where) if moved
+        "initial_quality": (_quality(record["initial_quality"], ids, where) if moved
                             else kept_quality(record["initial_quality"], where)),
-        "accepted_quality": _quality_walk(
-            _mapping(record["accepted_quality"], f"{path}.accepted_quality"), ids, f"{path}.accepted_quality"),
+        "accepted_quality": _quality(record["accepted_quality"], ids, f"{path}.accepted_quality"),
     }
     if moved:
         out["repair"] = _committed(_junction_repair(record["repair"], ids, f"{path}.repair"), f"{path}.repair")
     return out
-
-
-_COUNTS = lambda value, path: _validate_report(  # noqa: E731 - a schema entry like its neighbours
-    list(_mapping(value, path).values()), path, [_count])
 
 
 def _x_alignment_rejected(value, ids):
@@ -251,7 +249,8 @@ def _x_alignment_rejected(value, ids):
                                    "refined_aligned_quality", "accepted_baseline_quality", "comparison", "repair"})
     _string(record["reason"], f"{path}.reason")
     _validate_report(record["comparison"], f"{path}.comparison", {
-        "rejection_metrics": [_string], "aligned_violation_counts": _COUNTS, "baseline_violation_counts": _COUNTS,
+        "rejection_metrics": [_string], "aligned_violation_counts": _QUALITY["violation_counts"],
+        "baseline_violation_counts": _QUALITY["violation_counts"],
         **_report_fields("aligned_growth_violation_count baseline_growth_violation_count", _count),
         **_report_fields("aligned_maximum_adjacent_element_growth baseline_maximum_adjacent_element_growth", _finite)})
     _junction_repair(record["repair"], OWN_NUMBERS, f"{path}.repair")
@@ -262,7 +261,7 @@ def _x_alignment_rejected(value, ids):
             record["aligned_selected_strategy_by_face"], f"{path}.aligned_selected_strategy_by_face"),
         "aligned_quality": kept_quality(record["aligned_quality"], f"{path}.aligned_quality"),
         "refined_aligned_quality": kept_quality(record["refined_aligned_quality"], f"{path}.refined_aligned_quality"),
-        "accepted_baseline_quality": _quality_walk(_mapping(record["accepted_baseline_quality"], where), ids, where),
+        "accepted_baseline_quality": _quality(record["accepted_baseline_quality"], ids, where),
         "comparison": deepcopy(record["comparison"]),
         "repair": deepcopy(record["repair"]),  # the attempt on the refused candidate
     }
@@ -276,7 +275,7 @@ def _x_growth_limited(value, ids):
     return {
         "reason": record["reason"],
         "rejected_fallback_quality": kept_quality(record["rejected_fallback_quality"], f"{path}.rejected_fallback_quality"),
-        "accepted_quality": _quality_walk(_mapping(record["accepted_quality"], where), ids, where),
+        "accepted_quality": _quality(record["accepted_quality"], ids, where),
     }
 
 
@@ -302,9 +301,12 @@ def _x_element_policy(value, ids):
                            "triangles": _nullable(lambda v, p: _validate_report(v, p, _CORNERS))}})})
     out = deepcopy(dict(value))
     for face, row in out["faces"].items():
-        for corners in filter(None, row["corner_quality"].values()):
-            for name in ("max_aspect_element", "min_angle_element"):
-                corners[name] = ids.shell(corners[name], f"{path}.faces[{face}].{name}")
+        for family, corners in row["corner_quality"].items():
+            for name in ("max_aspect_element", "min_angle_element") if corners else ():
+                here = f"{path}.faces[{face}].{name}"
+                if (corners[name] in ids.tris) is not (family == "triangles"):
+                    raise MeshError(f"{here} {corners[name]} is not one of the {family}")
+                corners[name] = ids.shell(corners[name], here)
     return out
 
 

@@ -5,16 +5,20 @@ mesh whose records can all be renumbered. No record is dropped: what names the p
 translated, what a refused candidate said about its own elements is kept as written.
 """
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
 from anygeometry import GeometryModel, Plane
 from anymesher import (FeatureDistanceMetricControl, IsotropicMetricControl, MetricFieldSpec, NativeMeshingOptions,
                        QuadMeshingOptions, generate_hybrid_mesh)
+from anymesher import recovery
 from anymesher.errors import MeshError
+from anymesher.recovery import MeshAutomationOptions, generate_automatic_mesh_result
 from anymesher.regional_update import MESH_ID_BEARING_METADATA, SPLICE_RECOMPUTE_METADATA, remap_mesh_ids
 
 from _renumbering import check_renumbering
+from test_cylindrical_atlas_binding import _sector_model
 from test_regional_update import EM, NM, _production_diagnostics, _tri_mesh
 
 TRI_NM, TRI_EM = {**NM, 7: 107}, {**EM, 4: 14}  # quad 1, beam 2, coupling 3, triangle 4
@@ -89,16 +93,18 @@ def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
     # Quad-first can be tried first, and its refusal kept until its turn comes.
     record["attempts"].insert(0, {**rejected, "method": "quad_first", "speculative": True, "problem_element_ids": []})
     assert renumbered({"automation": record})["automation"] == record
-    # A mesh published for inspection is the refused one, so its numbers are translated.
+    # A mesh published for inspection was refused too, but only its own attempt names it.
     inspected = {**record, "status": "inspection_only", "solver_admission": "BLOCKED", "attempts": [
         {**rejected, "problem_element_ids": [4]},
         {"method": "structured", "status": "inspection_only", "reason": "angles", "quality_warnings": [],
          "problem_element_ids": [1, 4]}]}
     made = renumbered({"automation": inspected})["automation"]["attempts"]
-    assert [attempt["problem_element_ids"] for attempt in made] == [[14], [11, 14]]
-    for wrong in ({**record["attempts"][0], "speculative": 1}, {**record["attempts"][-1], "speculative": True}):
+    assert [attempt["problem_element_ids"] for attempt in made] == [[4], [11, 14]]
+    first, _, chosen = record["attempts"]
+    for wrong in ([{**first, "speculative": 1}, chosen], [{**chosen, "speculative": True}], [first],
+                  [chosen, first], [chosen, chosen], [{"speculative": True}, chosen], [inspected["attempts"][-1]]):
         with pytest.raises(MeshError):
-            renumbered({"automation": {**record, "attempts": [wrong]}})
+            renumbered({"automation": {**record, "attempts": wrong}})
     rejected["problem_element_ids"] = ["77"]
     with pytest.raises(MeshError):
         renumbered({"automation": record})
@@ -126,8 +132,8 @@ REJECTED = {
     "aligned_quality": REFUSED, "refined_aligned_quality": REFUSED,
     "accepted_baseline_quality": quality(pairs=[(1, 4, 1.4)], accepted=True),
     "comparison": {
-        "rejection_metrics": ["element_growth"], "aligned_violation_counts": {"minimum_angle": 0},
-        "baseline_violation_counts": {"minimum_angle": 0}, "aligned_growth_violation_count": 1,
+        "rejection_metrics": ["element_growth"], "aligned_violation_counts": quality()["violation_counts"],
+        "baseline_violation_counts": quality()["violation_counts"], "aligned_growth_violation_count": 1,
         "baseline_growth_violation_count": 0, "aligned_maximum_adjacent_element_growth": 1.6,
         "baseline_maximum_adjacent_element_growth": 1.4},
     # The attempt on the refused candidate: nodes 1 and 2 here are its own.
@@ -252,10 +258,19 @@ MALFORMED = {
     "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4], "04": []}),
     "fan key with a leading zero": _change(("planar_growth_fan_repair", "replaced_quads"), {"04": [4]}),
     "fan key as text and number": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4], 4: [4]}),
+    "fan key that is no number": _change(("planar_growth_fan_repair", "replaced_quads"), {"\u00b2": [4]}),
     "fan of a remaining quad": _change(("planar_growth_fan_repair", "replaced_quads"), {1: [4]}),
     "stale fan node": _change(("planar_growth_fan_repair", "new_node_ids"), [77]),
     "stale accepted quality": _change(("growth_limited_native_candidate", "accepted_quality"), REFUSED),
     "stale accepted baseline": _change(("alignment_candidate_rejected", "accepted_baseline_quality"), REFUSED),
+    "anything as the accepted record": _change(
+        ("growth_limited_native_candidate", "accepted_quality"), {"node_id": 77.0}),
+    "anything as a count": _change(
+        ("alignment_candidate_rejected", "comparison", "aligned_violation_counts"), {"node_id": 77}),
+    "quad as the worst triangle": _change(
+        ("element_policy", "faces", 30, "corner_quality", "triangles", "min_angle_element"), 1),
+    "triangle as the worst quad": _change(
+        ("element_policy", "faces", 30, "corner_quality"), {"quads": CORNERS, "triangles": None}),
     "stale quality before moving points": _change(("alignment_candidate_repaired", "initial_quality"), REFUSED),
     "stale poor element": _change(("strict_shell_quality", "poor_element_ids"), [77]),
     "beam as the worst corner": _change(
@@ -361,10 +376,69 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
             along = row["station"][0] / row["station"][1]
             assert checked.nodes[row["node_id"]] == pytest.approx(ends[0] + along * (ends[1] - ends[0]))
     assert any("shared_nodes" in path for path in check_renumbering(mesh))
-    # Meshes merged before still carry the old number; it can be some other node of the mesh.
-    stations(mesh)[0]["node_id"] = min(set(mesh.nodes) - set(mesh.nodes_of_edge[seam]))
-    with pytest.raises(MeshError, match="not on its edge"):
-        remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in (*mesh.quads, *mesh.tris)})
+    # Meshes merged before still carry the old numbers; they can be other nodes of the mesh or the edge.
+    row = stations(mesh)[0]
+    for wrong in ({"node_id": min(set(mesh.nodes) - set(mesh.nodes_of_edge[seam]))},
+                  {"node_id": mesh.nodes_of_edge[seam][0]}, {"numbering": None}, {"numbering": "native"}):
+        kept = dict(row)
+        row.update(wrong)
+        if row["numbering"] is None:
+            del row["numbering"]
+        with pytest.raises(MeshError):
+            remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in (*mesh.quads, *mesh.tris)})
+        row.update(kept)
+
+
+@pytest.mark.parametrize("metric", ["legacy", "isotropic_spatial"])
+def test_a_linear_cylinder_from_the_frontal_route(metric):
+    model, _ = _sector_model()
+    face = min(model.faces)
+    mesh = generate_hybrid_mesh(
+        model, target_size=.4, strategy="native", recombine=False, face_ids=[face],
+        native_options=NativeMeshingOptions(point_placement="frontal_delaunay", metric_mode=metric))
+    report = mesh.hybrid_diagnostics["triangulation_backend_by_face"][face]["quality_optimization"]
+    assert "violation_counts" in report["initial_quality"]
+    check_renumbering(mesh)
+
+
+def test_an_inspection_mesh_beside_the_refusal_of_another_method():
+    for strategy, expected in (("auto", [("auto", [2]), ("native", [5]), ("auto", [2])]),
+                               ("native", [("native", [5]), ("auto", [2]), ("native", [5])])):
+        geometry = GeometryModel()
+        geometry.add_plate(geometry.add_points(((3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0))))
+        p = geometry.add_points(((0, 0, 0), (1, 0, 0), (0, .1, 0)))
+        geometry.add_face([geometry.add_line(p[i], p[(i + 1) % 3]) for i in range(3)],
+                          surface=Plane((0, 0, 0), (1, 0, 0), (0, .1, 0)))
+        mesh = generate_automatic_mesh_result(
+            geometry, target_size=1., strategy=strategy, recombine=False, native_backend="python", qualified_s3=True,
+            automation=MeshAutomationOptions(allow_inspection=True)).mesh
+        attempts = mesh.hybrid_diagnostics["automation"]["attempts"]
+        assert [(attempt["method"], attempt["problem_element_ids"]) for attempt in attempts] == expected
+        assert "problem_element_ids" in "".join(check_renumbering(mesh))
+
+
+def test_an_inspection_record_takes_no_numbers_from_another_attempt(monkeypatch):
+    """Automatic refuses first; Quad-first refuses too, but its mesh is the one to inspect."""
+    geometry = GeometryModel()
+    geometry.add_plate(geometry.add_points(((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))))
+    real, calls = recovery.generate_hybrid_mesh_result, []
+
+    def refused(*args, **options):
+        result = real(*args, **{**options, "qualified_s3": False})
+        calls.append(result)
+        error = recovery.S3QualityError("angles")
+        bad = 900 if len(calls) == 1 else min(result.mesh.quads or result.mesh.tris)
+        error.admission = SimpleNamespace(elements=[SimpleNamespace(element_id=bad, admitted=False)])
+        if len(calls) > 1:
+            error.inspectable_result = result
+        raise error
+
+    monkeypatch.setattr(recovery, "generate_hybrid_mesh_result", refused)
+    made = generate_automatic_mesh_result(geometry, target_size=.5, qualified_s3=True,
+                                          automation=MeshAutomationOptions(allow_inspection=True))
+    assert made.mesh is calls[1].mesh and made.attempts[0]["problem_element_ids"] == [900]
+    assert made.attempts[-1]["problem_element_ids"] == [min(made.mesh.quads or made.mesh.tris)]
+    check_renumbering(made.mesh)
 
 
 def test_every_record_that_names_the_mesh_is_recomputed_after_a_splice():

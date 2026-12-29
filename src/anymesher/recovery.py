@@ -737,6 +737,7 @@ def generate_automatic_mesh_result(
     admission_error: S3QualityError | None = None
     inspectable_result: HybridMeshResult | None = None
     inspectable_method: str | None = None
+    inspectable_attempt: int | None = None  # its place in ``attempts``
     inspectable_recipe: Mapping[str, Any] | None = None
     inspection_reason: str | None = None
     if native_hint and _straight_sided_coons_faces(geometry, first.get("face_ids")):
@@ -861,6 +862,7 @@ def generate_automatic_mesh_result(
             if inspectable_result is None and isinstance(candidate, HybridMeshResult):
                 inspectable_result = candidate
                 inspectable_method = method
+                inspectable_attempt = len(attempts)
                 inspectable_recipe = recipe
             admission = getattr(error, "admission", None)
             failing_ids = (
@@ -894,6 +896,7 @@ def generate_automatic_mesh_result(
             if inspectable_result is None:
                 inspectable_result = result
                 inspectable_method = method
+                inspectable_attempt = len(attempts) - 1
                 inspectable_recipe = recipe
                 inspection_reason = reason
             if first_recoverable is None:
@@ -960,12 +963,15 @@ def generate_automatic_mesh_result(
             candidate.mesh.hybrid_diagnostics["certifiable"] = False
             quality = verify_mesh_quality(candidate.mesh)
             check_budget("inspection quality complete", invoke_callback=False)
+            # The attempt that made this mesh; another one numbers elements of its own.
+            # After a seeding fallback the first attempt never built a mesh.
+            made_by = attempts[inspectable_attempt if inspectable_attempt is not None
+                               else 0 if fallback_recipe is None else -1]
             attempts.append({
                 "method": method,
                 "status": "inspection_only",
-                "problem_element_ids": sorted(set(quality.poor_element_ids) | set(
-                    # After a seeding fallback the first attempt never built a mesh.
-                    attempts[0 if fallback_recipe is None else -1].get("problem_element_ids", ())
+                "problem_element_ids": sorted(set(quality.poor_element_ids) | (
+                    set(made_by.get("problem_element_ids", ())) & {*candidate.mesh.quads, *candidate.mesh.tris}
                 )),
                 "quality_warnings": list(quality.warnings),
                 "reason": (

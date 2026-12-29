@@ -29,6 +29,9 @@ _NODES = re.compile(r"""hybrid_diagnostics\.(
 )""", re.X)
 
 
+_ORDERED = ("poor_element_ids", "problem_element_ids", "moved_node_ids", "junction_node_pairs")
+
+
 # Points moved in place keep the numbers of the mesh; a mesh made again does not.
 _REPAIRED = "hybrid_diagnostics.alignment_candidate_repaired"
 
@@ -38,9 +41,8 @@ def _compare(old, new, path, nodes, elements, seen):
         accepted = path + ".accepted_quality"
         _compare(old["initial_quality"], new["initial_quality"], accepted, nodes, elements, seen)
         old, new = ({k: v for k, v in record.items() if k != "initial_quality"} for record in (old, new))
-    if path == "hybrid_diagnostics.automation" and old["status"] != "inspection_only":
-        # The mesh of another method was chosen: rejected attempts speak of their own meshes.
-        assert old == new
+    if path == "hybrid_diagnostics.automation.attempts[]" and old["status"] == "rejected":
+        assert old == new  # it speaks of its own mesh, not of the published one
         return
     if isinstance(old, dict):
         keys = {key: key for key in old}
@@ -51,6 +53,17 @@ def _compare(old, new, path, nodes, elements, seen):
         for key, made in keys.items():
             name = f"{{{key}}}" if isinstance(key, int) or str(key).isdigit() else key
             _compare(old[key], new[made], f"{path}.{name}", nodes, elements, seen)
+    elif path.endswith(_ORDERED):
+        # Written in increasing order, whatever the numbers are.
+        pairs = path.endswith("pairs")
+        item = path + ("[][0]" if pairs else "[]")
+        label = nodes if _NODES.fullmatch(item) else elements if _ELEMENTS.fullmatch(item) else None
+        if label is None:
+            assert new == old, path
+            return
+        assert new == (sorted(sorted(label[node] for node in pair) for pair in old) if pairs
+                       else sorted(label[number] for number in old)), path
+        seen.update([item] if old else [])
     elif isinstance(old, (list, tuple)):
         assert len(old) == len(new), path
         # The items of a pair have different meanings, so their place counts.
@@ -62,6 +75,17 @@ def _compare(old, new, path, nodes, elements, seen):
         if label is not None:
             seen.add(path)
         assert new == (old if label is None else label[old]), f"{path}: {old!r} became {new!r}"
+
+
+def _compare_records(mesh, made, nodes, elements):
+    seen = set()
+    for name in ("structural_preparation", "hybrid_diagnostics"):
+        old, new = dict(getattr(mesh, name) or {}), dict(getattr(made, name) or {})
+        for own_test in ("qualified_s3", "quad_first", "quad_quality_repair", "q5", "high_order_geometry",
+                         "quadratic_promotion", "validation"):
+            old.pop(own_test, None), new.pop(own_test, None)
+        _compare(old, new, name, nodes, elements, seen)
+    return seen
 
 
 def _scattered(number):
@@ -76,13 +100,7 @@ def check_renumbering(mesh):
     before = deepcopy((mesh.structural_preparation, mesh.hybrid_diagnostics))
     made = remap_mesh_ids(mesh, nodes, elements)
     assert (mesh.structural_preparation, mesh.hybrid_diagnostics) == before
-    seen = set()
-    for name in ("structural_preparation", "hybrid_diagnostics"):
-        old, new = dict(getattr(mesh, name) or {}), dict(getattr(made, name) or {})
-        for own_test in ("qualified_s3", "quad_first", "quad_quality_repair", "q5", "high_order_geometry",
-                         "quadratic_promotion", "validation"):
-            old.pop(own_test, None), new.pop(own_test, None)
-        _compare(old, new, name, nodes, elements, seen)
+    seen = _compare_records(mesh, made, nodes, elements)
     for node, number in nodes.items():
         assert np.array_equal(mesh.nodes[node], made.nodes[number])
     # A generator may count from 0, a permanent number may not: go back to the numbers plus one.
@@ -90,6 +108,7 @@ def check_renumbering(mesh):
     turned_nodes = dict(zip(nodes.values(), sorted(range(5_000_000, 5_000_000 + len(nodes)), key=_scattered)))
     turned_elements = dict(zip(elements.values(), sorted(range(7_000_000, 7_000_000 + len(elements)), key=_scattered)))
     turned = remap_mesh_ids(made, turned_nodes, turned_elements)
+    _compare_records(made, turned, turned_nodes, turned_elements)
     back = remap_mesh_ids(turned, {turned_nodes[v]: k + 1 for k, v in nodes.items()},
                           {turned_elements[v]: k + 1 for k, v in elements.items()})
     direct = remap_mesh_ids(mesh, {k: k + 1 for k in nodes}, {k: k + 1 for k in elements})

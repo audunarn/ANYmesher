@@ -3384,7 +3384,7 @@ def _stations_after_merge(report: Any, node_map: Mapping[int, int]) -> Any:
     """Copy one face's report with the shared stations of its frontal receipts in merged node numbers."""
     if isinstance(report, Mapping):
         return {
-            name: [{**row, "node_id": int(node_map[int(row["node_id"])])} for row in item]
+            name: [{**row, "node_id": int(node_map[int(row["node_id"])]), "numbering": "merged"} for row in item]
             if name == "shared_nodes" else _stations_after_merge(item, node_map)
             for name, item in report.items()
         }
