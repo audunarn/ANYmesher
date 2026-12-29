@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Automatic has a last step for a mesh that misses `structured_options` only because a few neighbouring elements differ
+  too much in size. (A mesh that meets those limits and misses stricter `quality_options` is refused as before.)
+  When every method has been refused, it makes the best mostly four-sided candidate again and moves a few free points
+  beside those pairs along their own plane or cylinder. All limits are unchanged, and points on edges, joints, members
+  and mapped grids stay put. **Some models that were refused now get a mesh**, for instance pipes through plates; a model
+  that got one keeps it. The mesh carries a `growth_point_repair` record.
 - A failed triangle repair (`S3RepairError`) is refused without first evaluating the surface direction of every plate
   element, which took from seconds to many minutes on cut pipes. A plate element whose surface direction cannot be
   evaluated is then no longer reported instead. The full check still runs and decides as before where a plate element has

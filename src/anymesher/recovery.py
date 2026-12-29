@@ -13,6 +13,7 @@ from time import monotonic
 from collections.abc import Iterator
 from typing import Any, Mapping
 
+import numpy as np
 from anygeometry import GeometryModel, clone_prepared_geometry
 try:
     from anygeometry.surfaces import ExtrudedSurface
@@ -188,6 +189,84 @@ def _exact_request_value(value: Any) -> bool:
         return all(_exact_request_value(item) for pair in value.items() for item in pair)
     return kind in (CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy,
                     NativeMeshingOptions, StructuralPreparationOptions, Refinement, StructuredMeshingOptions)
+
+
+_NUMPY_INTEGERS = tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
+_NUMPY_NUMBERS = _NUMPY_INTEGERS + tuple(np.dtype(code).type for code in "?" + np.typecodes["Float"])
+
+
+def _own_limits(value: Any) -> Any:
+    """Checked limits as an own copy of plain numbers; a caller's class is a ``TypeError``."""
+
+    from .structured import MeshQualityPolicy, StructuredMeshingOptions
+
+    if value is None:
+        return None
+    if (type(value) is not StructuredMeshingOptions or type(value.quality_policy) is not MeshQualityPolicy
+            or not _is_one_of(type(value.allow_detached_partition), (bool, np.bool_))):
+        raise TypeError("the limits are not plain")
+    return replace(value, allow_detached_partition=bool(value.allow_detached_partition),
+                   quality_policy=replace(value.quality_policy))
+
+
+def _is_one_of(kind: type, kinds: tuple[type, ...]) -> bool:
+    """Identity membership: a caller's class has no say in it."""
+
+    return any(kind is candidate for candidate in kinds)
+
+
+def _readable_again(value: Any) -> bool:
+    """Whether the last repair may read a value of the request once more.
+
+    As ``_exact_request_value``, and also plain NumPy numbers, ranges and limits.
+    """
+
+    from .hybrid import CertificationMode, GeometryMutationPolicy, MeshingStrategy, OverlapPolicy
+    from .native_v2 import NativeMeshingOptions
+    from .preparation import StructuralPreparationOptions
+    from .refinement import Refinement
+    from .structured import MeshQualityPolicy, StructuredMeshingOptions, StructurePreference
+
+    plain = {id(kind) for kind in (
+        type(None), bool, int, float, str, range, *_NUMPY_NUMBERS, CertificationMode, GeometryMutationPolicy,
+        MeshingStrategy, OverlapPolicy, NativeMeshingOptions, StructuralPreparationOptions, Refinement,
+        MeshQualityPolicy, StructuredMeshingOptions, StructurePreference)}
+
+    def read(item: Any) -> bool:
+        kind = type(item)
+        if id(kind) in plain:
+            return True
+        if _is_one_of(kind, (tuple, list, set, frozenset)):
+            return all(map(read, item))
+        return kind is dict and all(map(read, item)) and all(map(read, item.values()))
+
+    try:
+        return read(value)
+    except Exception:  # a list that holds itself
+        return False
+
+
+def _repeat_limits(entry: Mapping[str, Any], fallback: Any) -> dict[str, Any] | None:
+    """Own copies of the limits for a last repair, or ``None`` where they are not plain.
+
+    Called before any callback, with the ``_entry_quality`` of the request. It
+    looks at the kind of each limit only, so it takes no time worth mentioning.
+    """
+
+    from .structured import MeshQualityPolicy, StructuredMeshingOptions
+
+    if type(fallback) is dict:
+        policy = fallback.get("quality_policy")
+        if not _is_one_of(type(policy), (type(None), dict, MeshQualityPolicy)):
+            return None
+    elif fallback is not None and type(fallback) is not StructuredMeshingOptions:
+        return None
+    try:
+        limits = {name: _own_limits(value) for name, value in entry.items()}
+        limits["fallback"] = _own_limits(_entry_quality({"structured_options": fallback})["structured_options"])
+        return limits
+    except Exception:  # an invalid control is the mesher's to refuse, where it always did
+        return None
 
 
 def _seeding_fallback_applies(first: Mapping[str, Any]) -> bool:
@@ -549,6 +628,8 @@ def generate_automatic_mesh_result(
     )
 
     entry_quality = _entry_quality(meshing_options)
+    # The last repair reads the request once more, with the limits as given here.
+    repeat_limits = None if policy.strict_method else _repeat_limits(entry_quality, fallback_structured_options)
     original_callback = meshing_options.get("cancellation_check")
     callback_error = None
     from anygeometry import is_cancellation_signal
@@ -667,6 +748,35 @@ def generate_automatic_mesh_result(
         attempts.append({"method": "native", "status": "rejected", "error_type": "NativeSurfaceUnsupported",
                          "reason": str(first_recoverable), "problem_element_ids": []})
         recipes = recipes[1:]
+    growth_repair: tuple[str, Mapping[str, Any]] | None = None
+
+    def repeatable() -> bool:
+        # Read only once every method is refused: a request may name very many members.
+        return (all(_is_one_of(type(item), (int, *_NUMPY_INTEGERS)) for item in first.get("face_ids") or ())
+                and all(_readable_again(value) for name, value in meshing_options.items()
+                        if name not in ("cancellation_check", "face_ids", *entry_quality)))
+
+    def repair_uneven_neighbours(*refused: Mapping[str, object]) -> AutomaticMeshResult | None:
+        # Every method is refused. Make the best candidate refused only for the
+        # size of neighbouring elements once more, with a few points moved. It
+        # passes the same gates as any other mesh, or the refusal stands.
+        if growth_repair is None or curvilinear_recovery_selection is not None or not repeatable():
+            return None
+        method, recipe = growth_repair
+        check_budget("automatic meshing: uneven neighbour repair")
+        try:
+            result = generate_hybrid_mesh_result(clone_prepared_geometry(geometry), **recipe)
+            check_budget("automatic meshing candidate complete", invoke_callback=False)
+        except MeshError as error:
+            if error is callback_error or isinstance(error, (MeshRecoveryIncomplete, _StageCancelled)):
+                raise
+            check_budget("uneven neighbour repair refused", invoke_callback=False)
+            return None
+        if "growth_point_repair" not in result.mesh.hybrid_diagnostics:
+            return None  # nothing was repaired: the refusal stands
+        return ready(result, method, leading + attempts + [*refused,
+            {"method": method, "status": "selected", "repair": "growth_points"}])
+
     pending = list(recipes)
     while pending:
         method, recipe = pending.pop(0)
@@ -725,9 +835,23 @@ def generate_automatic_mesh_result(
                 method == "mapped"
                 and str(error).startswith("explicit mapped strategy")
             )
+            stage = getattr(error, "_growth_repair", None)
+            if stage is not None and growth_repair is None and repeat_limits is not None and not by_face:
+                growth_repair = method, dict(recipe, _growth_repair=stage)
+                # The caller's mappings may have changed since the request was made.
+                for name in entry_quality:
+                    if recipe.get(name) is not None:
+                        growth_repair[1][name] = repeat_limits[
+                            name if recipe[name] is first.get(name) else "fallback"]
             if policy.strict_method or (
                 not isinstance(error, _RECOVERABLE) and not mapped_rejection
             ):
+                if not pending and getattr(error, "_requested_quality_rejection", False):
+                    repaired = repair_uneven_neighbours({
+                        "method": method, "status": "rejected", "error_type": type(error).__name__,
+                        "reason": str(error), "problem_element_ids": []})
+                    if repaired is not None:
+                        return repaired
                 raise
             if first_recoverable is None:
                 first_recoverable = error
@@ -780,6 +904,9 @@ def generate_automatic_mesh_result(
         _record_curvilinear_recovery(result, curvilinear_recovery_selection, method, recipe)
         return selected
 
+    repaired = repair_uneven_neighbours()
+    if repaired is not None:
+        return repaired
     if policy.allow_inspection and (
         admission_error is not None or inspection_reason is not None
     ):

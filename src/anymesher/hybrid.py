@@ -7345,6 +7345,7 @@ def generate_hybrid_mesh_result(
     _quality_retry: _QuadQualityRecovery | None = None,
     _reserve_transition: bool = False,
     _respect_native_growth_limit: bool = False,
+    _growth_repair: str | None = None,
     _independent_beams: bool = True,
     _beam_shell: Mesh | None = None,
     _nurbs_tensor: str | None = None,
@@ -9228,6 +9229,25 @@ def generate_hybrid_mesh_result(
     # candidates; connectivity is applied once, after a candidate is
     # selected and all of its shell repairs are complete.
     message = _quality_rejection_message(gate_quality)
+    from ._growth_point_repair import best_stage, repair_growth_by_moving_points
+
+    def moved_points(context, quality, stage):
+        # Automatic's last step: the one candidate it asked for, repaired or refused.
+        repaired, accepted, record = repair_growth_by_moving_points(
+            context.working_geometry, context.mesh, quality, structured_report.plan.options,
+            cancellation_check=cancellation_check)
+        if repaired is None:
+            raise StructuredQualityRejected(
+                f"{_quality_rejection_message(quality)}; moving points beside uneven neighbours did not repair it")
+        made = context.with_mesh(repaired)
+        made.extra_diagnostics["growth_point_repair"] = {**record, "candidate": stage}
+        return made, accepted
+
+    if _growth_repair == "structured":
+        repaired, _quality = moved_points(candidate, gate_quality, "structured")
+        # Any admission given before the points moved is gone: ask for it on the final mesh.
+        repaired.defer_qualified_s3 = qualified_s3
+        return _finalize_hybrid_candidate(repaired, cancellation_check=cancellation_check)
     if strategy is MeshingStrategy.MAPPED:
         raise MeshError(
             f"explicit mapped strategy rejected: {message}. "
@@ -9307,6 +9327,7 @@ def generate_hybrid_mesh_result(
     )
     if (
         not fallback_quality["accepted"]
+        and _growth_repair is None
         and _evaluate_declared_junction_alignment
         and fallback.mesh.declared_plate_junction_edges
     ):
@@ -9455,6 +9476,8 @@ def generate_hybrid_mesh_result(
                     }
                     fallback = conservative
                     fallback_quality = conservative_quality
+    if not fallback_quality["accepted"] and _growth_repair == "fallback":
+        fallback, fallback_quality = moved_points(fallback, fallback_quality, "fallback")
     if not fallback_quality["accepted"]:
         repaired_mesh, repaired_quality, repair_diagnostics = (
             _junction_growth_repair(
@@ -9518,11 +9541,20 @@ def generate_hybrid_mesh_result(
                 growth_limited.mesh,
                 structured_report.plan.options,
             )
+            if not growth_limited_quality["accepted"] and _growth_repair == "growth_limited":
+                growth_limited, growth_limited_quality = moved_points(
+                    growth_limited, growth_limited_quality, "growth_limited")
             if not growth_limited_quality["accepted"]:
-                raise StructuredQualityRejected(
+                refused = StructuredQualityRejected(
                     f"{rejection}; growth-limited native candidate also "
                     f"rejected: {_quality_rejection_message(growth_limited_quality)}"
                 )
+                # Automatic may ask for this one again, once every method is refused.
+                refused._growth_repair = best_stage((
+                    ("structured", mesh, gate_quality),
+                    ("fallback", fallback.mesh, fallback_quality),
+                    ("growth_limited", growth_limited.mesh, growth_limited_quality)))
+                raise refused
             growth_limited.extra_diagnostics["growth_limited_native_candidate"] = {
                 "reason": "native_fallback_element_growth",
                 "rejected_fallback_quality": fallback_quality,
