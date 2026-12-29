@@ -476,6 +476,8 @@ def test_three_plate_connect_quality_and_shared_identity_are_deterministic() -> 
         )
     face_diagnostics = first.hybrid_diagnostics["triangulation_backend_by_face"]
     assert set(face_diagnostics) == set(geometry.faces)
+    from _renumbering import check_renumbering
+    check_renumbering(first)
     repair = first.hybrid_diagnostics.get("junction_growth_repair")
     if repair is not None:
         assert repair["attempted"] is True

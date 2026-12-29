@@ -13,6 +13,8 @@ from anymesher.errors import MeshError
 from anymesher.hybrid import generate_hybrid_mesh_result
 from anymesher.quad.options import QuadMeshingOptions
 
+from _renumbering import check_renumbering
+
 RADIUS = 6.0
 PITCH = math.radians(7.5)
 SIZE = 0.5
@@ -115,6 +117,7 @@ def test_a_ringed_quality_rejection_falls_back_to_the_unringed_mesh(monkeypatch)
     g, faces, _ = strips(slope=1.0)
     result = mesh(g, faces)
     assert result.hybrid_diagnostics["ring_stations_fallback"].startswith("forced")
+    check_renumbering(result)
     assert quality(result)[0] < 0.5
 
 

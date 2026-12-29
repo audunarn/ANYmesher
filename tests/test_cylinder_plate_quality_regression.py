@@ -96,6 +96,8 @@ def test_automatic_fine_cylinder_plate_evaluates_component_alignment_safely(
         if report.get("complex_geometry", {}).get("declared_junction") is True
     ]
     assert len(junction_reports) == 2
+    from _renumbering import check_renumbering
+    check_renumbering(mesh)
     rejection = mesh.hybrid_diagnostics.get("alignment_candidate_rejected")
     if target_size in {0.25, 0.20}:
         assert rejection is None

@@ -41,6 +41,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field, fields, replace
+from fractions import Fraction
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -229,7 +230,10 @@ def _validate_structure(
 def _finite(value: Any, what: str, positive: bool = False) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise MeshError(f"{what} must be a number, not {value!r}")
-    made = float(value)
+    try:
+        made = float(value)
+    except OverflowError:
+        raise MeshError(f"{what} is beyond the range of a number") from None
     if not math.isfinite(made) or (positive and made <= 0.0):
         raise MeshError(f"{what} must be finite{' and positive' if positive else ''}")
     return made
@@ -253,12 +257,17 @@ def _mapping(value: Any, what: str) -> Mapping:
     return value
 
 
+def _is_decimal(key: str) -> bool:
+    # int() refuses text of more than 4300 digits.
+    return key.isascii() and key.isdigit() and len(key) <= 4300
+
+
 def _geometry_face_key(key: Any, what: str) -> None:
     """Keys are *geometry* face ids (never mesh ids): an int, or its decimal text."""
 
     if isinstance(key, str):
-        if not key.isdigit():
-            raise MeshError(f"{what} key {key!r} is not a geometry face id")
+        if not _is_decimal(key):
+            raise MeshError(f"{what} key {key[:40]!r} is not a geometry face id")
         return
     _as_int(key, f"{what} key")
 
@@ -289,6 +298,7 @@ class _Ids:
                  *, quads=()) -> None:
         self.nodes, self.elements, self.tris, self.nm, self.em = nodes, elements, tris, nm, em
         self.shells = self.tris.union(quads)
+        self.mesh: Any = None  # set while its hybrid diagnostics are read
 
     def node(self, value: Any, what: str) -> int:
         made = _as_int(value, what)
@@ -383,7 +393,7 @@ def _v_native_diagnostics(value, path):
 # poor_element_ids, identify rows in each candidate's own MeshCore. Keep them
 # in that namespace. The enclosing whole-mesh structured_quality and S3
 # records are different: their cell IDs require global translation.
-_LOCAL_QUALITY = {
+_LOCAL_QUALITY_FIELDS = {
     **_report_fields("elements_above_aspect_ratio_5 elements_above_maximum_angle "
                      "elements_above_maximum_growth elements_below_minimum_angle "
                      "elements_below_minimum_scaled_jacobian invalid_element_count "
@@ -391,7 +401,45 @@ _LOCAL_QUALITY = {
     **_report_fields("max_angle max_aspect_ratio max_element_growth min_angle min_scaled_jacobian", _finite),
     "poor_element_ids": [_count], "repair_element_ids": [_count],
 }
+_LOCAL_VIOLATIONS = _report_fields("aspect_ratio maximum_angle minimum_angle scaled_jacobian warpage", _count)
+
+
+def _LOCAL_QUALITY(value, path):
+    # Cells measured on the physical surface say so, and may list their violations.
+    record = _mapping(value, path)
+    scope = {"quality_scope": _string} if "quality_scope" in record else {}
+    if scope and "violation_counts" in record:
+        scope["violation_counts"] = _LOCAL_VIOLATIONS
+    _validate_report(record, path, {**_LOCAL_QUALITY_FIELDS, **scope})
+
+
 _LOCAL_WORK = _report_fields("full_triangulations optimization_noop_short_circuits quality_evaluations", _count)
+_LATTICE_SEARCH = _report_fields("accepted_points candidate_points distance_checks "
+                                 "naive_distance_checks protected_segments", _count)
+
+
+def _v_lattice_statistics(value, path):
+    # A face seeded from its boundary only has no lattice search to count.
+    record = _mapping(value, path)
+    seeded = {"seed_strategy": _string, "optional_lattice_points": _count}
+    extra = _report_fields("imprint_interior_seeds protected_diametral_removed", _count)
+    _validate_report(record, path, {**(seeded if "seed_strategy" in record else _LATTICE_SEARCH),
+                                    **{k: v for k, v in extra.items() if k in record}})
+
+
+def _v_metric_tensor(value, path):
+    if value is not None:
+        _validate_report(value, path, [[_finite]])
+        if [len(row) for row in value] != [2, 2]:
+            raise MeshError(f"{path} must be a 2-by-2 tensor")
+
+
+def _v_score(value, path):
+    if len(_list(value, path)) != 6:
+        raise MeshError(f"{path} must be six numbers")
+    _validate_report(value, path, [_finite])
+
+
 _LOCAL_LIMITS = _report_fields("maximum_angle maximum_aspect_ratio maximum_warpage "
                                "minimum_angle minimum_scaled_jacobian", _finite)
 _LOCAL_OPTIMIZATION = {
@@ -404,7 +452,7 @@ _LOCAL_OPTIMIZATION = {
     "moved_node_rows": [_count], "work_totals": _LOCAL_WORK,
     "initial_quality": _LOCAL_QUALITY, "final_quality": _LOCAL_QUALITY,
     "candidates": [{"strategy": _string, "generated_points": _count, "target_met": _boolean,
-                    "score": [_finite], "final_quality": _LOCAL_QUALITY, "work_statistics": _LOCAL_WORK}],
+                    "score": _v_score, "final_quality": _LOCAL_QUALITY, "work_statistics": _LOCAL_WORK}],
     "complex_geometry": {
         **_report_fields("boundary_segment_count candidate_budget candidate_count hole_count "
                          "hole_segment_count mandatory_segment_count", _count),
@@ -412,19 +460,27 @@ _LOCAL_OPTIMIZATION = {
     },
     "edge_guides": {
         **_report_fields("accepted_points distance_checks guide_count skipped_guides", _count),
-        "guide_ids": [], "soft_symmetry": _boolean,
+        "guide_ids": [_count], "soft_symmetry": _boolean,
     },
-    "lattice_statistics": _report_fields("accepted_points candidate_points distance_checks "
-                                         "naive_distance_checks protected_segments", _count),
+    "lattice_statistics": _v_lattice_statistics,
 }
+# A face that publishes other cells than its triangulation, or measures them on the physical
+# surface, keeps the quality of the triangulation beside that of the published cells.
+_REMEASURED = {"triangulation_quality": _LOCAL_QUALITY, "final_quality": {**_LOCAL_QUALITY_FIELDS, "quality_scope": _string}}
+
+
+def _v_optimization(value, path):
+    remeasured = _REMEASURED if "triangulation_quality" in _mapping(value, path) else {}
+    _validate_report(value, path, {**_LOCAL_OPTIMIZATION, **remeasured})
+
+
 _NATIVE_FACE_REPORT = {
-    "quality_optimization": _LOCAL_OPTIMIZATION,
+    "quality_optimization": _v_optimization,
     "quality_policy": {
         "accepted": _boolean, "poor_element_ids": [_count], "thresholds": _LOCAL_LIMITS,
-        "worst": _LOCAL_LIMITS, "violation_counts": _report_fields(
-            "aspect_ratio maximum_angle minimum_angle scaled_jacobian warpage", _count),
+        "worst": _LOCAL_LIMITS, "violation_counts": _LOCAL_VIOLATIONS,
     },
-    "lattice_alignment": _string, "metric_tensor": None, "max_lattice_points": _count,
+    "lattice_alignment": _string, "metric_tensor": _v_metric_tensor, "max_lattice_points": _count,
     "recombination": {
         **_report_fields("candidate_count exchange_count exchange_work pair_count rejected_candidate_count", _count),
         "exchange_truncated": _boolean,
@@ -435,13 +491,24 @@ _LOCAL_ALIGNMENT = {
     **_report_fields("edge_count quad_edge_count", _count),
     **_report_fields("maximum_normal_error_degrees mean_normal_error_degrees quad_fraction", _finite),
 }
+_LOCAL_COLLAR_LOOP = {
+    **_report_fields("accepted_layers released_corner_stations skipped_layers", _count),
+    "loop": _string, "stop_reason": lambda v, p: _string(v, p, optional=True),
+}
 _LOCAL_COLLAR = {
     **_report_fields("accepted_points collar_points collar_segments removed_lattice_points requested_layers "
                      "shortened_rows transition_points transition_regions", _count),
-    "preparation_cache_hit": _boolean, "holes": [],
-    "outer": {**_report_fields("accepted_layers released_corner_stations skipped_layers", _count),
-              "loop": _string, "stop_reason": lambda v, p: _string(v, p, optional=True)},
+    "preparation_cache_hit": _boolean, "holes": [_LOCAL_COLLAR_LOOP], "outer": _LOCAL_COLLAR_LOOP,
 }
+
+
+def _v_collar(value, path):
+    # A collar whose layout could not be meshed also says so; its counts are of the attempt.
+    record = _mapping(value, path)
+    refused = {"accepted": _boolean, "fallback_reason": _string} if "accepted" in record else {}
+    _validate_report(record, path, {**_LOCAL_COLLAR, **refused})
+
+
 _LOCAL_RECOMBINED_CANDIDATE = {
     **_LOCAL_OPTIMIZATION["candidates"][0],
     **_report_fields("alignment_qualified mandatory_physical_quality physical_admissible quality_eligible", _boolean),
@@ -454,12 +521,28 @@ _RECOMBINED_FACE_REPORT = {
     **_NATIVE_FACE_REPORT,
     "recombination": {**_NATIVE_FACE_REPORT["recombination"], "physical_triangle_retention": None},
     "quality_optimization": {
-        **_LOCAL_OPTIMIZATION, "boundary_collars": [_LOCAL_COLLAR],
-        "candidates": [_LOCAL_RECOMBINED_CANDIDATE], "triangulation_quality": _LOCAL_QUALITY,
-        "final_quality": {**_LOCAL_QUALITY, "quality_scope": _string},
+        **_LOCAL_OPTIMIZATION, "boundary_collars": [_v_collar],
+        "candidates": [_LOCAL_RECOMBINED_CANDIDATE], **_REMEASURED,
         "published_alignment": {"holes": _LOCAL_ALIGNMENT, "outer": _LOCAL_ALIGNMENT},
     },
 }
+
+
+# As written before triangles could be kept for their physical quality (saved meshes of October 2026).
+_FIRST_RECOMBINED_FACE_REPORT = {
+    **_RECOMBINED_FACE_REPORT, "recombination": _NATIVE_FACE_REPORT["recombination"],
+    "quality_optimization": {**_RECOMBINED_FACE_REPORT["quality_optimization"], "candidates": [{
+        name: check for name, check in _LOCAL_RECOMBINED_CANDIDATE.items() if name not in (
+            "mandatory_physical_quality", "physical_admissible", "physical_triangle_retention")}]},
+}
+
+
+def _native_face_schema(record, path):
+    if "physical_triangle_retention" in _mapping(record["recombination"], f"{path}.recombination"):
+        return _RECOMBINED_FACE_REPORT
+    if record["quality_optimization"].get("published_alignment") is not None:
+        return _FIRST_RECOMBINED_FACE_REPORT
+    return _NATIVE_FACE_REPORT
 
 
 def _validate_report(value, path, schema):
@@ -565,16 +648,43 @@ def _v_parallel(value):
         raise MeshError(f"{where} has inconsistent component evidence")
 
 
-def _backend_record(record: Any, what: str, nested: bool) -> None:
+def _backend_record(record: Any, what: str, nested: bool, ids: _Ids) -> Dict[Any, Any]:
+    """Validate one face's report; return a copy with the shared stations of a frontal face renumbered.
+
+    Everything else in it is written before the face has project numbers: rows of its own
+    candidates, geometry entities and counts.
+    """
+
+    from ._regional_candidate_reports import FACE_EXTRAS, native_v2
+
     record = _mapping(record, what)
-    allowed = _BACKEND_REQUIRED | (_BACKEND_OPTIONAL - (_BACKEND_TOP_ONLY if nested else frozenset()))
+    out = copy.deepcopy(dict(record))
+    if "plate_subdivision" in record:
+        # An all-quad plate publishes the halved cells of a seed face and keeps the seed's report.
+        division = _mapping(record["plate_subdivision"], f"{what}.plate_subdivision")
+        if set(division) != {"quads", "seed"}:
+            raise MeshError(f"{what}.plate_subdivision is not the documented record")
+        _count(division["quads"], f"{what}.plate_subdivision.quads")
+        if not set(_NATIVE_FACE_REPORT) <= set(_mapping(division["seed"], f"{what}.plate_subdivision.seed")):
+            raise MeshError(f"{what}.plate_subdivision.seed is not the report of a triangulation")
+        out["plate_subdivision"]["seed"] = _backend_record(
+            division["seed"], f"{what}.plate_subdivision.seed", True, ids)
+    if "native_v2" in record:
+        out["native_v2"] = native_v2(record["native_v2"], ids, f"{what}.native_v2")
+        # The triangulation keeps its report as first written, without the insertions that were kept.
+        compiled = dict(_mapping(record.get("native_diagnostics"), f"{what}.native_diagnostics"))
+        if "native_v2" in compiled:
+            out["native_diagnostics"]["native_v2"] = native_v2(
+                compiled.pop("native_v2"), ids, f"{what}.native_diagnostics.native_v2")
+        record = {**record, "native_diagnostics": compiled}
+    allowed = (_BACKEND_REQUIRED | (_BACKEND_OPTIONAL - (_BACKEND_TOP_ONLY if nested else frozenset()))
+               | {"plate_subdivision", "native_v2"} | set(FACE_EXTRAS))
     keys = set(record)
     if keys.intersection(_NATIVE_FACE_REPORT):
         if not set(_NATIVE_FACE_REPORT) <= keys:
             raise MeshError(f"{what} has an incomplete native surface report")
-        recombination = _mapping(record["recombination"], f"{what}.recombination")
-        report = _RECOMBINED_FACE_REPORT if "physical_triangle_retention" in recombination else _NATIVE_FACE_REPORT
-        for name, schema in report.items():
+        _mapping(record["quality_optimization"], f"{what}.quality_optimization")
+        for name, schema in _native_face_schema(record, what).items():
             _validate_report(record[name], f"{what}.{name}", schema)
         allowed = allowed.union(_NATIVE_FACE_REPORT)
     if not _BACKEND_REQUIRED <= keys or keys - allowed:
@@ -583,6 +693,8 @@ def _backend_record(record: Any, what: str, nested: bool) -> None:
             f"(unknown or missing fields {sorted((keys - allowed) | (_BACKEND_REQUIRED - keys), key=str)}); "
             "only a full rebuild can carry it"
         )
+    for name in keys.intersection(FACE_EXTRAS):
+        _validate_report(record[name], f"{what}.{name}", FACE_EXTRAS[name])
     for name in ("requested_backend", "selected_backend", "actual_backend"):
         _string(record[name], f"{what}.{name}")
     _string(record["fallback_reason"], f"{what}.fallback_reason", optional=True)
@@ -594,14 +706,21 @@ def _backend_record(record: Any, what: str, nested: bool) -> None:
         for item in _list(record["working_face_ids"], f"{what}.working_face_ids"):
             _as_int(item, f"{what}.working_face_ids item")
     if "working_face_diagnostics" in record:
-        for index, item in enumerate(_list(record["working_face_diagnostics"], f"{what}.working_face_diagnostics")):
-            _backend_record(item, f"{what}.working_face_diagnostics[{index}]", True)
+        made = [
+            _backend_record(item, f"{what}.working_face_diagnostics[{index}]", True, ids)
+            for index, item in enumerate(
+                _list(record["working_face_diagnostics"], f"{what}.working_face_diagnostics"))]
+        out["working_face_diagnostics"] = (
+            tuple(made) if isinstance(record["working_face_diagnostics"], tuple) else made)
+    return out
 
 
-def _v_backend_by_face(value: Any) -> None:
+def _x_backend_by_face(value: Any, ids: _Ids) -> Any:
+    out = {}
     for key, record in _mapping(value, "hybrid_diagnostics.triangulation_backend_by_face").items():
         _geometry_face_key(key, "triangulation_backend_by_face")
-        _backend_record(record, f"triangulation_backend_by_face[{key}]", False)
+        out[key] = _backend_record(record, f"triangulation_backend_by_face[{key}]", False, ids)
+    return out
 
 
 def _quality_walk(node: Any, ids: _Ids, path: str, key: str = "", policy: bool = False) -> Any:
@@ -653,8 +772,27 @@ def _quality_walk(node: Any, ids: _Ids, path: str, key: str = "", policy: bool =
     )
 
 
+def _x_selected_quality(value: Any, ids: _Ids, where: str) -> Any:
+    """The published mesh's quality; beside it, that of the layout it replaced, in the layout's own numbers."""
+
+    selection = {"selected_mesh", "rejected_candidate", "accepted_fallback", "pre_s3_fallback"}
+    if not isinstance(value, Mapping) or not selection.intersection(value):
+        return _quality_walk(value, ids, where)
+    from ._regional_candidate_reports import _quality, kept_quality
+
+    fields = {"accepted": _boolean, "selected_mesh": _string, "rejected_candidate": _mapping, "accepted_fallback": _mapping}
+    if "pre_s3_fallback" in value:
+        fields["pre_s3_fallback"] = _mapping
+    _validate_report(value, where, fields)
+    out = dict(value)
+    for name in fields.keys() & {"accepted_fallback", "pre_s3_fallback"}:
+        out[name] = _quality(value[name], ids, f"{where}.{name}")
+    out["rejected_candidate"] = kept_quality(value["rejected_candidate"], f"{where}.rejected_candidate")
+    return out
+
+
 def _x_structured_quality(value: Any, ids: _Ids) -> Any:
-    return _quality_walk(value, ids, "hybrid_diagnostics.structured_quality")
+    return _x_selected_quality(value, ids, "hybrid_diagnostics.structured_quality")
 
 
 def _v_complex_geometry(value: Any, *, joined=False) -> None:
@@ -743,9 +881,31 @@ _ATTEMPT_SHAPES = {
 }
 
 
+def _check_unmarked_problems(problems, refused, ids, where):
+    """Lists from before they were marked could copy numbers of a mesh that was thrown away.
+
+    A number that a refused attempt lists too is kept only if the published mesh
+    itself shows the problem.
+    """
+    from .quality import verify_mesh_quality
+    from .recovery import _refused_triangles
+    from .s3_quality import S3QualityError
+
+    doubtful = {_as_int(item, f"{where}.problem_element_ids item") for item in _list(problems, where)} & refused
+    if doubtful and not doubtful <= {*verify_mesh_quality(ids.mesh).poor_element_ids,
+                                     *_refused_triangles(ids.mesh, S3QualityError("unmarked"))}:
+        raise MeshError(f"{where}.problem_element_ids repeats a refused attempt's elements that are no problem "
+                        "in this mesh; metadata is stale")
+
+
+_PUBLISHED_ATTEMPT = {"ready": "selected", "inspection_only": "inspection_only"}
+
+
 def _x_automation(value: Any, ids: _Ids) -> Any:
     """recovery.AutomaticMeshResult.to_dict(): strings, per-family element counts and
-    an attempt log whose only mesh ids are ``problem_element_ids`` (translated).
+    an attempt log whose only element ids are ``problem_element_ids``.  The last attempt is the
+    published mesh, and an inspection attempt names its elements: they are translated.  A
+    rejected attempt names elements of its own mesh, whose numbers are kept.
     Free-text ``reason``/warnings are retained verbatim: they are prose, not data."""
 
     where = "hybrid_diagnostics.automation"
@@ -760,23 +920,47 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
     for name, count in families.items():
         _count(count, f"{where}.element_families.{name}")
     attempts = []
-    for index, attempt in enumerate(_list(record["attempts"], f"{where}.attempts")):
+    if not _list(record["attempts"], f"{where}.attempts"):
+        raise MeshError(f"{where}.attempts does not say how the mesh was made")
+    for index, attempt in enumerate(record["attempts"]):
         here = f"{where}.attempts[{index}]"
         attempt = _mapping(attempt, here)
-        shape = _ATTEMPT_SHAPES.get(attempt.get("status"))
+        _string(attempt.get("status"), f"{here}.status")
+        shape = _ATTEMPT_SHAPES.get(attempt["status"])
+        last = index == len(record["attempts"]) - 1
+        if attempt["status"] != (_PUBLISHED_ATTEMPT.get(record["status"]) if last else "rejected"):
+            raise MeshError(f"{here} does not fit a log of rejected attempts and the published one")
+        if attempt.get("speculative") is True and attempt["status"] == "rejected":
+            shape = shape | {"speculative"}  # Quad-first tried first, its refusal kept for later
         if shape is not None and "repair" in attempt:
+            _string(attempt["repair"], f"{here}.repair")
             shape = _ATTEMPT_SHAPES["selected"] | {"repair"} if attempt["repair"] == "growth_points" else None
+        if "numbering" in attempt and attempt["status"] == "inspection_only":
+            _string(attempt["numbering"], f"{here}.numbering")
+            if attempt["numbering"] != "published":
+                raise MeshError(f"{here}.numbering is not that of the published mesh")
+            shape = shape | {"numbering"}
+        elif attempt["status"] == "inspection_only" and ids.em is not None:
+            _check_unmarked_problems(attempt.get("problem_element_ids"), {
+                number for made in attempts for number in made.get("problem_element_ids", ())}, ids, here)
         if shape is None or set(attempt) != shape or ("repair" in attempt and attempt["status"] != "selected"):
             raise MeshError(f"{here} is not a documented attempt record")
         made = {}
         for name, item in attempt.items():
-            if name == "problem_element_ids":
-                made[name] = sorted(ids.element(x, f"{here}.problem_element_ids item") for x in _list(item, here))
+            if name == "problem_element_ids" and attempt["status"] == "rejected":
+                made[name] = [_count(x, f"{here}.problem_element_ids item") for x in _list(item, here)]
+            elif name == "speculative":
+                made[name] = item
+            elif name == "problem_element_ids":
+                made[name] = sorted(ids.shell(x, f"{here}.problem_element_ids item") for x in _list(item, here))
             elif name == "quality_warnings":
                 made[name] = [_checked_str(x) for x in _list(item, f"{here}.quality_warnings")]
             else:
                 _string(item, f"{here}.{name}")
                 made[name] = item
+        if attempt["status"] == "inspection_only" and ids.em is not None:
+            # From here on the refused attempts' numbers can coincide with the new ones.
+            made["numbering"] = "published"
         attempts.append(made)
     warnings = [_checked_str(x) for x in _list(record["quality_warnings"], f"{where}.quality_warnings")]
     out = copy.deepcopy(dict(record))
@@ -812,13 +996,21 @@ def _v_automatic_selection(value: Any) -> None:
         raise MeshError("invalid automatic_selection for a published SmartMapped mesh")
 
 
+def _v_automatic_fallback(value: Any) -> None:
+    """ANYfem's record of the quad-first run after Automatic met the element limit; no mesh numbers."""
+    _validate_report(value, "automatic_fallback", {
+        **_report_fields("requested selected reason", _string), "estimated": _count, "maximum": _count,
+        "refusal_seconds": _finite, "seam_policy": _nullable(_string),
+    })
+
+
 _HYBRID_SCHEMA = {
     "automatic_selection": _v_automatic_selection,
+    "automatic_fallback": _v_automatic_fallback,
     "independent_beam_edges": _v_independent_beam_edges,
     "parallel": _v_parallel,
     "requested_target_size": lambda v: _finite(v, "requested_target_size", positive=True),
     "strategy_by_face": _v_strategy_by_face,
-    "triangulation_backend_by_face": _v_backend_by_face,
     "geometry_model_id": _v_model_id,
     "geometry_revision": _v_revision,
     "certification_mode": lambda v: _string(v, "certification_mode"),
@@ -863,7 +1055,8 @@ _GROWTH_REPAIR_KEYS = frozenset({
     "initial_maximum_growth", "final_growth_violation_count", "final_maximum_growth",
 })
 _HYBRID_ID_SCHEMA = {"structured_quality": _x_structured_quality, "automation": _x_automation,
-                     "growth_point_repair": _x_growth_point_repair}
+                     "growth_point_repair": _x_growth_point_repair,
+                     "triangulation_backend_by_face": _x_backend_by_face}
 
 # ---- structural_preparation (hybrid._preparation_payload + s3_production record)
 
@@ -983,7 +1176,7 @@ def _x_layout(value: Any, ids: _Ids, where: str) -> Any:
         elif key == "working_revision":
             out[key] = _count(item, here)
         elif key == "quality":
-            out[key] = None if item is None else _quality_walk(item, ids, here)
+            out[key] = None if item is None else _x_selected_quality(item, ids, here)
         elif key == "metrics":
             _metrics_walk(item, here)
             out[key] = copy.deepcopy(item)
@@ -1169,7 +1362,7 @@ def _x_qualified_s3(value: Any, ids: _Ids, where: str) -> Any:
 def _idkey(key: Any) -> Any:
     """JSON object keys carry mesh ids as decimal text; accept that and plain ints."""
 
-    return int(key) if isinstance(key, str) and key.isdigit() else key
+    return int(key) if isinstance(key, str) and _is_decimal(key) else key
 
 
 def _checked_str(value: Any) -> str:
@@ -1235,7 +1428,7 @@ _MERGE_FACE_LISTS = ("quad_first_face_ids", "legacy_face_ids")
 
 
 def _is_face_text_key(key: Any) -> bool:
-    return isinstance(key, str) and key.isascii() and key.isdecimal()
+    return isinstance(key, str) and _is_decimal(key)
 
 
 def _geometry_face_list(value: Any, what: str) -> List[int]:
@@ -1261,6 +1454,45 @@ def _quad_first_view(mesh: Any, quad_faces: Set[int]) -> Any:
     )
 
 
+def _shared_stations(report):
+    if isinstance(report, Mapping):
+        for name, item in report.items():
+            yield from (item["shared_nodes"] if name == "native_v2" and isinstance(item, Mapping)
+                        else _shared_stations(item))
+    elif isinstance(report, (list, tuple)):
+        for item in report:
+            yield from _shared_stations(item)
+
+
+def _check_stations(report, face, mesh, seen, where, *, merged):
+    """A shared station is a node of its face inside its edge, the same node in every copy.
+
+    Prepared geometry has edges of its own: a piece of a source edge is found
+    through the recorded map, and a new joint line has no published chain.
+    The order along the edge proves nothing: the planar frontal route mirrors a
+    station within its segment where a face runs along the edge backwards.
+    Merges used to leave the numbers from before the merge, which can be other
+    nodes of the mesh or even of the edge; merged rows now say that they are not.
+    """
+
+    rows = list(_shared_stations(report))
+    if not rows:
+        return
+    shells = {**mesh.quads, **mesh.tris}
+    inside = {node for element in mesh.elements_of_face.get(_idkey(face), ()) for node in shells.get(element, ())}
+    lineage = (getattr(mesh, "structural_preparation", None) or {}).get("source_to_working_edges")
+    source = None if not lineage else {piece: _idkey(edge) for edge, pieces in lineage.items() for piece in pieces}
+    for row in rows:
+        edge = row["edge_id"] if source is None else source.get(row["edge_id"])
+        station = Fraction(*map(int, row["station"]))
+        if (row.get("numbering") != ("merged" if merged else None) or not 0 < station < 1
+                or row["node_id"] not in inside
+                or edge is not None and row["node_id"] not in mesh.nodes_of_edge.get(edge, ())[1:-1]):
+            raise MeshError(f"{where} has a shared station that is not on its edge; metadata is stale")
+        if seen.setdefault((row["edge_id"], station), row["node_id"]) != row["node_id"]:
+            raise MeshError(f"{where} has a shared station on two nodes; metadata is stale")
+
+
 def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[Any, Any]:
     numeric = [k for k in record if _is_face_text_key(k)]
     listed = [k for k in _MERGE_FACE_LISTS if k in record]
@@ -1280,9 +1512,11 @@ def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[A
     if {int(k) for k in numeric} != set(legacy_faces):
         raise MeshError(f"{label} legacy face diagnostics do not match legacy_face_ids")
     out: Dict[Any, Any] = {k: copy.deepcopy(record[k]) for k in _MERGE_FACE_LISTS}
+    stations: Dict[Any, int] = {}
     for key in numeric:
-        _backend_record(record[key], f"{label} hybrid_diagnostics[{key}]", False)
-        out[key] = copy.deepcopy(record[key])
+        here = f"{label} hybrid_diagnostics[{key}]"
+        out[key] = _backend_record(record[key], here, False, ids)
+        _check_stations(record[key], key, mesh, stations, here, merged=True)
     nested = _mapping(record["quad_first"], f"{label} hybrid_diagnostics.quad_first")
     view = _quad_first_view(mesh, set(quad_faces))
     # The nested report describes the quad shell only: its node and cell IDs must
@@ -1327,8 +1561,11 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
                 raise MeshError(
                     f"{label} flat and wrapped quad-first evidence disagree on {key!r}"
                 )
+    from ._regional_candidate_reports import MESH_RECORDS
+    translated = {**_HYBRID_ID_SCHEMA, **MESH_RECORDS}
+    ids.mesh = mesh
     for key in record:
-        if not isinstance(key, str) or (key not in _HYBRID_SCHEMA and key not in _HYBRID_ID_SCHEMA
+        if not isinstance(key, str) or (key not in _HYBRID_SCHEMA and key not in translated
                                         and key not in quad_report and key not in merge_report):
             raise MeshError(
                 f"{label} hybrid_diagnostics.{key!r} has no explicit schema; refusing to "
@@ -1338,8 +1575,8 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
         if key in quad_report or key in merge_report:
             continue
         try:
-            if key in _HYBRID_ID_SCHEMA:
-                hybrid_out[key] = _HYBRID_ID_SCHEMA[key](record[key], ids)
+            if key in translated:
+                hybrid_out[key] = translated[key](record[key], ids)
             else:
                 if key == "complex_geometry" and joined:
                     _v_complex_geometry(record[key], joined=True)
@@ -1348,6 +1585,9 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
                 hybrid_out[key] = copy.deepcopy(record[key])
         except MeshError as error:
             raise MeshError(f"{label}: {error}") from None
+    stations: Dict[Any, int] = {}
+    for face, report in (record.get("triangulation_backend_by_face") or {}).items():
+        _check_stations(report, face, mesh, stations, label, merged=False)
     return hybrid_out
 
 
@@ -1394,6 +1634,14 @@ MESH_ID_BEARING_METADATA = (
     "hybrid_diagnostics.structured_quality",
     "hybrid_diagnostics.automation",
     "hybrid_diagnostics.growth_point_repair",
+    "hybrid_diagnostics.junction_growth_repair",
+    "hybrid_diagnostics.planar_growth_fan_repair",
+    "hybrid_diagnostics.alignment_candidate_repaired",
+    "hybrid_diagnostics.alignment_candidate_rejected",
+    "hybrid_diagnostics.growth_limited_native_candidate",
+    "hybrid_diagnostics.triangulation_backend_by_face",
+    "hybrid_diagnostics.strict_shell_quality",
+    "hybrid_diagnostics.element_policy",
     "hybrid_diagnostics.quad_first",
     "hybrid_diagnostics.q5",
     "hybrid_diagnostics.quadratic_promotion",
@@ -1405,7 +1653,7 @@ SPLICE_RECOMPUTE_METADATA = MESH_ID_BEARING_METADATA + (
     "hybrid_diagnostics.qualified_s3_preparation",
     "hybrid_diagnostics.certifiable",
     "hybrid_diagnostics.structured_layout_status",
-    "hybrid_diagnostics.triangulation_backend_by_face",
+    "hybrid_diagnostics.cylindrical_shared_boundary_final_repair",
     "hybrid_diagnostics.front",
     "hybrid_diagnostics.q4",
     "hybrid_diagnostics.validation",

@@ -3380,6 +3380,19 @@ def _rebuild_member_groups(geometry, mesh):
             mesh.nodes_of_member[int(member_id)] = list(dict.fromkeys(member_nodes))
 
 
+def _stations_after_merge(report: Any, node_map: Mapping[int, int]) -> Any:
+    """Copy one face's report with the shared stations of its frontal receipts in merged node numbers."""
+    if isinstance(report, Mapping):
+        return {
+            name: [{**row, "node_id": int(node_map[int(row["node_id"])]), "numbering": "merged"} for row in item]
+            if name == "shared_nodes" else _stations_after_merge(item, node_map)
+            for name, item in report.items()
+        }
+    if type(report) in (list, tuple):
+        return type(report)(_stations_after_merge(item, node_map) for item in report)
+    return report
+
+
 def _merge_quad_first_and_legacy(
     geometry: Any,
     *,
@@ -3796,7 +3809,7 @@ def _merge_quad_first_and_legacy(
             legacy_report.triangulation_backend_by_face.items()
         ):
             merged_mesh.hybrid_diagnostics[str(legacy_face_id)] = (
-                legacy_diagnostic
+                _stations_after_merge(legacy_diagnostic, node_map)
             )
     merged_mesh.hybrid_diagnostics["quad_first_face_ids"] = sorted(
         quad_faces

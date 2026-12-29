@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `remap_mesh_ids` and `remap_source_mesh_ids` carry every record that Automatic, Native and Quad-first write in ordinary
+  use. A mesh whose junctions, pipes or plates had been repaired, replaced or sized by such a step could not be given
+  permanent numbers, so ANYfem refused to mesh the same project a second time. Node and element numbers in records of the
+  published mesh are translated. **Records of a refused candidate (`rejected_candidate`, `aligned_quality`,
+  `rejected_fallback_quality`, rejected attempts and the like) keep that candidate's own numbers**: they were refused, or
+  translated by mistake where a number happened to occur in the published mesh too. Unknown, malformed and stale records
+  are refused as before. Generated meshes are unchanged. Two records are corrected. In a mesh that mixes Quad-first and
+  Native faces, the shared stations of the opt-in frontal route kept the node numbers from before the merge; merged rows
+  now carry `"numbering": "merged"`. An inspection-only mesh could list problem elements of a mesh that was
+  thrown away; its triangles are now measured on the published mesh.
+  Still refused: `boundary_orientation`, `cylindrical_refinement` and `deferred_cylindrical_recombination` (evidence bound
+  to one exact mesh), joined parallel meshes with triangles, and curved material faces without their live source.
 - Automatic has a last step for a mesh that misses `structured_options` only because a few neighbouring elements differ
   too much in size. (A mesh that meets those limits and misses stricter `quality_options` is refused as before.)
   When every method has been refused, it makes the best mostly four-sided candidate again and moves a few free points

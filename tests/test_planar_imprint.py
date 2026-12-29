@@ -8,6 +8,8 @@ from anymesher import generate_hybrid_mesh_result
 from anymesher._planar_imprint import grade_lattice
 from anymesher.quality import verify_mesh_quality
 
+from _renumbering import check_renumbering
+
 
 def _ring():
     g = GeometryModel()
@@ -130,6 +132,7 @@ def test_nested_trim_area_joint_ownership_and_refinement(mode):
     assert plan["regions"] == 3
     assert plan["subdivided_regions"] == (0 if mode == "quad-first" else 3)
     assert verify_mesh_quality(mesh).ok
+    check_renumbering(mesh)
     if mode == "mixed":
         assert set(mesh.elements_of_face[sectors[0]]) <= mesh.tris.keys()
         assert set(mesh.elements_of_face[deck]) <= mesh.quads.keys()

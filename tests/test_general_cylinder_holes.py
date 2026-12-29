@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from anygeometry import GeometryModel, Cylinder, OrientedEdge, trim_face, to_dict
 from anymesher.hybrid import generate_hybrid_mesh_result
+from _renumbering import check_renumbering
 
 @pytest.mark.parametrize('count',(1,2,4))
 def test_multiple_legacy_arc_holes_remain_on_exact_material(count):
@@ -26,6 +27,7 @@ def test_multiple_legacy_arc_holes_remain_on_exact_material(count):
     before=to_dict(model)
     mesh=generate_hybrid_mesh_result(model,target_size=.5,strategy='native',native_backend='python',recombine=False).mesh
     assert to_dict(model)==before
+    check_renumbering(mesh)
     area=0.
     for element in mesh.elements_of_face[face]:
         xyz=np.asarray([mesh.nodes[node] for node in mesh.corners_of(element)])

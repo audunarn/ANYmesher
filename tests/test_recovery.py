@@ -1,6 +1,8 @@
 """Small controls for the opt-in automatic recovery contract."""
 
 from anygeometry import GeometryModel
+from types import SimpleNamespace
+
 import pytest
 
 from anymesher import MeshAutomationOptions, generate_automatic_mesh_result
@@ -334,22 +336,20 @@ def test_all_routes_failing_inspects_the_base_preferred_recipe(monkeypatch):
     assert caught.value is native_refusal
 
 
-def test_inspection_record_uses_the_base_first_attempts_problem_elements(monkeypatch):
-    """Codex r6 #2: problem element ids in the inspection record come from the base order's first attempt."""
-    from types import SimpleNamespace
-    from anymesher.errors import MeshError
-    native_refusal = S3QualityError("native admission refusal")
-    native_refusal.admission = SimpleNamespace(elements=[SimpleNamespace(element_id=1, admitted=False)])
-    _scripted(monkeypatch, {"quad_first": MeshError("plain quad refusal"), "native": native_refusal,
-                            "auto": S3QualityError("auto admission refusal")})
-    # base order: native (S3, recoverable) then the memoized plain quad error stops recovery; so use a
-    # recoverable quad refusal here to reach inspection.
+def test_inspection_record_finds_the_refused_triangle_in_the_published_mesh(monkeypatch):
+    """The refusal numbered another mesh; its triangle is found by its corners, under the number it has here."""
     from anymesher.quad.public_integration import QuadCapabilityMissing
+    native_refusal = S3QualityError("native admission refusal")
+    native_refusal.admission = SimpleNamespace(elements=[SimpleNamespace(element_id=999, admitted=False)])
     _scripted(monkeypatch, {"quad_first": QuadCapabilityMissing("worker unavailable"), "native": native_refusal,
                             "auto": S3QualityError("auto admission refusal")})
-    result = _auto(_plate_with_arc_edge())
-    assert result.status == "inspection_only"
-    assert 1 in result.attempts[-1]["problem_element_ids"]
+    plain = _auto(_plate_with_arc_edge(), recombine=False)
+    assert plain.status == "inspection_only" and plain.attempts[-1]["problem_element_ids"] == []
+    number, nodes = sorted(plain.mesh.tris.items())[3]
+    native_refusal.refused_corners = (tuple(tuple(map(float, plain.mesh.nodes[n])) for n in nodes),)
+    result = _auto(_plate_with_arc_edge(), recombine=False)
+    assert result.attempts[-1]["problem_element_ids"] == [number]
+    assert [999] in [attempt.get("problem_element_ids") for attempt in result.attempts[:-1]]
 
 
 def test_consumable_request_values_keep_the_base_order_untouched(monkeypatch):

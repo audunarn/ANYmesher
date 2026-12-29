@@ -180,20 +180,23 @@ def test_failed_inspection_retry_keeps_the_proof(monkeypatch, failure):
 def test_inspection_record_keeps_the_quad_first_elements(monkeypatch):
     from types import SimpleNamespace
 
-    real = recovery_module.generate_hybrid_mesh_result
+    real, named = recovery_module.generate_hybrid_mesh_result, []
 
     def refuse(geometry, **options):
         if options.get("quad_options") is not None:
             error = recovery_module.S3QualityError.__new__(recovery_module.S3QualityError)
-            error.admission = SimpleNamespace(elements=[SimpleNamespace(element_id=1, admitted=False)])
-            error.inspectable_result = real(geometry, **dict(options, qualified_s3=False))
+            result = error.inspectable_result = real(geometry, **dict(options, qualified_s3=False))
+            element, nodes = min(result.mesh.tris.items())
+            named.append(element)
+            error.admission = SimpleNamespace(elements=[SimpleNamespace(element_id=element, admitted=False)])
+            error.refused_corners = (tuple(tuple(map(float, result.mesh.nodes[n])) for n in nodes),)
             raise error
         return real(geometry, **options)
 
     monkeypatch.setattr(recovery_module, "generate_hybrid_mesh_result", refuse)
     selected = _automatic(slot_plate(), strategy="auto",
                           automation=MeshAutomationOptions(allow_inspection=True), **_refined())
-    assert 1 in selected.attempts[-1]["problem_element_ids"]
+    assert named[-1] in selected.attempts[-1]["problem_element_ids"]
 
 
 @pytest.mark.parametrize("spelling", [" NATIVE ", "Native"])
