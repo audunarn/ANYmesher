@@ -985,6 +985,7 @@ def generate_automatic_mesh_result(
                 "status": "inspection_only",
                 "problem_element_ids": sorted(
                     set(quality.poor_element_ids) | _refused_triangles(candidate.mesh, admission_error)),
+                "numbering": "published",
                 "quality_warnings": list(quality.warnings),
                 "reason": (
                     attempts[-1]["reason"] if fallback_recipe is not None

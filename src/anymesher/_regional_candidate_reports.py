@@ -89,12 +89,10 @@ _CYLINDER_CHART = {**_report_fields("chart protected_seeds periodic_topology own
 
 
 def _score(value, path):
-    # (invalid, below limits, ..., worst quality): counts and numbers only.
-    for item in _list(value, path):
-        if isinstance(item, (list, tuple)):
-            _score(item, path)
-        else:
-            _finite(item, path)
+    # (invalid, refused shapes, worst aspect ratio, negated worst scaled Jacobian)
+    if len(_list(value, path)) != 4:
+        raise MeshError(f"{path} must be four numbers")
+    _count(value[0], path), _count(value[1], path), _finite(value[2], path), _finite(value[3], path)
 
 
 NEIGHBOUR_REPAIR = _by_face(_with_optional({
@@ -169,7 +167,7 @@ def _junction_repair(value, ids, path):
         "moved_node_ids": [_as_int], "relaxation": _finite, "initial_quality": _THREE, "final_quality": _THREE})
     pairs = []
     for pair in record["junction_node_pairs"]:
-        if len(pair) != 2:
+        if len(set(pair)) != 2 or len(pair) != 2:
             raise MeshError(f"{path}.junction_node_pairs item must be a node pair")
         pairs.append(sorted(ids.node(node, f"{path}.junction_node_pairs node") for node in pair))
     record["junction_node_pairs"] = sorted(pairs)
@@ -198,8 +196,11 @@ def _x_planar_growth_fan_repair(value, ids):
     _committed(record, path)
     if record["kind"] != "planar_growth_fan":
         raise MeshError(f"{path} is not a planar growth fan")
-    record["new_node_ids"] = [ids.node(node, f"{path}.new_node_ids item") for node in record["new_node_ids"]]
-    made = {}
+    centres = record["new_node_ids"]
+    record["new_node_ids"] = [ids.node(node, f"{path}.new_node_ids item") for node in centres]
+    # Qualified-S3 repair runs after the fan and may flip one of its edges; the centre stays in the fan.
+    common = set.union if "qualified_s3" in (getattr(ids.mesh, "structural_preparation", None) or {}) else set.intersection
+    made, found = {}, []
     for quad, triangles in _mapping(replaced, f"{path}.replaced_quads").items():
         # The first triangle carries on the number of the quad it replaced.
         number = ids.element(_regional._idkey(quad), f"{path}.replaced_quads key", True)
@@ -210,8 +211,9 @@ def _x_planar_growth_fan_repair(value, ids):
         if len(cells) != 4 or len(set(cells)) != 4 or cells[0] != number:
             raise MeshError(f"{path}.replaced_quads[{quad}] is not a quad split into four triangles")
         made[str(number) if isinstance(quad, str) else number] = cells
-    if len(set(record["new_node_ids"])) != len(record["new_node_ids"]) or len(record["new_node_ids"]) != len(made):
-        raise MeshError(f"{path}.new_node_ids is not one centre node per replaced quad")
+        found.append(common(*(set(ids.mesh.tris[item]) for item in triangles)) & set(centres))
+    if len(set(centres)) != len(centres) or len(centres) != len(made) or any(not inside for inside in found):
+        raise MeshError(f"{path}.new_node_ids is not the centre node of each replaced quad")
     record["replaced_quads"] = made
     record["final_quality"] = _quality(quality, ids, f"{path}.final_quality")
     return record
@@ -311,7 +313,7 @@ def _x_element_policy(value, ids):
         "corner_quality": {"quads": _nullable(lambda v, p: _validate_report(v, p, _CORNERS)),
                            "triangles": _nullable(lambda v, p: _validate_report(v, p, _CORNERS))}})})
     out = deepcopy(dict(value))
-    owned = {int(face): set(elements) for face, elements in ids.elements_of_face.items()}
+    owned = {int(face): set(elements) for face, elements in ids.mesh.elements_of_face.items()}
     for face, row in out["faces"].items():
         for family, corners in row["corner_quality"].items():
             for name in ("max_aspect_element", "min_angle_element") if corners else ():

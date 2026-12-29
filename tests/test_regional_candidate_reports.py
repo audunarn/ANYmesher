@@ -4,13 +4,15 @@ A project gives every later mesh new, permanent numbers, and a local update may 
 mesh whose records can all be renumbered. No record is dropped: what names the published mesh is
 translated, what a refused candidate said about its own elements is kept as written.
 """
+import json
 from copy import deepcopy
 
+import numpy as np
 import pytest
 
 from anygeometry import GeometryModel, Plane
 from anymesher import (FeatureDistanceMetricControl, IsotropicMetricControl, MetricFieldSpec, NativeMeshingOptions,
-                       QuadMeshingOptions, generate_hybrid_mesh)
+                       QuadMeshingOptions, generate_hybrid_mesh, mesh_from_dict, mesh_to_dict)
 from anymesher.errors import MeshError
 from anymesher.recovery import MeshAutomationOptions, generate_automatic_mesh_result
 from anymesher.regional_update import (MESH_ID_BEARING_METADATA, SPLICE_RECOMPUTE_METADATA, _shared_stations,
@@ -19,6 +21,7 @@ from anymesher.regional_update import (MESH_ID_BEARING_METADATA, SPLICE_RECOMPUT
 from _renumbering import check_renumbering
 from test_cylindrical_atlas_binding import _sector_model
 from test_planar_imprint import _ring
+from test_structural_preparation_hybrid import _crossing_faces
 from test_regional_update import EM, NM, _production_diagnostics, _tri_mesh
 
 # Quad 1, beam 2, coupling 3; triangles 4 to 7 stand where one quad was, and 8 is on another face.
@@ -105,7 +108,7 @@ def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
     inspected = {**record, "status": "inspection_only", "solver_admission": "BLOCKED", "attempts": [
         {**rejected, "problem_element_ids": [4]},
         {"method": "structured", "status": "inspection_only", "reason": "angles", "quality_warnings": [],
-         "problem_element_ids": [1, 4]}]}
+         "problem_element_ids": [1, 4], "numbering": "published"}]}
     made = renumbered({"automation": inspected})["automation"]["attempts"]
     assert [attempt["problem_element_ids"] for attempt in made] == [[4], [11, 14]]
     first, _, chosen = record["attempts"]
@@ -265,6 +268,8 @@ MALFORMED = {
     "stale fan triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 77]}),
     "fan without its centre": _change(("planar_growth_fan_repair", "new_node_ids"), []),
     "endless face key": _change(("element_policy", "faces"), {"9" * 5000: {}}),
+    "fan with some other node as its centre": _change(("planar_growth_fan_repair", "new_node_ids"), [1]),
+    "junction of a node with itself": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 1]]),
     "fan without triangles": _change(("planar_growth_fan_repair", "replaced_quads"), {4: []}),
     "fan that lost the number of its quad": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [5, 4, 6, 7]}),
     "fan with a triangle twice": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 6]}),
@@ -386,7 +391,9 @@ def test_misplaced_stations_and_misshapen_tensors_of_a_frontal_mesh_are_refused(
     mesh = generate_hybrid_mesh(geometry, target_size=.4, strategy="native", recombine=False, native_backend="python",
                                 native_options=options)
     reports = mesh.hybrid_diagnostics["triangulation_backend_by_face"]
-    _refuses_misplaced_stations(mesh, list(_shared_stations(reports)))
+    rows = list(_shared_stations(reports))
+    _refuses_misplaced_stations(mesh, rows)
+    rows[0]["station"] = tuple(map(np.int64, rows[0]["station"]))
     report = next(row for row in reports.values() if "metric_tensor" in row)
     for wrong in ([], [[1.]], [[1., 0.], [0.]], [[1., 0.], [0., float("nan")]]):
         kept, report["metric_tensor"] = report["metric_tensor"], wrong
@@ -433,6 +440,37 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
             remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in (*mesh.quads, *mesh.tris)})
         row.update(kept)
     _refuses_misplaced_stations(mesh, stations(mesh))
+
+
+@pytest.mark.parametrize("near", [(.3, .12, 0.), (5.83, .5, 0.)], ids=["joint", "source edge"])
+@pytest.mark.parametrize("merged", [False, True])
+def test_stations_of_prepared_geometry_name_its_own_edges(near, merged):
+    """The joint of two crossing plates is an edge of the prepared copy only; other edges are found by the map."""
+    geometry, *_ = _crossing_faces()
+    p = geometry.add_points(((5, 0, 0), (6, 0, 0), (6, 1, 0), (5, 1, 0), (7, 0, 0), (7, 1, 0)))
+    line = geometry.add_line
+    seam = line(p[1], p[2])
+    geometry.add_face([line(p[0], p[1]), seam, line(p[2], p[3]), line(p[3], p[0])],
+                      surface=Plane((5, 0, 0), (1, 0, 0), (0, 1, 0)))
+    geometry.add_face([line(p[1], p[4]), line(p[4], p[5]), line(p[5], p[2]), seam],
+                      surface=Plane((6, 0, 0), (1, 0, 0), (0, 1, 0)))
+    quad = geometry.add_plate(geometry.add_points(((3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0))))
+    field = MetricFieldSpec(IsotropicMetricControl(.4), feature_controls=(
+        FeatureDistanceMetricControl((near,), .05, .35, 1.5, "near"),))
+    mesh = generate_hybrid_mesh(
+        geometry, target_size=.4, strategy="native", recombine=False, native_backend="python",
+        structural_preparation=True, native_options=NativeMeshingOptions(
+            point_placement="frontal_delaunay", metric_mode="isotropic_spatial", metric_field=field,
+            max_insertions=128, max_topology_operations=20000),
+        **({"quad_options": QuadMeshingOptions(), "quad_face_ids": [quad]} if merged else {}))
+    rows = list(_shared_stations(mesh.hybrid_diagnostics))
+    source = {piece: int(edge) for edge, pieces in mesh.structural_preparation["source_to_working_edges"].items()
+              for piece in pieces}
+    assert (None if near[0] < 1 else seam) in {source.get(row["edge_id"]) for row in rows}
+    check_renumbering(mesh)
+    check_renumbering(mesh_from_dict(json.loads(json.dumps(mesh_to_dict(mesh)))))
+    if near[0] > 1:
+        _refuses_misplaced_stations(mesh, rows)
 
 
 def _refuses_misplaced_stations(mesh, rows):
@@ -494,6 +532,21 @@ def test_an_inspection_record_measures_the_mesh_that_is_published():
     assert refused and not set(refused) & set(made.mesh.elements_of_face[skinny])
     assert made.attempts[-1]["problem_element_ids"] == sorted(made.mesh.elements_of_face[skinny])
     check_renumbering(made.mesh)
+    saved = json.loads(json.dumps(mesh_to_dict(made.mesh)))
+    check_renumbering(mesh_from_dict(saved))
+    # Saved before the list was marked: kept if the mesh shows every problem in it, else its numbers may be stale.
+    numbers = {n: n for n in made.mesh.nodes}, {e: e for e in (*made.mesh.quads, *made.mesh.tris)}
+    old = mesh_from_dict(saved)
+    attempt = old.hybrid_diagnostics["automation"]["attempts"][-1]
+    del attempt["numbering"]
+    check_renumbering(old)
+    for wrong in ({"problem_element_ids": sorted({*attempt["problem_element_ids"], *refused})},
+                  {"numbering": "native"}):
+        kept = dict(attempt)
+        attempt.update(wrong)
+        with pytest.raises(MeshError):
+            remap_mesh_ids(old, *map(dict, numbers))
+        attempt.clear(), attempt.update(kept)
 
 
 def test_every_record_that_names_the_mesh_is_recomputed_after_a_splice():

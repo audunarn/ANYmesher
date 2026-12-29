@@ -293,7 +293,7 @@ class _Ids:
                  *, quads=()) -> None:
         self.nodes, self.elements, self.tris, self.nm, self.em = nodes, elements, tris, nm, em
         self.shells = self.tris.union(quads)
-        self.elements_of_face: Mapping = {}
+        self.mesh: Any = None  # set while its hybrid diagnostics are read
 
     def node(self, value: Any, what: str) -> int:
         made = _as_int(value, what)
@@ -845,6 +845,23 @@ _ATTEMPT_SHAPES = {
 }
 
 
+def _check_unmarked_problems(problems, refused, ids, where):
+    """Lists from before they were marked could copy numbers of a mesh that was thrown away.
+
+    A number that a refused attempt lists too is kept only if the published mesh
+    itself shows the problem.
+    """
+    from .quality import verify_mesh_quality
+    from .recovery import _refused_triangles
+    from .s3_quality import S3QualityError
+
+    doubtful = {_as_int(item, f"{where}.problem_element_ids item") for item in _list(problems, where)} & refused
+    if doubtful and not doubtful <= {*verify_mesh_quality(ids.mesh).poor_element_ids,
+                                     *_refused_triangles(ids.mesh, S3QualityError("unmarked"))}:
+        raise MeshError(f"{where}.problem_element_ids repeats a refused attempt's elements that are no problem "
+                        "in this mesh; metadata is stale")
+
+
 _PUBLISHED_ATTEMPT = {"ready": "selected", "inspection_only": "inspection_only"}
 
 
@@ -881,6 +898,13 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
             shape = shape | {"speculative"}  # Quad-first tried first, its refusal kept for later
         if shape is not None and "repair" in attempt:
             shape = _ATTEMPT_SHAPES["selected"] | {"repair"} if attempt["repair"] == "growth_points" else None
+        if "numbering" in attempt and attempt["status"] == "inspection_only":
+            if attempt["numbering"] != "published":
+                raise MeshError(f"{here}.numbering is not that of the published mesh")
+            shape = shape | {"numbering"}
+        elif attempt["status"] == "inspection_only":
+            _check_unmarked_problems(attempt.get("problem_element_ids"), {
+                number for made in attempts for number in made.get("problem_element_ids", ())}, ids, here)
         if shape is None or set(attempt) != shape or ("repair" in attempt and attempt["status"] != "selected"):
             raise MeshError(f"{here} is not a documented attempt record")
         made = {}
@@ -1402,17 +1426,21 @@ def _shared_stations(report):
 def _check_stations(rows, mesh, seen, where, *, merged):
     """A shared station is a node inside its edge, the same node in every copy.
 
+    Prepared geometry has edges of its own: a piece of a source edge is found
+    through the recorded map, and a new joint line has no published chain.
     The order along the edge proves nothing: the planar frontal route mirrors a
     station within its segment where a face runs along the edge backwards.
     Merges used to leave the numbers from before the merge, which can be other
     nodes of the mesh or even of the edge; merged rows now say that they are not.
     """
 
+    lineage = (getattr(mesh, "structural_preparation", None) or {}).get("source_to_working_edges")
+    source = None if not lineage else {piece: _idkey(edge) for edge, pieces in lineage.items() for piece in pieces}
     for row in rows:
-        chain = mesh.nodes_of_edge.get(row["edge_id"], ())[1:-1]
-        station = Fraction(*row["station"])
-        if (row.get("numbering") != ("merged" if merged else None)
-                or not 0 < station < 1 or row["node_id"] not in chain):
+        edge = row["edge_id"] if source is None else source.get(row["edge_id"])
+        station = Fraction(*map(int, row["station"]))
+        if (row.get("numbering") != ("merged" if merged else None) or not 0 < station < 1
+                or edge is not None and row["node_id"] not in mesh.nodes_of_edge.get(edge, ())[1:-1]):
             raise MeshError(f"{where} has a shared station that is not on its edge; metadata is stale")
         if seen.setdefault((row["edge_id"], station), row["node_id"]) != row["node_id"]:
             raise MeshError(f"{where} has a shared station on two nodes; metadata is stale")
@@ -1488,7 +1516,7 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
                 )
     from ._regional_candidate_reports import MESH_RECORDS
     translated = {**_HYBRID_ID_SCHEMA, **MESH_RECORDS}
-    ids.elements_of_face = mesh.elements_of_face
+    ids.mesh = mesh
     for key in record:
         if not isinstance(key, str) or (key not in _HYBRID_SCHEMA and key not in translated
                                         and key not in quad_report and key not in merge_report):
