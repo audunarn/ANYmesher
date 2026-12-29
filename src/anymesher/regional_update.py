@@ -540,7 +540,7 @@ _FIRST_RECOMBINED_FACE_REPORT = {
 def _native_face_schema(record, path):
     if "physical_triangle_retention" in _mapping(record["recombination"], f"{path}.recombination"):
         return _RECOMBINED_FACE_REPORT
-    if "published_alignment" in record["quality_optimization"] and record["quality_optimization"]["published_alignment"]:
+    if record["quality_optimization"].get("published_alignment") is not None:
         return _FIRST_RECOMBINED_FACE_REPORT
     return _NATIVE_FACE_REPORT
 
@@ -773,14 +773,20 @@ def _quality_walk(node: Any, ids: _Ids, path: str, key: str = "", policy: bool =
 def _x_selected_quality(value: Any, ids: _Ids, where: str) -> Any:
     """The published mesh's quality; beside it, that of the layout it replaced, in the layout's own numbers."""
 
-    if not isinstance(value, Mapping) or "rejected_candidate" not in value:
+    selection = {"selected_mesh", "rejected_candidate", "accepted_fallback", "pre_s3_fallback"}
+    if not isinstance(value, Mapping) or not selection.intersection(value):
         return _quality_walk(value, ids, where)
     from ._regional_candidate_reports import _quality, kept_quality
 
-    read = {"rejected_candidate": lambda item, path: kept_quality(item, path),
-            **{name: lambda item, path: _quality(item, ids, path) for name in ("accepted_fallback", "pre_s3_fallback")}}
-    out = _quality_walk({k: v for k, v in value.items() if k not in read}, ids, where)
-    return {key: read[key](item, f"{where}.{key}") if key in read else out[key] for key, item in value.items()}
+    fields = {"accepted": _boolean, "selected_mesh": _string, "rejected_candidate": _mapping, "accepted_fallback": _mapping}
+    if "pre_s3_fallback" in value:
+        fields["pre_s3_fallback"] = _mapping
+    _validate_report(value, where, fields)
+    out = dict(value)
+    for name in fields.keys() & {"accepted_fallback", "pre_s3_fallback"}:
+        out[name] = _quality(value[name], ids, f"{where}.{name}")
+    out["rejected_candidate"] = kept_quality(value["rejected_candidate"], f"{where}.rejected_candidate")
+    return out
 
 
 def _x_structured_quality(value: Any, ids: _Ids) -> Any:

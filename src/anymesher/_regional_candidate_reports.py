@@ -300,8 +300,8 @@ def _x_strict_quality(value, ids):
     _validate_report(value, path, {
         "num_shell_elements": _count, "poor_element_ids": [_as_int], "warnings": [_string],
         **_report_fields("max_aspect_ratio mean_aspect_ratio max_warp min_scaled_jacobian min_angle max_angle", _finite)})
-    return {**deepcopy(dict(value)), "poor_element_ids": [
-        ids.shell(item, f"{path}.poor_element_ids item") for item in value["poor_element_ids"]]}
+    return {**deepcopy(dict(value)), "poor_element_ids": sorted(
+        ids.shell(item, f"{path}.poor_element_ids item") for item in value["poor_element_ids"])}
 
 
 _CORNERS = {**_report_fields("aspect_limit max_aspect_ratio min_angle", _finite), "above_aspect_limit": _count,

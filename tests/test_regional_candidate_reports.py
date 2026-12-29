@@ -93,6 +93,21 @@ def test_the_quality_of_a_refused_layout_keeps_its_own_numbers():
         renumbered({"structured_quality": selected})
 
 
+def test_the_selection_of_a_fallback_is_exactly_the_documented_record():
+    selected = {"accepted": True, "selected_mesh": "native_fallback", "rejected_candidate": REFUSED,
+                "accepted_fallback": quality(accepted=True)}
+    renumbered({"structured_quality": selected})
+    renumbered({"structured_quality": {**selected, "pre_s3_fallback": quality(accepted=True)}})
+    for name in selected:
+        with pytest.raises(MeshError):
+            renumbered({"structured_quality": {key: item for key, item in selected.items() if key != name}})
+    unknown = {**quality(accepted=True), "unknown_scalar": 2.5}
+    for wrong in ({"unknown_scalar": 2.5}, {"accepted_fallback": unknown}, {"pre_s3_fallback": unknown},
+                  {"selected_mesh": 1}):
+        with pytest.raises(MeshError):
+            renumbered({"structured_quality": {**selected, **wrong}})
+
+
 def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
     rejected = {"method": "structured", "status": "rejected", "error_type": "S3QualityError", "reason": "angles",
                 "problem_element_ids": [4, 77]}
@@ -182,7 +197,7 @@ POLICY = {"fallback_faces": [30], "faces": {30: {
     "corner_quality": {"quads": {**CORNERS, "max_aspect_element": 1, "min_angle_element": 1},
                        "triangles": CORNERS}}}}
 STRICT = {"num_shell_elements": 2, "max_aspect_ratio": 1.4, "mean_aspect_ratio": 1.2, "max_warp": 0.0,
-          "min_scaled_jacobian": 0.9, "min_angle": 45.0, "max_angle": 90.0, "poor_element_ids": [4], "warnings": []}
+          "min_scaled_jacobian": 0.9, "min_angle": 45.0, "max_angle": 90.0, "poor_element_ids": [4, 5], "warnings": []}
 NEIGHBOUR = {"1": {
     "selected": True, "flips": 1, "attempted_flips": 1, "queue_visits": 9, "initial_score": (0, 3, 2.0, -0.4),
     "final_score": (0, 0, 1.5, -0.6), "coordinates_changed": False, "moved_nodes": 0, "smoothing_iterations": 0,
@@ -208,7 +223,7 @@ def test_element_statistics_name_the_mesh_and_geometry_records_do_not():
     made = renumbered({"element_policy": POLICY, "strict_shell_quality": STRICT, **KEPT})
     assert made["element_policy"]["faces"][30]["corner_quality"]["triangles"] == {
         **CORNERS, "max_aspect_element": 14, "min_angle_element": 14}
-    assert made["strict_shell_quality"] == {**STRICT, "poor_element_ids": [14]}
+    assert made["strict_shell_quality"] == {**STRICT, "poor_element_ids": [14, 15]}
     assert {name: made[name] for name in KEPT} == KEPT
 
 
@@ -376,6 +391,11 @@ def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
             with pytest.raises(MeshError):
                 remap_mesh_ids(mesh, nodes, elements)
         owner["native_v2"]["shared_nodes"] = [station]
+    settings = report["quality_optimization"]
+    settings["published_alignment"] = np.array([1, 2])
+    with pytest.raises(MeshError):
+        remap_mesh_ids(mesh, nodes, elements)
+    settings["published_alignment"] = None
     report["phase_seconds"] = {"shared_nodes": .1, "native_v2": .2}  # names of phases, not of records
     remap_mesh_ids(mesh, nodes, elements)
 
