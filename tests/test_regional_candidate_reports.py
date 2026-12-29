@@ -441,6 +441,7 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
             assert checked.nodes[row["node_id"]] == pytest.approx(ends[0] + along * (ends[1] - ends[0]))
     assert any("shared_nodes" in path for path in check_renumbering(mesh))
     # Meshes merged before still carry the old numbers; they can be other nodes of the mesh or the edge.
+    elements = [*mesh.quads, *mesh.tris, *mesh.beams]
     row = stations(mesh)[0]
     for wrong in ({"node_id": min(set(mesh.nodes) - set(mesh.nodes_of_edge[seam]))},
                   {"node_id": mesh.nodes_of_edge[seam][0]},
@@ -450,8 +451,8 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
         row.update(wrong)
         if row["numbering"] is None:
             del row["numbering"]
-        with pytest.raises(MeshError):
-            remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in (*mesh.quads, *mesh.tris)})
+        with pytest.raises(MeshError, match="station"):
+            remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in elements})
         row.update(kept)
     _refuses_misplaced_stations(mesh, stations(mesh))
 
@@ -549,7 +550,8 @@ def test_an_inspection_record_measures_the_mesh_that_is_published():
     saved = json.loads(json.dumps(mesh_to_dict(made.mesh)))
     check_renumbering(mesh_from_dict(saved))
     # Saved before the list was marked: kept if the mesh shows every problem in it, else its numbers may be stale.
-    numbers = {n: n for n in made.mesh.nodes}, {e: e for e in (*made.mesh.quads, *made.mesh.tris)}
+    numbers = {n: n for n in made.mesh.nodes}, {
+        e: e for e in (*made.mesh.quads, *made.mesh.tris, *made.mesh.beams, *made.mesh.couplings)}
     old = mesh_from_dict(saved)
     attempt = old.hybrid_diagnostics["automation"]["attempts"][-1]
     del attempt["numbering"]
@@ -566,7 +568,7 @@ def test_an_inspection_record_measures_the_mesh_that_is_published():
                   {"numbering": "native"}):
         kept = dict(attempt)
         attempt.update(wrong)
-        with pytest.raises(MeshError):
+        with pytest.raises(MeshError, match="problem_element_ids repeats|numbering is not"):
             remap_mesh_ids(old, *map(dict, numbers))
         attempt.clear(), attempt.update(kept)
 
