@@ -324,6 +324,8 @@ def _x_element_policy(value, ids):
                 _regional._idkey(face), len(cells) - triangles, triangles):
             raise MeshError(f"{path}.faces[{face}] does not describe the shells of that face; metadata is stale")
         for family, corners in row["corner_quality"].items():
+            if (corners is None) is not (row[family] == 0):
+                raise MeshError(f"{path}.faces[{face}] has no statistics of its {family}, or of none")
             for name in ("max_aspect_element", "min_angle_element") if corners else ():
                 here = f"{path}.faces[{face}].{name}"
                 if ((corners[name] in ids.tris) is not (family == "triangles")

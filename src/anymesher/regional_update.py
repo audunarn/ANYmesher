@@ -257,11 +257,16 @@ def _mapping(value: Any, what: str) -> Mapping:
     return value
 
 
+def _is_decimal(key: str) -> bool:
+    # int() refuses text of more than 4300 digits.
+    return key.isascii() and key.isdigit() and len(key) <= 4300
+
+
 def _geometry_face_key(key: Any, what: str) -> None:
     """Keys are *geometry* face ids (never mesh ids): an int, or its decimal text."""
 
     if isinstance(key, str):
-        if not (key.isascii() and key.isdigit() and len(key) < 20):
+        if not _is_decimal(key):
             raise MeshError(f"{what} key {key[:40]!r} is not a geometry face id")
         return
     _as_int(key, f"{what} key")
@@ -429,6 +434,12 @@ def _v_metric_tensor(value, path):
             raise MeshError(f"{path} must be a 2-by-2 tensor")
 
 
+def _v_score(value, path):
+    if len(_list(value, path)) != 6:
+        raise MeshError(f"{path} must be six numbers")
+    _validate_report(value, path, [_finite])
+
+
 _LOCAL_LIMITS = _report_fields("maximum_angle maximum_aspect_ratio maximum_warpage "
                                "minimum_angle minimum_scaled_jacobian", _finite)
 _LOCAL_OPTIMIZATION = {
@@ -441,7 +452,7 @@ _LOCAL_OPTIMIZATION = {
     "moved_node_rows": [_count], "work_totals": _LOCAL_WORK,
     "initial_quality": _LOCAL_QUALITY, "final_quality": _LOCAL_QUALITY,
     "candidates": [{"strategy": _string, "generated_points": _count, "target_met": _boolean,
-                    "score": [_finite], "final_quality": _LOCAL_QUALITY, "work_statistics": _LOCAL_WORK}],
+                    "score": _v_score, "final_quality": _LOCAL_QUALITY, "work_statistics": _LOCAL_WORK}],
     "complex_geometry": {
         **_report_fields("boundary_segment_count candidate_budget candidate_count hole_count "
                          "hole_segment_count mandatory_segment_count", _count),
@@ -515,6 +526,23 @@ _RECOMBINED_FACE_REPORT = {
         "published_alignment": {"holes": _LOCAL_ALIGNMENT, "outer": _LOCAL_ALIGNMENT},
     },
 }
+
+
+# As written before triangles could be kept for their physical quality (saved meshes of October 2026).
+_FIRST_RECOMBINED_FACE_REPORT = {
+    **_RECOMBINED_FACE_REPORT, "recombination": _NATIVE_FACE_REPORT["recombination"],
+    "quality_optimization": {**_RECOMBINED_FACE_REPORT["quality_optimization"], "candidates": [{
+        name: check for name, check in _LOCAL_RECOMBINED_CANDIDATE.items() if name not in (
+            "mandatory_physical_quality", "physical_admissible", "physical_triangle_retention")}]},
+}
+
+
+def _native_face_schema(record, path):
+    if "physical_triangle_retention" in _mapping(record["recombination"], f"{path}.recombination"):
+        return _RECOMBINED_FACE_REPORT
+    if "published_alignment" in record["quality_optimization"] and record["quality_optimization"]["published_alignment"]:
+        return _FIRST_RECOMBINED_FACE_REPORT
+    return _NATIVE_FACE_REPORT
 
 
 def _validate_report(value, path, schema):
@@ -653,9 +681,8 @@ def _backend_record(record: Any, what: str, nested: bool, ids: _Ids) -> Dict[Any
     if keys.intersection(_NATIVE_FACE_REPORT):
         if not set(_NATIVE_FACE_REPORT) <= keys:
             raise MeshError(f"{what} has an incomplete native surface report")
-        recombination = _mapping(record["recombination"], f"{what}.recombination")
-        report = _RECOMBINED_FACE_REPORT if "physical_triangle_retention" in recombination else _NATIVE_FACE_REPORT
-        for name, schema in report.items():
+        _mapping(record["quality_optimization"], f"{what}.quality_optimization")
+        for name, schema in _native_face_schema(record, what).items():
             _validate_report(record[name], f"{what}.{name}", schema)
         allowed = allowed.union(_NATIVE_FACE_REPORT)
     if not _BACKEND_REQUIRED <= keys or keys - allowed:
@@ -748,11 +775,12 @@ def _x_selected_quality(value: Any, ids: _Ids, where: str) -> Any:
 
     if not isinstance(value, Mapping) or "rejected_candidate" not in value:
         return _quality_walk(value, ids, where)
-    from ._regional_candidate_reports import kept_quality
+    from ._regional_candidate_reports import _quality, kept_quality
 
-    out = _quality_walk({k: v for k, v in value.items() if k != "rejected_candidate"}, ids, where)
-    out["rejected_candidate"] = kept_quality(value["rejected_candidate"], f"{where}.rejected_candidate")
-    return {key: out[key] for key in value}
+    read = {"rejected_candidate": lambda item, path: kept_quality(item, path),
+            **{name: lambda item, path: _quality(item, ids, path) for name in ("accepted_fallback", "pre_s3_fallback")}}
+    out = _quality_walk({k: v for k, v in value.items() if k not in read}, ids, where)
+    return {key: read[key](item, f"{where}.{key}") if key in read else out[key] for key, item in value.items()}
 
 
 def _x_structured_quality(value: Any, ids: _Ids) -> Any:
@@ -899,6 +927,7 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
         if shape is not None and "repair" in attempt:
             shape = _ATTEMPT_SHAPES["selected"] | {"repair"} if attempt["repair"] == "growth_points" else None
         if "numbering" in attempt and attempt["status"] == "inspection_only":
+            _string(attempt["numbering"], f"{here}.numbering")
             if attempt["numbering"] != "published":
                 raise MeshError(f"{here}.numbering is not that of the published mesh")
             shape = shape | {"numbering"}
@@ -1324,8 +1353,7 @@ def _x_qualified_s3(value: Any, ids: _Ids, where: str) -> Any:
 def _idkey(key: Any) -> Any:
     """JSON object keys carry mesh ids as decimal text; accept that and plain ints."""
 
-    # No integer id has more digits than an int64, and int() refuses absurdly long text.
-    return int(key) if isinstance(key, str) and key.isascii() and key.isdigit() and len(key) < 20 else key
+    return int(key) if isinstance(key, str) and _is_decimal(key) else key
 
 
 def _checked_str(value: Any) -> str:
@@ -1391,7 +1419,7 @@ _MERGE_FACE_LISTS = ("quad_first_face_ids", "legacy_face_ids")
 
 
 def _is_face_text_key(key: Any) -> bool:
-    return isinstance(key, str) and key.isascii() and key.isdecimal() and len(key) < 20
+    return isinstance(key, str) and _is_decimal(key)
 
 
 def _geometry_face_list(value: Any, what: str) -> List[int]:

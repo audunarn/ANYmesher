@@ -179,7 +179,8 @@ CORNERS = {"aspect_limit": 5.0, "above_aspect_limit": 0, "max_aspect_ratio": 1.4
 POLICY = {"fallback_faces": [30], "faces": {30: {
     "source_face": 30, "requested": "triangle-only", "attempted": ["native-triangles"], "method": "native-triangles",
     "reason": None, "quads": 1, "triangles": 4, "quad_area_fraction": 0.5,
-    "corner_quality": {"quads": None, "triangles": CORNERS}}}}
+    "corner_quality": {"quads": {**CORNERS, "max_aspect_element": 1, "min_angle_element": 1},
+                       "triangles": CORNERS}}}}
 STRICT = {"num_shell_elements": 2, "max_aspect_ratio": 1.4, "mean_aspect_ratio": 1.2, "max_warp": 0.0,
           "min_scaled_jacobian": 0.9, "min_angle": 45.0, "max_angle": 90.0, "poor_element_ids": [4], "warnings": []}
 NEIGHBOUR = {"1": {
@@ -228,6 +229,9 @@ FACE = {
 def test_what_a_face_says_about_its_own_candidates_is_kept():
     faces = {30: {**FACE, "structured_action": "native", "working_face_ids": [1], "working_face_diagnostics": [FACE]}}
     assert renumbered({"triangulation_backend_by_face": faces})["triangulation_backend_by_face"] == faces
+    # A face number of the geometry is no permanent mesh number: it may exceed an int64.
+    for large in (10 ** 19, str(10 ** 19)):
+        assert renumbered({"triangulation_backend_by_face": {large: FACE}})["triangulation_backend_by_face"] == {large: FACE}
     faces[30]["working_face_diagnostics"] = (FACE,)
     assert renumbered({"triangulation_backend_by_face": faces})["triangulation_backend_by_face"] == faces
 
@@ -286,6 +290,7 @@ MALFORMED = {
         ("growth_limited_native_candidate", "accepted_quality", "growth_violation_pairs"), [[2, 4, 1.9]]),
     "worst corner on another face": _change(
         ("element_policy", "faces", 30, "corner_quality", "triangles", "min_angle_element"), 8),
+    "no statistics of the triangles": _change(("element_policy", "faces", 30, "corner_quality", "triangles"), None),
     "statistics of another face": _change(("element_policy", "faces", 30, "source_face"), 31),
     "statistics with another count": _change(("element_policy", "faces", 30, "triangles"), 5),
     "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4, 5, 6, 7], "04": []}),
@@ -422,6 +427,32 @@ def test_misplaced_stations_and_misshapen_tensors_of_a_frontal_mesh_are_refused(
             remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in mesh.tris})
         report["metric_tensor"] = kept
     check_renumbering(mesh)
+
+
+def test_a_recombined_plate_saved_before_triangles_could_be_kept_is_renumbered():
+    """Native recombined meshes of October 2026 lack three fields."""
+    geometry = GeometryModel()
+    p = geometry.add_points(((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0)))
+    face = geometry.add_plate(p)
+    mesh = generate_hybrid_mesh(geometry, target_size=.4, strategy="native", recombine=True, native_backend="python")
+    check_renumbering(mesh)
+    saved = json.loads(json.dumps(mesh_to_dict(mesh)))
+    check_renumbering(mesh_from_dict(saved))
+    report = saved["hybrid_diagnostics"]["triangulation_backend_by_face"][str(face)]
+    candidates = report["quality_optimization"]["candidates"]
+    assert candidates and report["quality_optimization"]["boundary_collars"]
+    kept, candidates[0]["score"] = candidates[0]["score"], []
+    with pytest.raises(MeshError, match="score"):
+        check_renumbering(mesh_from_dict(saved))
+    candidates[0]["score"] = kept
+    del report["recombination"]["physical_triangle_retention"]
+    for name in ("mandatory_physical_quality", "physical_admissible", "physical_triangle_retention"):
+        for candidate in candidates:
+            del candidate[name]
+        if name != "physical_triangle_retention":  # not a mixture of the two forms
+            with pytest.raises(MeshError):
+                check_renumbering(mesh_from_dict(saved))
+    check_renumbering(mesh_from_dict(saved))
 
 
 def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
@@ -572,10 +603,10 @@ def test_an_inspection_record_measures_the_mesh_that_is_published():
     assert onto in again.hybrid_diagnostics["automation"]["attempts"][-1]["problem_element_ids"]
     check_renumbering(again)
     for wrong in ({"problem_element_ids": sorted({*attempt["problem_element_ids"], *refused})},
-                  {"numbering": "native"}):
+                  {"numbering": "native"}, {"numbering": np.array(["published", "published"])}):
         kept = dict(attempt)
         attempt.update(wrong)
-        with pytest.raises(MeshError, match="problem_element_ids repeats|numbering is not"):
+        with pytest.raises(MeshError, match="problem_element_ids repeats|numbering"):
             remap_mesh_ids(old, *map(dict, numbers))
         attempt.clear(), attempt.update(kept)
 
