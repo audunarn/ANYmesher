@@ -914,7 +914,7 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
             elif name == "speculative":
                 made[name] = item
             elif name == "problem_element_ids":
-                made[name] = sorted(ids.element(x, f"{here}.problem_element_ids item") for x in _list(item, here))
+                made[name] = sorted(ids.shell(x, f"{here}.problem_element_ids item") for x in _list(item, here))
             elif name == "quality_warnings":
                 made[name] = [_checked_str(x) for x in _list(item, f"{here}.quality_warnings")]
             else:
@@ -1420,7 +1420,8 @@ def _quad_first_view(mesh: Any, quad_faces: Set[int]) -> Any:
 def _shared_stations(report):
     if isinstance(report, Mapping):
         for name, item in report.items():
-            yield from item["shared_nodes"] if name == "native_v2" else _shared_stations(item)
+            yield from (item["shared_nodes"] if name == "native_v2" and isinstance(item, Mapping)
+                        else _shared_stations(item))
     elif isinstance(report, (list, tuple)):
         for item in report:
             yield from _shared_stations(item)

@@ -111,6 +111,10 @@ def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
          "problem_element_ids": [1, 4], "numbering": "published"}]}
     made = renumbered({"automation": inspected})["automation"]["attempts"]
     assert [attempt["problem_element_ids"] for attempt in made] == [[4], [11, 14]]
+    beam = deepcopy(inspected)
+    beam["attempts"][-1]["problem_element_ids"] = [2]
+    with pytest.raises(MeshError, match="not a shell"):
+        renumbered({"automation": beam})
     first, _, chosen = record["attempts"]
     for wrong in ([{**first, "speculative": 1}, chosen], [{**chosen, "speculative": True}], [first],
                   [chosen, first], [chosen, chosen], [], [{"speculative": True}, chosen], [inspected["attempts"][-1]]):
@@ -174,7 +178,7 @@ CORNERS = {"aspect_limit": 5.0, "above_aspect_limit": 0, "max_aspect_ratio": 1.4
            "min_angle": 45.0, "min_angle_element": 4}
 POLICY = {"fallback_faces": [30], "faces": {30: {
     "source_face": 30, "requested": "triangle-only", "attempted": ["native-triangles"], "method": "native-triangles",
-    "reason": None, "quads": 0, "triangles": 1, "quad_area_fraction": 0.0,
+    "reason": None, "quads": 1, "triangles": 4, "quad_area_fraction": 0.5,
     "corner_quality": {"quads": None, "triangles": CORNERS}}}}
 STRICT = {"num_shell_elements": 2, "max_aspect_ratio": 1.4, "mean_aspect_ratio": 1.2, "max_warp": 0.0,
           "min_scaled_jacobian": 0.9, "min_angle": 45.0, "max_angle": 90.0, "poor_element_ids": [4], "warnings": []}
@@ -282,6 +286,8 @@ MALFORMED = {
         ("growth_limited_native_candidate", "accepted_quality", "growth_violation_pairs"), [[2, 4, 1.9]]),
     "worst corner on another face": _change(
         ("element_policy", "faces", 30, "corner_quality", "triangles", "min_angle_element"), 8),
+    "statistics of another face": _change(("element_policy", "faces", 30, "source_face"), 31),
+    "statistics with another count": _change(("element_policy", "faces", 30, "triangles"), 5),
     "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4, 5, 6, 7], "04": []}),
     "fan key with a leading zero": _change(("planar_growth_fan_repair", "replaced_quads"), {"04": [4, 5, 6, 7]}),
     "fan key as text and number": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4, 5, 6, 7], 4: [4, 5, 6, 7]}),
@@ -365,6 +371,7 @@ def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
             with pytest.raises(MeshError):
                 remap_mesh_ids(mesh, nodes, elements)
         owner["native_v2"]["shared_nodes"] = [station]
+    report["phase_seconds"] = {"shared_nodes": .1, "native_v2": .2}  # names of phases, not of records
     remap_mesh_ids(mesh, nodes, elements)
 
 

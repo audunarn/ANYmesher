@@ -318,11 +318,16 @@ def _x_element_policy(value, ids):
     out = deepcopy(dict(value))
     owned = {int(face): set(elements) for face, elements in ids.mesh.elements_of_face.items()}
     for face, row in out["faces"].items():
+        cells = owned.get(_regional._idkey(face), set())
+        triangles = len(cells & set(ids.tris))
+        if (row["source_face"], row["quads"], row["triangles"]) != (
+                _regional._idkey(face), len(cells) - triangles, triangles):
+            raise MeshError(f"{path}.faces[{face}] does not describe the shells of that face; metadata is stale")
         for family, corners in row["corner_quality"].items():
             for name in ("max_aspect_element", "min_angle_element") if corners else ():
                 here = f"{path}.faces[{face}].{name}"
                 if ((corners[name] in ids.tris) is not (family == "triangles")
-                        or corners[name] not in owned.get(_regional._idkey(face), ())):
+                        or corners[name] not in cells):
                     raise MeshError(f"{here} {corners[name]} is not one of the {family} of the face")
                 corners[name] = ids.shell(corners[name], here)
     return out
