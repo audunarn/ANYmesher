@@ -44,6 +44,8 @@ def _compare(old, new, path, nodes, elements, seen):
     if path == "hybrid_diagnostics.automation.attempts[]" and old["status"] == "rejected":
         assert old == new  # it speaks of its own mesh, not of the published one
         return
+    if path == "hybrid_diagnostics.automation.attempts[]" and old["status"] == "inspection_only":
+        old = {**old, "numbering": "published"}  # older records gain this when they are renumbered
     if isinstance(old, dict):
         keys = {key: key for key in old}
         if path.endswith("replaced_quads"):

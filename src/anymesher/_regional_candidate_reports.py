@@ -212,6 +212,9 @@ def _x_planar_growth_fan_repair(value, ids):
             raise MeshError(f"{path}.replaced_quads[{quad}] is not a quad split into four triangles")
         made[str(number) if isinstance(quad, str) else number] = cells
         found.append(common(*(set(ids.mesh.tris[item]) for item in triangles)) & set(centres))
+    children = [item for cells in made.values() for item in cells]
+    if len(set(children)) != len(children):
+        raise MeshError(f"{path}.replaced_quads names a triangle twice")
     if len(set(centres)) != len(centres) or len(centres) != len(made) or any(not inside for inside in found):
         raise MeshError(f"{path}.new_node_ids is not the centre node of each replaced quad")
     record["replaced_quads"] = made

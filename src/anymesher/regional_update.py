@@ -902,7 +902,7 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
             if attempt["numbering"] != "published":
                 raise MeshError(f"{here}.numbering is not that of the published mesh")
             shape = shape | {"numbering"}
-        elif attempt["status"] == "inspection_only":
+        elif attempt["status"] == "inspection_only" and ids.em is not None:
             _check_unmarked_problems(attempt.get("problem_element_ids"), {
                 number for made in attempts for number in made.get("problem_element_ids", ())}, ids, here)
         if shape is None or set(attempt) != shape or ("repair" in attempt and attempt["status"] != "selected"):
@@ -920,6 +920,9 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
             else:
                 _string(item, f"{here}.{name}")
                 made[name] = item
+        if attempt["status"] == "inspection_only" and ids.em is not None:
+            # From here on the refused attempts' numbers can coincide with the new ones.
+            made["numbering"] = "published"
         attempts.append(made)
     warnings = [_checked_str(x) for x in _list(record["quality_warnings"], f"{where}.quality_warnings")]
     out = copy.deepcopy(dict(record))
@@ -1417,14 +1420,14 @@ def _quad_first_view(mesh: Any, quad_faces: Set[int]) -> Any:
 def _shared_stations(report):
     if isinstance(report, Mapping):
         for name, item in report.items():
-            yield from item if name == "shared_nodes" else _shared_stations(item)
+            yield from item["shared_nodes"] if name == "native_v2" else _shared_stations(item)
     elif isinstance(report, (list, tuple)):
         for item in report:
             yield from _shared_stations(item)
 
 
-def _check_stations(rows, mesh, seen, where, *, merged):
-    """A shared station is a node inside its edge, the same node in every copy.
+def _check_stations(report, face, mesh, seen, where, *, merged):
+    """A shared station is a node of its face inside its edge, the same node in every copy.
 
     Prepared geometry has edges of its own: a piece of a source edge is found
     through the recorded map, and a new joint line has no published chain.
@@ -1434,12 +1437,18 @@ def _check_stations(rows, mesh, seen, where, *, merged):
     nodes of the mesh or even of the edge; merged rows now say that they are not.
     """
 
+    rows = list(_shared_stations(report))
+    if not rows:
+        return
+    shells = {**mesh.quads, **mesh.tris}
+    inside = {node for element in mesh.elements_of_face.get(_idkey(face), ()) for node in shells.get(element, ())}
     lineage = (getattr(mesh, "structural_preparation", None) or {}).get("source_to_working_edges")
     source = None if not lineage else {piece: _idkey(edge) for edge, pieces in lineage.items() for piece in pieces}
     for row in rows:
         edge = row["edge_id"] if source is None else source.get(row["edge_id"])
         station = Fraction(*map(int, row["station"]))
         if (row.get("numbering") != ("merged" if merged else None) or not 0 < station < 1
+                or row["node_id"] not in inside
                 or edge is not None and row["node_id"] not in mesh.nodes_of_edge.get(edge, ())[1:-1]):
             raise MeshError(f"{where} has a shared station that is not on its edge; metadata is stale")
         if seen.setdefault((row["edge_id"], station), row["node_id"]) != row["node_id"]:
@@ -1469,7 +1478,7 @@ def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[A
     for key in numeric:
         here = f"{label} hybrid_diagnostics[{key}]"
         out[key] = _backend_record(record[key], here, False, ids)
-        _check_stations(_shared_stations(record[key]), mesh, stations, here, merged=True)
+        _check_stations(record[key], key, mesh, stations, here, merged=True)
     nested = _mapping(record["quad_first"], f"{label} hybrid_diagnostics.quad_first")
     view = _quad_first_view(mesh, set(quad_faces))
     # The nested report describes the quad shell only: its node and cell IDs must
@@ -1538,7 +1547,9 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
                 hybrid_out[key] = copy.deepcopy(record[key])
         except MeshError as error:
             raise MeshError(f"{label}: {error}") from None
-    _check_stations(_shared_stations(record.get("triangulation_backend_by_face")), mesh, {}, label, merged=False)
+    stations: Dict[Any, int] = {}
+    for face, report in (record.get("triangulation_backend_by_face") or {}).items():
+        _check_stations(report, face, mesh, stations, label, merged=False)
     return hybrid_out
 
 

@@ -270,6 +270,8 @@ MALFORMED = {
     "endless face key": _change(("element_policy", "faces"), {"9" * 5000: {}}),
     "fan with some other node as its centre": _change(("planar_growth_fan_repair", "new_node_ids"), [1]),
     "junction of a node with itself": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 1]]),
+    "two fans with one triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {
+        4: [4, 5, 6, 7], 8: [8, 5, 6, 7]}),
     "fan without triangles": _change(("planar_growth_fan_repair", "replaced_quads"), {4: []}),
     "fan that lost the number of its quad": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [5, 4, 6, 7]}),
     "fan with a triangle twice": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 6]}),
@@ -393,6 +395,18 @@ def test_misplaced_stations_and_misshapen_tensors_of_a_frontal_mesh_are_refused(
     reports = mesh.hybrid_diagnostics["triangulation_backend_by_face"]
     rows = list(_shared_stations(reports))
     _refuses_misplaced_stations(mesh, rows)
+    # An edge of the other face, with a node that does lie on it.
+    face, report = next((face, report) for face, report in reports.items() if list(_shared_stations(report)))
+    corners = {**mesh.quads, **mesh.tris}
+    own = {node for element in mesh.elements_of_face[int(face)] for node in corners[element]}
+    edge, node = next((edge, int(node)) for edge, chain in mesh.nodes_of_edge.items() for node in chain[1:-1]
+                      if node not in own)
+    row = next(_shared_stations(report))
+    kept = dict(row)
+    row.update(edge_id=edge, node_id=node)
+    with pytest.raises(MeshError, match="shared station"):
+        remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in mesh.tris})
+    row.update(kept)
     rows[0]["station"] = tuple(map(np.int64, rows[0]["station"]))
     report = next(row for row in reports.values() if "metric_tensor" in row)
     for wrong in ([], [[1.]], [[1., 0.], [0.]], [[1., 0.], [0., float("nan")]]):
@@ -540,6 +554,14 @@ def test_an_inspection_record_measures_the_mesh_that_is_published():
     attempt = old.hybrid_diagnostics["automation"]["attempts"][-1]
     del attempt["numbering"]
     check_renumbering(old)
+    # Once renumbered it is marked: its numbers may now coincide with those that a refused attempt keeps.
+    first, *others = attempt["problem_element_ids"]
+    onto = next(number for number in refused if number not in attempt["problem_element_ids"])
+    elements = {e: e + 1000 for e in numbers[1]}
+    elements[first] = onto
+    again = remap_mesh_ids(old, dict(numbers[0]), elements)
+    assert onto in again.hybrid_diagnostics["automation"]["attempts"][-1]["problem_element_ids"]
+    check_renumbering(again)
     for wrong in ({"problem_element_ids": sorted({*attempt["problem_element_ids"], *refused})},
                   {"numbering": "native"}):
         kept = dict(attempt)
