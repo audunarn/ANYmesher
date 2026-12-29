@@ -31,6 +31,13 @@ class _OwnNumbers:
 OWN_NUMBERS = _OwnNumbers()
 
 
+class _ShellNumbers:
+    """The published mesh, for records that measure its shells only."""
+
+    def __init__(self, ids):
+        self.element = ids.shell
+
+
 _LIMITS = _report_fields("minimum_scaled_jacobian maximum_aspect_ratio minimum_angle maximum_angle maximum_warpage", _finite)
 _QUALITY = {
     "accepted": _boolean, "policy": _LIMITS, **_LIMITS,
@@ -56,7 +63,7 @@ def kept_quality(value, path):
 def _quality(value, ids, path):
     """The same record about the published mesh: translated."""
     _validate_report(value, path, _QUALITY)
-    return _quality_walk(value, ids, path)
+    return _quality_walk(value, _ShellNumbers(ids), path)
 
 
 def _by_face(check):
@@ -198,9 +205,11 @@ def _x_planar_growth_fan_repair(value, ids):
         number = ids.element(_regional._idkey(quad), f"{path}.replaced_quads key", True)
         if isinstance(quad, str) and quad != str(int(quad)) or str(number) in map(str, made):
             raise MeshError(f"{path}.replaced_quads key {quad!r} is not one element")
-        made[str(number) if isinstance(quad, str) else number] = [
-            ids.element(item, f"{path}.replaced_quads item", True)
-            for item in _list(triangles, f"{path}.replaced_quads[{quad}]")]
+        cells = [ids.element(item, f"{path}.replaced_quads item", True)
+                 for item in _list(triangles, f"{path}.replaced_quads[{quad}]")]
+        if len(cells) != 4 or len(set(cells)) != 4 or cells[0] != number:
+            raise MeshError(f"{path}.replaced_quads[{quad}] is not a quad split into four triangles")
+        made[str(number) if isinstance(quad, str) else number] = cells
     record["replaced_quads"] = made
     record["final_quality"] = _quality(quality, ids, f"{path}.final_quality")
     return record
@@ -300,12 +309,14 @@ def _x_element_policy(value, ids):
         "corner_quality": {"quads": _nullable(lambda v, p: _validate_report(v, p, _CORNERS)),
                            "triangles": _nullable(lambda v, p: _validate_report(v, p, _CORNERS))}})})
     out = deepcopy(dict(value))
+    owned = {int(face): set(elements) for face, elements in ids.elements_of_face.items()}
     for face, row in out["faces"].items():
         for family, corners in row["corner_quality"].items():
             for name in ("max_aspect_element", "min_angle_element") if corners else ():
                 here = f"{path}.faces[{face}].{name}"
-                if (corners[name] in ids.tris) is not (family == "triangles"):
-                    raise MeshError(f"{here} {corners[name]} is not one of the {family}")
+                if ((corners[name] in ids.tris) is not (family == "triangles")
+                        or corners[name] not in owned.get(int(face), ())):
+                    raise MeshError(f"{here} {corners[name]} is not one of the {family} of the face")
                 corners[name] = ids.shell(corners[name], here)
     return out
 

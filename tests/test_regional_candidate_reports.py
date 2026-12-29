@@ -21,7 +21,15 @@ from _renumbering import check_renumbering
 from test_cylindrical_atlas_binding import _sector_model
 from test_regional_update import EM, NM, _production_diagnostics, _tri_mesh
 
-TRI_NM, TRI_EM = {**NM, 7: 107}, {**EM, 4: 14}  # quad 1, beam 2, coupling 3, triangle 4
+# Quad 1, beam 2, coupling 3; triangles 4 to 7 stand where one quad was, and 8 is on another face.
+TRI_NM, TRI_EM = {**NM, 7: 107}, {**EM, 4: 14, 5: 15, 6: 16, 7: 17, 8: 18}
+
+
+def _mesh():
+    mesh = _tri_mesh()
+    mesh.tris = {4: (1, 2, 7), 5: (2, 3, 7), 6: (3, 4, 7), 7: (4, 1, 7), 8: (2, 1, 7)}
+    mesh.elements_of_face = {30: [1, 4, 5, 6, 7], 31: [8]}
+    return mesh
 
 
 def quality(pairs=(), poor=(), accepted=False):
@@ -49,7 +57,7 @@ STRATEGIES = {"30": "outer_boundary_collar", "31": None}
 
 
 def renumbered(records, mesh=None):
-    mesh = mesh or _tri_mesh()
+    mesh = mesh or _mesh()
     mesh.hybrid_diagnostics = {**_production_diagnostics(), **deepcopy(records)}
     before = deepcopy(mesh.hybrid_diagnostics)
     made = remap_mesh_ids(mesh, dict(TRI_NM), dict(TRI_EM))
@@ -67,7 +75,7 @@ def test_the_quality_of_a_refused_layout_keeps_its_own_numbers():
     accepted = quality(pairs=[(1, 4, 1.4)], poor=[4], accepted=True)
     selected = {"accepted": True, "selected_mesh": "native_fallback", "rejected_candidate": REFUSED,
                 "pre_s3_fallback": accepted, "accepted_fallback": accepted}
-    mesh = _tri_mesh()
+    mesh = _mesh()
     mesh.structural_preparation = {"status": "applied", "structured_layout": {
         "status": "rejected_fallback", "quality": deepcopy(selected)}}
     made = renumbered({"structured_quality": selected}, mesh)["structured_quality"]
@@ -102,7 +110,7 @@ def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
     assert [attempt["problem_element_ids"] for attempt in made] == [[4], [11, 14]]
     first, _, chosen = record["attempts"]
     for wrong in ([{**first, "speculative": 1}, chosen], [{**chosen, "speculative": True}], [first],
-                  [chosen, first], [chosen, chosen], [{"speculative": True}, chosen], [inspected["attempts"][-1]]):
+                  [chosen, first], [chosen, chosen], [], [{"speculative": True}, chosen], [inspected["attempts"][-1]]):
         with pytest.raises(MeshError):
             renumbered({"automation": {**record, "attempts": wrong}})
     rejected["problem_element_ids"] = ["77"]
@@ -141,7 +149,7 @@ REJECTED = {
 }
 GROWTH_LIMITED = {"reason": "native_fallback_element_growth", "rejected_fallback_quality": REFUSED,
                   "accepted_quality": quality(poor=[4], accepted=True)}
-FAN = {"kind": "planar_growth_fan", "attempted": True, "committed": True, "replaced_quads": {4: [4]},
+FAN = {"kind": "planar_growth_fan", "attempted": True, "committed": True, "replaced_quads": {4: [4, 5, 6, 7]},
        "new_node_ids": [7], "iterations": 1, "initial_growth_violation_count": 2,
        "final_quality": quality(accepted=True)}
 
@@ -153,10 +161,10 @@ def test_the_records_of_a_replaced_candidate_are_carried():
         **REJECTED, "accepted_baseline_quality": quality(pairs=[(11, 14, 1.4)], accepted=True)}
     assert made["growth_limited_native_candidate"] == {
         **GROWTH_LIMITED, "accepted_quality": quality(poor=[14], accepted=True)}
-    assert made["planar_growth_fan_repair"] == {**FAN, "replaced_quads": {14: [14]}, "new_node_ids": [107]}
+    assert made["planar_growth_fan_repair"] == {**FAN, "replaced_quads": {14: [14, 15, 16, 17]}, "new_node_ids": [107]}
     # Reopened from a file, the keys are text and stay text.
-    text = renumbered({"planar_growth_fan_repair": {**FAN, "replaced_quads": {"4": [4]}}})
-    assert text["planar_growth_fan_repair"]["replaced_quads"] == {"14": [14]}
+    text = renumbered({"planar_growth_fan_repair": {**FAN, "replaced_quads": {"4": [4, 5, 6, 7]}}})
+    assert text["planar_growth_fan_repair"]["replaced_quads"] == {"14": [14, 15, 16, 17]}
 
 
 CORNERS = {"aspect_limit": 5.0, "above_aspect_limit": 0, "max_aspect_ratio": 1.4, "max_aspect_element": 4,
@@ -254,12 +262,22 @@ MALFORMED = {
     "stale repair node": _change(("junction_growth_repair", "moved_node_ids"), [77]),
     "stale junction pair": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 77]]),
     "junction pair of three": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 2, 3]]),
-    "stale fan triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 77]}),
-    "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4], "04": []}),
-    "fan key with a leading zero": _change(("planar_growth_fan_repair", "replaced_quads"), {"04": [4]}),
-    "fan key as text and number": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4], 4: [4]}),
-    "fan key that is no number": _change(("planar_growth_fan_repair", "replaced_quads"), {"\u00b2": [4]}),
-    "fan of a remaining quad": _change(("planar_growth_fan_repair", "replaced_quads"), {1: [4]}),
+    "stale fan triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 77]}),
+    "fan without triangles": _change(("planar_growth_fan_repair", "replaced_quads"), {4: []}),
+    "fan that lost the number of its quad": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [5, 4, 6, 7]}),
+    "fan with a triangle twice": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 6]}),
+    "endless fan key": _change(("planar_growth_fan_repair", "replaced_quads"), {"9" * 5000: [4, 5, 6, 7]}),
+    "beam as a poor shell": _change(
+        ("growth_limited_native_candidate", "accepted_quality", "poor_element_ids"), [2]),
+    "beam beside a shell": _change(
+        ("growth_limited_native_candidate", "accepted_quality", "growth_violation_pairs"), [[2, 4, 1.9]]),
+    "worst corner on another face": _change(
+        ("element_policy", "faces", 30, "corner_quality", "triangles", "min_angle_element"), 8),
+    "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4, 5, 6, 7], "04": []}),
+    "fan key with a leading zero": _change(("planar_growth_fan_repair", "replaced_quads"), {"04": [4, 5, 6, 7]}),
+    "fan key as text and number": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4, 5, 6, 7], 4: [4, 5, 6, 7]}),
+    "fan key that is no number": _change(("planar_growth_fan_repair", "replaced_quads"), {"\u00b2": [4, 5, 6, 7]}),
+    "fan of a remaining quad": _change(("planar_growth_fan_repair", "replaced_quads"), {1: [4, 5, 6, 7]}),
     "stale fan node": _change(("planar_growth_fan_repair", "new_node_ids"), [77]),
     "stale accepted quality": _change(("growth_limited_native_candidate", "accepted_quality"), REFUSED),
     "stale accepted baseline": _change(("alignment_candidate_rejected", "accepted_baseline_quality"), REFUSED),
@@ -309,7 +327,7 @@ def test_the_records_that_malformed_ones_start_from_are_accepted():
 def test_stale_malformed_and_unknown_records_are_still_refused(change):
     records = deepcopy(ALL)
     change(records)
-    mesh = _tri_mesh()
+    mesh = _mesh()
     mesh.hybrid_diagnostics = {**_production_diagnostics(), **records}
     for nodes, elements in ((TRI_NM, TRI_EM), ({n: n for n in TRI_NM}, {e: e for e in TRI_EM})):
         with pytest.raises(MeshError):
@@ -379,7 +397,8 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
     # Meshes merged before still carry the old numbers; they can be other nodes of the mesh or the edge.
     row = stations(mesh)[0]
     for wrong in ({"node_id": min(set(mesh.nodes) - set(mesh.nodes_of_edge[seam]))},
-                  {"node_id": mesh.nodes_of_edge[seam][0]}, {"numbering": None}, {"numbering": "native"}):
+                  {"node_id": mesh.nodes_of_edge[seam][0]},
+                  {"node_id": next(n for n in mesh.nodes_of_edge[seam][1:-1] if n != row["node_id"])}, {"numbering": None}, {"numbering": "native"}):
         kept = dict(row)
         row.update(wrong)
         if row["numbering"] is None:

@@ -41,6 +41,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field, fields, replace
+from fractions import Fraction
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -292,6 +293,7 @@ class _Ids:
                  *, quads=()) -> None:
         self.nodes, self.elements, self.tris, self.nm, self.em = nodes, elements, tris, nm, em
         self.shells = self.tris.union(quads)
+        self.elements_of_face: Mapping = {}
 
     def node(self, value: Any, what: str) -> int:
         made = _as_int(value, what)
@@ -863,7 +865,9 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
     for name, count in families.items():
         _count(count, f"{where}.element_families.{name}")
     attempts = []
-    for index, attempt in enumerate(_list(record["attempts"], f"{where}.attempts")):
+    if not _list(record["attempts"], f"{where}.attempts"):
+        raise MeshError(f"{where}.attempts does not say how the mesh was made")
+    for index, attempt in enumerate(record["attempts"]):
         here = f"{where}.attempts[{index}]"
         attempt = _mapping(attempt, here)
         _string(attempt.get("status"), f"{here}.status")
@@ -1291,7 +1295,8 @@ def _x_qualified_s3(value: Any, ids: _Ids, where: str) -> Any:
 def _idkey(key: Any) -> Any:
     """JSON object keys carry mesh ids as decimal text; accept that and plain ints."""
 
-    return int(key) if isinstance(key, str) and key.isascii() and key.isdigit() else key
+    # No integer id has more digits than an int64, and int() refuses absurdly long text.
+    return int(key) if isinstance(key, str) and key.isascii() and key.isdigit() and len(key) < 20 else key
 
 
 def _checked_str(value: Any) -> str:
@@ -1392,6 +1397,28 @@ def _shared_stations(report):
             yield from _shared_stations(item)
 
 
+def _check_merged_stations(rows, mesh, seen, where):
+    """Merges used to leave the numbers from before the merge, which can be other nodes of the mesh.
+
+    Merged rows now say so.  A station inside its edge is a node inside the edge's
+    chain, every copy of it names the same node, and stations follow the chain.
+    """
+
+    for row in rows:
+        chain = list(mesh.nodes_of_edge.get(row["edge_id"], ()))
+        station = Fraction(*row["station"])
+        if 0 < station < 1:
+            chain[:1] = chain[-1:] = [None]
+        if row.get("numbering") != "merged" or row["node_id"] not in chain:
+            raise MeshError(f"{where} has a shared station that is not on its edge; metadata is stale")
+        known = seen.setdefault(row["edge_id"], {})
+        known.setdefault(station, chain.index(row["node_id"]))
+        order = [known[item] for item in sorted(known)]
+        if known[station] != chain.index(row["node_id"]) or len(set(order)) != len(order) \
+                or order not in (sorted(order), sorted(order, reverse=True)):
+            raise MeshError(f"{where} has shared stations out of order along their edge; metadata is stale")
+
+
 def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[Any, Any]:
     numeric = [k for k in record if _is_face_text_key(k)]
     listed = [k for k in _MERGE_FACE_LISTS if k in record]
@@ -1411,17 +1438,11 @@ def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[A
     if {int(k) for k in numeric} != set(legacy_faces):
         raise MeshError(f"{label} legacy face diagnostics do not match legacy_face_ids")
     out: Dict[Any, Any] = {k: copy.deepcopy(record[k]) for k in _MERGE_FACE_LISTS}
+    stations: Dict[Any, Dict[Any, int]] = {}
     for key in numeric:
         here = f"{label} hybrid_diagnostics[{key}]"
         out[key] = _backend_record(record[key], here, False, ids)
-        # Merges used to leave the numbers from before the merge in these receipts, and such a
-        # number can name some other node.  Merged rows now say so, and lie on their own edge.
-        for row in _shared_stations(record[key]):
-            chain = mesh.nodes_of_edge.get(row["edge_id"], ())
-            if 0 < row["station"][0] < row["station"][1]:
-                chain = chain[1:-1]
-            if row.get("numbering") != "merged" or row["node_id"] not in chain:
-                raise MeshError(f"{here} has a shared station that is not on its edge; metadata is stale")
+        _check_merged_stations(_shared_stations(record[key]), mesh, stations, here)
     nested = _mapping(record["quad_first"], f"{label} hybrid_diagnostics.quad_first")
     view = _quad_first_view(mesh, set(quad_faces))
     # The nested report describes the quad shell only: its node and cell IDs must
@@ -1468,6 +1489,7 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
                 )
     from ._regional_candidate_reports import MESH_RECORDS
     translated = {**_HYBRID_ID_SCHEMA, **MESH_RECORDS}
+    ids.elements_of_face = mesh.elements_of_face
     for key in record:
         if not isinstance(key, str) or (key not in _HYBRID_SCHEMA and key not in translated
                                         and key not in quad_report and key not in merge_report):

@@ -89,7 +89,7 @@ def _compare_records(mesh, made, nodes, elements):
 
 
 def _scattered(number):
-    return number * 7919 % 100_003, number
+    return number % 3, -number  # out of order even among two or three numbers
 
 
 def check_renumbering(mesh):
