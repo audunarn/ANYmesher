@@ -665,6 +665,8 @@ def _backend_record(record: Any, what: str, nested: bool, ids: _Ids) -> Dict[Any
         if set(division) != {"quads", "seed"}:
             raise MeshError(f"{what}.plate_subdivision is not the documented record")
         _count(division["quads"], f"{what}.plate_subdivision.quads")
+        if not set(_NATIVE_FACE_REPORT) <= set(_mapping(division["seed"], f"{what}.plate_subdivision.seed")):
+            raise MeshError(f"{what}.plate_subdivision.seed is not the report of a triangulation")
         out["plate_subdivision"]["seed"] = _backend_record(
             division["seed"], f"{what}.plate_subdivision.seed", True, ids)
     if "native_v2" in record:
@@ -931,6 +933,7 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
         if attempt.get("speculative") is True and attempt["status"] == "rejected":
             shape = shape | {"speculative"}  # Quad-first tried first, its refusal kept for later
         if shape is not None and "repair" in attempt:
+            _string(attempt["repair"], f"{here}.repair")
             shape = _ATTEMPT_SHAPES["selected"] | {"repair"} if attempt["repair"] == "growth_points" else None
         if "numbering" in attempt and attempt["status"] == "inspection_only":
             _string(attempt["numbering"], f"{here}.numbering")

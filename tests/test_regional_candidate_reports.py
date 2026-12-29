@@ -59,6 +59,12 @@ JUNCTION_MOVED = dict(junction(), junction_node_pairs=[[101, 102]], moved_node_i
 STRATEGIES = {"30": "outer_boundary_collar", "31": None}
 
 
+def _with(records):
+    mesh = _mesh()
+    mesh.hybrid_diagnostics = {**_production_diagnostics(), **records}
+    return mesh
+
+
 def renumbered(records, mesh=None):
     mesh = mesh or _mesh()
     mesh.hybrid_diagnostics = {**_production_diagnostics(), **deepcopy(records)}
@@ -126,6 +132,10 @@ def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
          "problem_element_ids": [1, 4], "numbering": "published"}]}
     made = renumbered({"automation": inspected})["automation"]["attempts"]
     assert [attempt["problem_element_ids"] for attempt in made] == [[4], [11, 14]]
+    twice = deepcopy(record)
+    twice["attempts"][-1]["repair"] = np.array(["growth_points", "growth_points"])
+    with pytest.raises(MeshError):
+        remap_mesh_ids(_with({"automation": twice}), dict(TRI_NM), dict(TRI_EM))
     beam = deepcopy(inspected)
     beam["attempts"][-1]["problem_element_ids"] = [2]
     with pytest.raises(MeshError, match="not a shell"):
@@ -284,6 +294,9 @@ MALFORMED = {
     "unknown face field": _change(("triangulation_backend_by_face", 30, "patch_node_ids"), [1]),
     "material region of a face without its source": _change(
         ("triangulation_backend_by_face", 30, "material_region"), {"source_faces": [1]}),
+    "subdivided plate without the report of its seed": _change(("triangulation_backend_by_face", 30, "plate_subdivision"), {
+        "quads": 1, "seed": {name: FACE[name] for name in (
+            "requested_backend", "selected_backend", "actual_backend", "fallback_reason")}}),
     # A record of the published mesh must name it.
     "stale repair node": _change(("junction_growth_repair", "moved_node_ids"), [77]),
     "stale junction pair": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 77]]),
@@ -306,6 +319,10 @@ MALFORMED = {
     "worst corner on another face": _change(
         ("element_policy", "faces", 30, "corner_quality", "triangles", "min_angle_element"), 8),
     "no statistics of the triangles": _change(("element_policy", "faces", 30, "corner_quality", "triangles"), None),
+    "statistics of a face without shells": _change(("element_policy", "faces", 999), {
+        **POLICY["faces"][30], "source_face": 999, "quads": 0, "triangles": 0,
+        "corner_quality": {"quads": None, "triangles": None}}),
+    "fallback of a face without statistics": _change(("element_policy", "fallback_faces"), [30, 999]),
     "statistics of another face": _change(("element_policy", "faces", 30, "source_face"), 31),
     "statistics with another count": _change(("element_policy", "faces", 30, "triangles"), 5),
     "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4, 5, 6, 7], "04": []}),

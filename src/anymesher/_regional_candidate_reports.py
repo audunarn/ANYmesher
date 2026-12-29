@@ -317,10 +317,12 @@ def _x_element_policy(value, ids):
                            "triangles": _nullable(lambda v, p: _validate_report(v, p, _CORNERS))}})})
     out = deepcopy(dict(value))
     owned = {int(face): set(elements) for face, elements in ids.mesh.elements_of_face.items()}
+    if not set(out["fallback_faces"]) <= set(map(_regional._idkey, out["faces"])):
+        raise MeshError(f"{path}.fallback_faces names a face without a row")
     for face, row in out["faces"].items():
         cells = owned.get(_regional._idkey(face), set())
         triangles = len(cells & set(ids.tris))
-        if (row["source_face"], row["quads"], row["triangles"]) != (
+        if not cells or (row["source_face"], row["quads"], row["triangles"]) != (
                 _regional._idkey(face), len(cells) - triangles, triangles):
             raise MeshError(f"{path}.faces[{face}] does not describe the shells of that face; metadata is stale")
         for family, corners in row["corner_quality"].items():
