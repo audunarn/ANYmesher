@@ -210,6 +210,8 @@ def _x_planar_growth_fan_repair(value, ids):
         if len(cells) != 4 or len(set(cells)) != 4 or cells[0] != number:
             raise MeshError(f"{path}.replaced_quads[{quad}] is not a quad split into four triangles")
         made[str(number) if isinstance(quad, str) else number] = cells
+    if len(set(record["new_node_ids"])) != len(record["new_node_ids"]) or len(record["new_node_ids"]) != len(made):
+        raise MeshError(f"{path}.new_node_ids is not one centre node per replaced quad")
     record["replaced_quads"] = made
     record["final_quality"] = _quality(quality, ids, f"{path}.final_quality")
     return record
@@ -315,7 +317,7 @@ def _x_element_policy(value, ids):
             for name in ("max_aspect_element", "min_angle_element") if corners else ():
                 here = f"{path}.faces[{face}].{name}"
                 if ((corners[name] in ids.tris) is not (family == "triangles")
-                        or corners[name] not in owned.get(int(face), ())):
+                        or corners[name] not in owned.get(_regional._idkey(face), ())):
                     raise MeshError(f"{here} {corners[name]} is not one of the {family} of the face")
                 corners[name] = ids.shell(corners[name], here)
     return out

@@ -5,20 +5,20 @@ mesh whose records can all be renumbered. No record is dropped: what names the p
 translated, what a refused candidate said about its own elements is kept as written.
 """
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 
 from anygeometry import GeometryModel, Plane
 from anymesher import (FeatureDistanceMetricControl, IsotropicMetricControl, MetricFieldSpec, NativeMeshingOptions,
                        QuadMeshingOptions, generate_hybrid_mesh)
-from anymesher import recovery
 from anymesher.errors import MeshError
 from anymesher.recovery import MeshAutomationOptions, generate_automatic_mesh_result
-from anymesher.regional_update import MESH_ID_BEARING_METADATA, SPLICE_RECOMPUTE_METADATA, remap_mesh_ids
+from anymesher.regional_update import (MESH_ID_BEARING_METADATA, SPLICE_RECOMPUTE_METADATA, _shared_stations,
+                                       remap_mesh_ids)
 
 from _renumbering import check_renumbering
 from test_cylindrical_atlas_binding import _sector_model
+from test_planar_imprint import _ring
 from test_regional_update import EM, NM, _production_diagnostics, _tri_mesh
 
 # Quad 1, beam 2, coupling 3; triangles 4 to 7 stand where one quad was, and 8 is on another face.
@@ -263,6 +263,8 @@ MALFORMED = {
     "stale junction pair": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 77]]),
     "junction pair of three": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 2, 3]]),
     "stale fan triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 77]}),
+    "fan without its centre": _change(("planar_growth_fan_repair", "new_node_ids"), []),
+    "endless face key": _change(("element_policy", "faces"), {"9" * 5000: {}}),
     "fan without triangles": _change(("planar_growth_fan_repair", "replaced_quads"), {4: []}),
     "fan that lost the number of its quad": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [5, 4, 6, 7]}),
     "fan with a triangle twice": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 5, 6, 6]}),
@@ -341,8 +343,9 @@ def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
                                 native_options=NativeMeshingOptions(point_placement="frontal_delaunay"))
     report = mesh.hybrid_diagnostics["triangulation_backend_by_face"][face]
     check_renumbering(mesh)
-    node = min(mesh.nodes)
-    station = {"local_node_id": 0, "node_id": node, "edge_id": node, "station": (1, 2)}
+    edge, chain = next((edge, chain) for edge, chain in mesh.nodes_of_edge.items() if len(chain) > 2)
+    node = int(chain[1])
+    station = {"local_node_id": 0, "node_id": node, "edge_id": edge, "station": (1, 2)}
     for owner in (report, report["native_diagnostics"]):
         owner["native_v2"] = {**owner["native_v2"], "shared_nodes": [station]}
     nodes, elements = {n: n + 500 for n in mesh.nodes}, {e: e + 900 for e in mesh.tris}
@@ -350,7 +353,7 @@ def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
     for owner in (made, made["native_diagnostics"]):
         assert owner["native_v2"]["shared_nodes"] == [{**station, "node_id": node + 500}]
     for owner in (report, report["native_diagnostics"]):
-        for wrong in ({"node_id": 10 ** 6}, {"station": (1, 0)}, {"more": 1}):
+        for wrong in ({"node_id": 10 ** 6}, {"node_id": int(chain[0])}, {"station": (1, 0)}, {"more": 1}):
             owner["native_v2"]["shared_nodes"] = [{**station, **wrong}]
             with pytest.raises(MeshError):
                 remap_mesh_ids(mesh, nodes, elements)
@@ -358,26 +361,48 @@ def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
     remap_mesh_ids(mesh, nodes, elements)
 
 
-def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
-    """The merge gives the Native nodes other numbers, and its receipts have to follow."""
+def _two_plates_sized_at_their_seam(against=False):
+    """``against``: the first plate runs along the seam backwards."""
     geometry = GeometryModel()
     p = geometry.add_points(((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0)))
-    seam = geometry.add_line(p[1], p[2])
+    seam = geometry.add_line(p[2], p[1]) if against else geometry.add_line(p[1], p[2])
     line = geometry.add_line
     faces = [
         geometry.add_face([line(p[0], p[1]), seam, line(p[2], p[3]), line(p[3], p[0])],
                           surface=Plane((0, 0, 0), (1, 0, 0), (0, 1, 0))),
         geometry.add_face([line(p[1], p[4]), line(p[4], p[5]), line(p[5], p[2]), seam],
                           surface=Plane((1, 0, 0), (1, 0, 0), (0, 1, 0)))]
-    quad = geometry.add_plate(geometry.add_points(((3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0))))
     field = MetricFieldSpec(IsotropicMetricControl(.4), feature_controls=(
         FeatureDistanceMetricControl(((.83, .5, 0.),), .05, .35, 1.5, "seam"),))
+    options = NativeMeshingOptions(point_placement="frontal_delaunay", metric_mode="isotropic_spatial",
+                                   metric_field=field, max_insertions=128, max_topology_operations=20000)
+    return geometry, seam, faces, options
+
+
+@pytest.mark.parametrize("against", [False, True])
+def test_misplaced_stations_and_misshapen_tensors_of_a_frontal_mesh_are_refused(against):
+    """The rows of a mesh that was never merged must lie on their edge as well."""
+    geometry, _, _, options = _two_plates_sized_at_their_seam(against)
+    mesh = generate_hybrid_mesh(geometry, target_size=.4, strategy="native", recombine=False, native_backend="python",
+                                native_options=options)
+    reports = mesh.hybrid_diagnostics["triangulation_backend_by_face"]
+    _refuses_misplaced_stations(mesh, list(_shared_stations(reports)))
+    report = next(row for row in reports.values() if "metric_tensor" in row)
+    for wrong in ([], [[1.]], [[1., 0.], [0.]], [[1., 0.], [0., float("nan")]]):
+        kept, report["metric_tensor"] = report["metric_tensor"], wrong
+        with pytest.raises(MeshError, match="metric_tensor"):
+            remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in mesh.tris})
+        report["metric_tensor"] = kept
+    check_renumbering(mesh)
+
+
+def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
+    """The merge gives the Native nodes other numbers, and its receipts have to follow."""
+    geometry, seam, faces, options = _two_plates_sized_at_their_seam()
+    quad = geometry.add_plate(geometry.add_points(((3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0))))
     mesh = generate_hybrid_mesh(
         geometry, target_size=.4, strategy="native", recombine=False, native_backend="python",
-        native_options=NativeMeshingOptions(
-            point_placement="frontal_delaunay", metric_mode="isotropic_spatial", metric_field=field,
-            max_insertions=128, max_topology_operations=20000),
-        quad_options=QuadMeshingOptions(), quad_face_ids=[quad])
+        native_options=options, quad_options=QuadMeshingOptions(), quad_face_ids=[quad])
 
     def stations(made):
         return [row for face in faces for owner in (made.hybrid_diagnostics[str(face)],
@@ -398,7 +423,8 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
     row = stations(mesh)[0]
     for wrong in ({"node_id": min(set(mesh.nodes) - set(mesh.nodes_of_edge[seam]))},
                   {"node_id": mesh.nodes_of_edge[seam][0]},
-                  {"node_id": next(n for n in mesh.nodes_of_edge[seam][1:-1] if n != row["node_id"])}, {"numbering": None}, {"numbering": "native"}):
+                  {"node_id": next(n for n in mesh.nodes_of_edge[seam][1:-1] if n != row["node_id"])},
+                  {"station": (0, 1)}, {"numbering": None}, {"numbering": "native"}):
         kept = dict(row)
         row.update(wrong)
         if row["numbering"] is None:
@@ -406,6 +432,24 @@ def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
         with pytest.raises(MeshError):
             remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in (*mesh.quads, *mesh.tris)})
         row.update(kept)
+    _refuses_misplaced_stations(mesh, stations(mesh))
+
+
+def _refuses_misplaced_stations(mesh, rows):
+    """Every copy of a station on the same wrong node, and one copy on another station's node."""
+    edge = next(edge for edge in sorted({row["edge_id"] for row in rows})
+                if len({row["node_id"] for row in rows if row["edge_id"] == edge}) > 1)
+    rows = [row for row in rows if row["edge_id"] == edge]
+    chain, kept = [int(n) for n in mesh.nodes_of_edge[edge]], [row["node_id"] for row in rows]
+    other = next(node for node in kept if node != kept[0])
+    for wrong in ([min(set(mesh.nodes) - set(chain))] * len(kept), [chain[-1]] * len(kept), [other, *kept[1:]]):
+        for row, node in zip(rows, wrong):
+            row["node_id"] = node
+        with pytest.raises(MeshError, match="shared station"):
+            remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes},
+                           {e: e + 10 for e in (*mesh.quads, *mesh.tris, *mesh.beams)})
+    for row, node in zip(rows, kept):
+        row["node_id"] = node
 
 
 @pytest.mark.parametrize("metric", ["legacy", "isotropic_spatial"])
@@ -436,27 +480,19 @@ def test_an_inspection_mesh_beside_the_refusal_of_another_method():
         assert "problem_element_ids" in "".join(check_renumbering(mesh))
 
 
-def test_an_inspection_record_takes_no_numbers_from_another_attempt(monkeypatch):
-    """Automatic refuses first; Quad-first refuses too, but its mesh is the one to inspect."""
-    geometry = GeometryModel()
-    geometry.add_plate(geometry.add_points(((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))))
-    real, calls = recovery.generate_hybrid_mesh_result, []
-
-    def refused(*args, **options):
-        result = real(*args, **{**options, "qualified_s3": False})
-        calls.append(result)
-        error = recovery.S3QualityError("angles")
-        bad = 900 if len(calls) == 1 else min(result.mesh.quads or result.mesh.tris)
-        error.admission = SimpleNamespace(elements=[SimpleNamespace(element_id=bad, admitted=False)])
-        if len(calls) > 1:
-            error.inspectable_result = result
-        raise error
-
-    monkeypatch.setattr(recovery, "generate_hybrid_mesh_result", refused)
-    made = generate_automatic_mesh_result(geometry, target_size=.5, qualified_s3=True,
-                                          automation=MeshAutomationOptions(allow_inspection=True))
-    assert made.mesh is calls[1].mesh and made.attempts[0]["problem_element_ids"] == [900]
-    assert made.attempts[-1]["problem_element_ids"] == [min(made.mesh.quads or made.mesh.tris)]
+def test_an_inspection_record_measures_the_mesh_that_is_published():
+    """The refused mesh was thrown away; the regenerated one numbers its triangles otherwise."""
+    geometry, _ = _ring()
+    p = geometry.add_points(((7, 0, 0), (8, 0, 0), (7, .07, 0)))
+    skinny = geometry.add_face([geometry.add_line(p[i], p[(i + 1) % 3]) for i in range(3)],
+                               surface=Plane((7, 0, 0), (1, 0, 0), (0, .07, 0)))
+    made = generate_automatic_mesh_result(
+        geometry, strategy="auto", target_size=.85, native_backend="python", qualified_s3=True, recombine=False,
+        _policy_front="auto", automation=MeshAutomationOptions(allow_inspection=True))
+    assert "planar_imprint" in made.mesh.hybrid_diagnostics
+    refused = made.attempts[0]["problem_element_ids"]
+    assert refused and not set(refused) & set(made.mesh.elements_of_face[skinny])
+    assert made.attempts[-1]["problem_element_ids"] == sorted(made.mesh.elements_of_face[skinny])
     check_renumbering(made.mesh)
 
 

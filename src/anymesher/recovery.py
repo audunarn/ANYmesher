@@ -29,7 +29,7 @@ from .quality import verify_mesh_quality
 from .quad.front import FrontNoCandidate, FrontRejected
 from .quad.public_integration import QuadCapabilityMissing, QuadPublicUnsupported
 from .s3_production import owner_pass_where
-from .s3_quality import S3QualityError
+from .s3_quality import DEFAULT_S3_QUALITY_POLICY, S3QualityError, _evaluate_s3_admission
 from .s3_repair import S3RepairError
 from .seeding import SeedingConflict, SeedingInfeasible
 from ._stage_cancellation import _StageCancelled
@@ -606,6 +606,26 @@ def _record_curvilinear_recovery(result, selection, method, recipe):
     result.mesh.hybrid_diagnostics['curvilinear_recovery'] = record
 
 
+def _refused_triangles(mesh, refusal) -> set[int]:
+    """The triangles of ``mesh`` that qualified S3 refuses, in the numbers of ``mesh``.
+
+    The refusal counted the triangles of another state: of another method, before
+    a regeneration, or after repair had replaced some.  So they are measured here,
+    and refused ones that measure well (their normal) are found by their corners.
+    """
+
+    if refusal is None:
+        return set()
+    policy = replace(getattr(refusal, "quality_policy", None) or DEFAULT_S3_QUALITY_POLICY,
+                     require_authoritative_normals=False)
+    linear = [element for element, nodes in mesh.tris.items() if len(nodes) == 3]
+    report = _evaluate_s3_admission(mesh, element_ids=linear, policy=policy, _check_topology=False)
+    corners = {frozenset(triangle) for triangle in getattr(refusal, "refused_corners", ())}
+    return {item.element_id for item in report.elements if not item.admitted} | {
+        int(element) for element in (linear if corners else ())
+        if frozenset(tuple(map(float, mesh.nodes[node])) for node in mesh.tris[element]) in corners}
+
+
 def generate_automatic_mesh_result(
     geometry: GeometryModel,
     *,
@@ -737,7 +757,6 @@ def generate_automatic_mesh_result(
     admission_error: S3QualityError | None = None
     inspectable_result: HybridMeshResult | None = None
     inspectable_method: str | None = None
-    inspectable_attempt: int | None = None  # its place in ``attempts``
     inspectable_recipe: Mapping[str, Any] | None = None
     inspection_reason: str | None = None
     if native_hint and _straight_sided_coons_faces(geometry, first.get("face_ids")):
@@ -862,7 +881,6 @@ def generate_automatic_mesh_result(
             if inspectable_result is None and isinstance(candidate, HybridMeshResult):
                 inspectable_result = candidate
                 inspectable_method = method
-                inspectable_attempt = len(attempts)
                 inspectable_recipe = recipe
             admission = getattr(error, "admission", None)
             failing_ids = (
@@ -896,7 +914,6 @@ def generate_automatic_mesh_result(
             if inspectable_result is None:
                 inspectable_result = result
                 inspectable_method = method
-                inspectable_attempt = len(attempts) - 1
                 inspectable_recipe = recipe
                 inspection_reason = reason
             if first_recoverable is None:
@@ -963,16 +980,11 @@ def generate_automatic_mesh_result(
             candidate.mesh.hybrid_diagnostics["certifiable"] = False
             quality = verify_mesh_quality(candidate.mesh)
             check_budget("inspection quality complete", invoke_callback=False)
-            # The attempt that made this mesh; another one numbers elements of its own.
-            # After a seeding fallback the first attempt never built a mesh.
-            made_by = attempts[inspectable_attempt if inspectable_attempt is not None
-                               else 0 if fallback_recipe is None else -1]
             attempts.append({
                 "method": method,
                 "status": "inspection_only",
-                "problem_element_ids": sorted(set(quality.poor_element_ids) | (
-                    set(made_by.get("problem_element_ids", ())) & {*candidate.mesh.quads, *candidate.mesh.tris}
-                )),
+                "problem_element_ids": sorted(
+                    set(quality.poor_element_ids) | _refused_triangles(candidate.mesh, admission_error)),
                 "quality_warnings": list(quality.warnings),
                 "reason": (
                     attempts[-1]["reason"] if fallback_recipe is not None

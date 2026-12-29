@@ -147,6 +147,9 @@ class S3RepairError(S3QualityError):
         self.admission = admission
         self.quality_policy = quality_policy
         self.inspectable_result: object | None = None
+        # Corner coordinates of the refused triangles: repair renumbers and replaces
+        # triangles, so their numbers alone do not find them in another mesh.
+        self.refused_corners: tuple[tuple[tuple[float, ...], ...], ...] = ()
 
     def to_diagnostic(self) -> dict[str, object]:
         """Return bounded, JSON-safe evidence for application diagnostics."""
@@ -982,12 +985,17 @@ def repair_s3_admission(
             tuple(sorted(selected)),
             detail="; ".join(report.violations),
         )
-        raise S3RepairError(
+        refusal = S3RepairError(
             "bounded qualified-S3 repair did not satisfy the admission contract",
             attempts=attempts,
             admission=report,
             quality_policy=quality_policy,
         )
+        refusal.refused_corners = tuple(
+            tuple(tuple(map(float, work.nodes[node])) for node in work.tris[item.element_id])
+            for item in report.elements if not item.admitted
+        )
+        raise refusal
 
     if target_report is not None and not target_report.admitted:
         shortfall = tuple(

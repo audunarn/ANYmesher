@@ -261,8 +261,8 @@ def _geometry_face_key(key: Any, what: str) -> None:
     """Keys are *geometry* face ids (never mesh ids): an int, or its decimal text."""
 
     if isinstance(key, str):
-        if not key.isdigit():
-            raise MeshError(f"{what} key {key!r} is not a geometry face id")
+        if not (key.isascii() and key.isdigit() and len(key) < 20):
+            raise MeshError(f"{what} key {key[:40]!r} is not a geometry face id")
         return
     _as_int(key, f"{what} key")
 
@@ -425,6 +425,8 @@ def _v_lattice_statistics(value, path):
 def _v_metric_tensor(value, path):
     if value is not None:
         _validate_report(value, path, [[_finite]])
+        if [len(row) for row in value] != [2, 2]:
+            raise MeshError(f"{path} must be a 2-by-2 tensor")
 
 
 _LOCAL_LIMITS = _report_fields("maximum_angle maximum_aspect_ratio maximum_warpage "
@@ -1362,7 +1364,7 @@ _MERGE_FACE_LISTS = ("quad_first_face_ids", "legacy_face_ids")
 
 
 def _is_face_text_key(key: Any) -> bool:
-    return isinstance(key, str) and key.isascii() and key.isdecimal()
+    return isinstance(key, str) and key.isascii() and key.isdecimal() and len(key) < 20
 
 
 def _geometry_face_list(value: Any, what: str) -> List[int]:
@@ -1397,26 +1399,23 @@ def _shared_stations(report):
             yield from _shared_stations(item)
 
 
-def _check_merged_stations(rows, mesh, seen, where):
-    """Merges used to leave the numbers from before the merge, which can be other nodes of the mesh.
+def _check_stations(rows, mesh, seen, where, *, merged):
+    """A shared station is a node inside its edge, the same node in every copy.
 
-    Merged rows now say so.  A station inside its edge is a node inside the edge's
-    chain, every copy of it names the same node, and stations follow the chain.
+    The order along the edge proves nothing: the planar frontal route mirrors a
+    station within its segment where a face runs along the edge backwards.
+    Merges used to leave the numbers from before the merge, which can be other
+    nodes of the mesh or even of the edge; merged rows now say that they are not.
     """
 
     for row in rows:
-        chain = list(mesh.nodes_of_edge.get(row["edge_id"], ()))
+        chain = mesh.nodes_of_edge.get(row["edge_id"], ())[1:-1]
         station = Fraction(*row["station"])
-        if 0 < station < 1:
-            chain[:1] = chain[-1:] = [None]
-        if row.get("numbering") != "merged" or row["node_id"] not in chain:
+        if (row.get("numbering") != ("merged" if merged else None)
+                or not 0 < station < 1 or row["node_id"] not in chain):
             raise MeshError(f"{where} has a shared station that is not on its edge; metadata is stale")
-        known = seen.setdefault(row["edge_id"], {})
-        known.setdefault(station, chain.index(row["node_id"]))
-        order = [known[item] for item in sorted(known)]
-        if known[station] != chain.index(row["node_id"]) or len(set(order)) != len(order) \
-                or order not in (sorted(order), sorted(order, reverse=True)):
-            raise MeshError(f"{where} has shared stations out of order along their edge; metadata is stale")
+        if seen.setdefault((row["edge_id"], station), row["node_id"]) != row["node_id"]:
+            raise MeshError(f"{where} has a shared station on two nodes; metadata is stale")
 
 
 def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[Any, Any]:
@@ -1438,11 +1437,11 @@ def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[A
     if {int(k) for k in numeric} != set(legacy_faces):
         raise MeshError(f"{label} legacy face diagnostics do not match legacy_face_ids")
     out: Dict[Any, Any] = {k: copy.deepcopy(record[k]) for k in _MERGE_FACE_LISTS}
-    stations: Dict[Any, Dict[Any, int]] = {}
+    stations: Dict[Any, int] = {}
     for key in numeric:
         here = f"{label} hybrid_diagnostics[{key}]"
         out[key] = _backend_record(record[key], here, False, ids)
-        _check_merged_stations(_shared_stations(record[key]), mesh, stations, here)
+        _check_stations(_shared_stations(record[key]), mesh, stations, here, merged=True)
     nested = _mapping(record["quad_first"], f"{label} hybrid_diagnostics.quad_first")
     view = _quad_first_view(mesh, set(quad_faces))
     # The nested report describes the quad shell only: its node and cell IDs must
@@ -1511,6 +1510,7 @@ def _process_hybrid(mesh: Any, label: str, ids: _Ids, record: Mapping, *, nested
                 hybrid_out[key] = copy.deepcopy(record[key])
         except MeshError as error:
             raise MeshError(f"{label}: {error}") from None
+    _check_stations(_shared_stations(record.get("triangulation_backend_by_face")), mesh, {}, label, merged=False)
     return hybrid_out
 
 

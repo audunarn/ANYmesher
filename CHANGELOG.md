@@ -10,7 +10,8 @@
   translated by mistake where a number happened to occur in the published mesh too. Unknown, malformed and stale records
   are refused as before. Generated meshes are unchanged. Two records are corrected. In a mesh that mixes Quad-first and
   Native faces, the shared stations of the opt-in frontal route kept the node numbers from before the merge; merged rows
-  now carry `"numbering": "merged"`. An inspection-only mesh could list problem elements of another method's mesh.
+  now carry `"numbering": "merged"`. An inspection-only mesh could list problem elements of a mesh that was
+  thrown away; its triangles are now measured on the published mesh.
   Still refused: `boundary_orientation`, `cylindrical_refinement` and `deferred_cylindrical_recombination` (evidence bound
   to one exact mesh), joined parallel meshes with triangles, and curved material faces without their live source.
 - Automatic has a last step for a mesh that misses `structured_options` only because a few neighbouring elements differ
