@@ -229,7 +229,10 @@ def _validate_structure(
 def _finite(value: Any, what: str, positive: bool = False) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise MeshError(f"{what} must be a number, not {value!r}")
-    made = float(value)
+    try:
+        made = float(value)
+    except OverflowError:
+        raise MeshError(f"{what} is beyond the range of a number") from None
     if not math.isfinite(made) or (positive and made <= 0.0):
         raise MeshError(f"{what} must be finite{' and positive' if positive else ''}")
     return made
@@ -434,8 +437,18 @@ _LOCAL_OPTIMIZATION = {
     },
     "lattice_statistics": _v_lattice_statistics,
 }
+# A face that publishes other cells than its triangulation, or measures them on the physical
+# surface, keeps the quality of the triangulation beside that of the published cells.
+_REMEASURED = {"triangulation_quality": _LOCAL_QUALITY, "final_quality": {**_LOCAL_QUALITY, "quality_scope": _string}}
+
+
+def _v_optimization(value, path):
+    remeasured = _REMEASURED if "triangulation_quality" in _mapping(value, path) else {}
+    _validate_report(value, path, {**_LOCAL_OPTIMIZATION, **remeasured})
+
+
 _NATIVE_FACE_REPORT = {
-    "quality_optimization": _LOCAL_OPTIMIZATION,
+    "quality_optimization": _v_optimization,
     "quality_policy": {
         "accepted": _boolean, "poor_element_ids": [_count], "thresholds": _LOCAL_LIMITS,
         "worst": _LOCAL_LIMITS, "violation_counts": _report_fields(
@@ -483,8 +496,7 @@ _RECOMBINED_FACE_REPORT = {
     "recombination": {**_NATIVE_FACE_REPORT["recombination"], "physical_triangle_retention": None},
     "quality_optimization": {
         **_LOCAL_OPTIMIZATION, "boundary_collars": [_v_collar],
-        "candidates": [_LOCAL_RECOMBINED_CANDIDATE], "triangulation_quality": _LOCAL_QUALITY,
-        "final_quality": {**_LOCAL_QUALITY, "quality_scope": _string},
+        "candidates": [_LOCAL_RECOMBINED_CANDIDATE], **_REMEASURED,
         "published_alignment": {"holes": _LOCAL_ALIGNMENT, "outer": _LOCAL_ALIGNMENT},
     },
 }
@@ -650,10 +662,12 @@ def _backend_record(record: Any, what: str, nested: bool, ids: _Ids) -> Dict[Any
         for item in _list(record["working_face_ids"], f"{what}.working_face_ids"):
             _as_int(item, f"{what}.working_face_ids item")
     if "working_face_diagnostics" in record:
-        out["working_face_diagnostics"] = [
+        made = [
             _backend_record(item, f"{what}.working_face_diagnostics[{index}]", True, ids)
             for index, item in enumerate(
                 _list(record["working_face_diagnostics"], f"{what}.working_face_diagnostics"))]
+        out["working_face_diagnostics"] = (
+            tuple(made) if isinstance(record["working_face_diagnostics"], tuple) else made)
     return out
 
 
@@ -839,6 +853,8 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
         here = f"{where}.attempts[{index}]"
         attempt = _mapping(attempt, here)
         shape = _ATTEMPT_SHAPES.get(attempt.get("status"))
+        if attempt.get("speculative") is True and attempt["status"] == "rejected":
+            shape = shape | {"speculative"}  # Quad-first tried first, its refusal kept for later
         if shape is not None and "repair" in attempt:
             shape = _ATTEMPT_SHAPES["selected"] | {"repair"} if attempt["repair"] == "growth_points" else None
         if shape is None or set(attempt) != shape or ("repair" in attempt and attempt["status"] != "selected"):
@@ -848,6 +864,8 @@ def _x_automation(value: Any, ids: _Ids) -> Any:
             if name == "problem_element_ids" and attempt["status"] == "rejected" \
                     and record["status"] != "inspection_only":
                 made[name] = [_count(x, f"{here}.problem_element_ids item") for x in _list(item, here)]
+            elif name == "speculative":
+                made[name] = item
             elif name == "problem_element_ids":
                 made[name] = sorted(ids.element(x, f"{here}.problem_element_ids item") for x in _list(item, here))
             elif name == "quality_warnings":
@@ -1348,6 +1366,15 @@ def _quad_first_view(mesh: Any, quad_faces: Set[int]) -> Any:
     )
 
 
+def _shared_stations(report):
+    if isinstance(report, Mapping):
+        for name, item in report.items():
+            yield from item if name == "shared_nodes" else _shared_stations(item)
+    elif isinstance(report, (list, tuple)):
+        for item in report:
+            yield from _shared_stations(item)
+
+
 def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[Any, Any]:
     numeric = [k for k in record if _is_face_text_key(k)]
     listed = [k for k in _MERGE_FACE_LISTS if k in record]
@@ -1368,7 +1395,13 @@ def _merge_evidence(record: Mapping, mesh: Any, ids: _Ids, label: str) -> Dict[A
         raise MeshError(f"{label} legacy face diagnostics do not match legacy_face_ids")
     out: Dict[Any, Any] = {k: copy.deepcopy(record[k]) for k in _MERGE_FACE_LISTS}
     for key in numeric:
-        out[key] = _backend_record(record[key], f"{label} hybrid_diagnostics[{key}]", False, ids)
+        here = f"{label} hybrid_diagnostics[{key}]"
+        out[key] = _backend_record(record[key], here, False, ids)
+        # Merges used to leave the numbers from before the merge in these receipts, and such a
+        # number can name some other node.  A station lies on its own edge.
+        for row in _shared_stations(record[key]):
+            if row["node_id"] not in mesh.nodes_of_edge.get(row["edge_id"], ()):
+                raise MeshError(f"{here} has a shared station that is not on its edge; metadata is stale")
     nested = _mapping(record["quad_first"], f"{label} hybrid_diagnostics.quad_first")
     view = _quad_first_view(mesh, set(quad_faces))
     # The nested report describes the quad shell only: its node and cell IDs must

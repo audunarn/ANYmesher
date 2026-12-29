@@ -2,6 +2,7 @@
 import pytest
 from anygeometry import GeometryModel, to_dict
 from anymesher import generate_hybrid_mesh_result
+from _renumbering import check_renumbering
 from test_structural_preparation_hybrid import _crossing_faces
 
 
@@ -25,6 +26,7 @@ def test_crossing_policies_follow_split_faces(order, second_policy):
             for face in (first, second)]
     assert len(a & b) == (9 if mesh.is_quadratic else 5)
     assert not result.connectivity.issues
+    assert any("corner_quality" in path for path in check_renumbering(mesh))
 
 
 @pytest.mark.parametrize("policy", ["quad-first", "triangle-only", "all-quad"])

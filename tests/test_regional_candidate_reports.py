@@ -8,10 +8,10 @@ from copy import deepcopy
 
 import pytest
 
-from anygeometry import GeometryModel
-from anymesher import generate_hybrid_mesh
+from anygeometry import GeometryModel, Plane
+from anymesher import (FeatureDistanceMetricControl, IsotropicMetricControl, MetricFieldSpec, NativeMeshingOptions,
+                       QuadMeshingOptions, generate_hybrid_mesh)
 from anymesher.errors import MeshError
-from anymesher.native_v2 import NativeMeshingOptions
 from anymesher.regional_update import MESH_ID_BEARING_METADATA, SPLICE_RECOMPUTE_METADATA, remap_mesh_ids
 
 from _renumbering import check_renumbering
@@ -21,11 +21,15 @@ TRI_NM, TRI_EM = {**NM, 7: 107}, {**EM, 4: 14}  # quad 1, beam 2, coupling 3, tr
 
 
 def quality(pairs=(), poor=(), accepted=False):
+    limits = {"minimum_scaled_jacobian": 0.05, "maximum_aspect_ratio": 20.0, "minimum_angle": 15.0,
+              "maximum_angle": 150.0, "maximum_warpage": 0.5}
     return {
-        "accepted": accepted, "policy": {"minimum_angle": 15.0, "maximum_warpage": 0.5},
-        "violation_counts": {"minimum_angle": len(poor)}, "poor_element_ids": list(poor),
-        "growth_violation_pairs": [list(pair) for pair in pairs], "growth_violation_count": len(pairs),
-        "growth_limit": 1.5, "maximum_aspect_ratio": 2.0,
+        "accepted": accepted, "policy": limits, "violation_counts": {**dict.fromkeys(limits, 0), "minimum_angle": len(poor)},
+        "poor_element_ids": list(poor), "minimum_scaled_jacobian": 0.4, "maximum_aspect_ratio": 2.0,
+        "minimum_angle": 14.0, "maximum_angle": 120.0, "maximum_warpage": 0.0,
+        "maximum_adjacent_element_growth": 1.9, "growth_limit": 1.5, "growth_relative_tolerance": 0.01,
+        "effective_growth_limit": 1.515, "growth_violation_count": len(pairs),
+        "growth_violation_pairs": [list(pair) for pair in pairs],
     }
 
 
@@ -82,6 +86,19 @@ def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
               "element_families": {"quads": 1, "triangles": 1, "beams": 1, "couplings": 1},
               "attempts": [rejected, {"method": "native", "status": "selected"}]}
     assert renumbered({"automation": record})["automation"] == record
+    # Quad-first can be tried first, and its refusal kept until its turn comes.
+    record["attempts"].insert(0, {**rejected, "method": "quad_first", "speculative": True, "problem_element_ids": []})
+    assert renumbered({"automation": record})["automation"] == record
+    # A mesh published for inspection is the refused one, so its numbers are translated.
+    inspected = {**record, "status": "inspection_only", "solver_admission": "BLOCKED", "attempts": [
+        {**rejected, "problem_element_ids": [4]},
+        {"method": "structured", "status": "inspection_only", "reason": "angles", "quality_warnings": [],
+         "problem_element_ids": [1, 4]}]}
+    made = renumbered({"automation": inspected})["automation"]["attempts"]
+    assert [attempt["problem_element_ids"] for attempt in made] == [[14], [11, 14]]
+    for wrong in ({**record["attempts"][0], "speculative": 1}, {**record["attempts"][-1], "speculative": True}):
+        with pytest.raises(MeshError):
+            renumbered({"automation": {**record, "attempts": [wrong]}})
     rejected["problem_element_ids"] = ["77"]
     with pytest.raises(MeshError):
         renumbered({"automation": record})
@@ -190,6 +207,8 @@ FACE = {
 def test_what_a_face_says_about_its_own_candidates_is_kept():
     faces = {30: {**FACE, "structured_action": "native", "working_face_ids": [1], "working_face_diagnostics": [FACE]}}
     assert renumbered({"triangulation_backend_by_face": faces})["triangulation_backend_by_face"] == faces
+    faces[30]["working_face_diagnostics"] = (FACE,)
+    assert renumbered({"triangulation_backend_by_face": faces})["triangulation_backend_by_face"] == faces
 
 
 def _change(path, value):
@@ -230,6 +249,9 @@ MALFORMED = {
     "stale junction pair": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 77]]),
     "junction pair of three": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 2, 3]]),
     "stale fan triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 77]}),
+    "one fan twice": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4], "04": []}),
+    "fan key with a leading zero": _change(("planar_growth_fan_repair", "replaced_quads"), {"04": [4]}),
+    "fan key as text and number": _change(("planar_growth_fan_repair", "replaced_quads"), {"4": [4], 4: [4]}),
     "fan of a remaining quad": _change(("planar_growth_fan_repair", "replaced_quads"), {1: [4]}),
     "stale fan node": _change(("planar_growth_fan_repair", "new_node_ids"), [77]),
     "stale accepted quality": _change(("growth_limited_native_candidate", "accepted_quality"), REFUSED),
@@ -245,6 +267,12 @@ MALFORMED = {
         ("alignment_candidate_rejected", "aligned_quality", "poor_element_ids"), [-1]),
     "unknown count in a refused record": _change(
         ("growth_limited_native_candidate", "rejected_fallback_quality", "worst_element"), 1),
+    "anything as a refused record": _change(
+        ("alignment_candidate_rejected", "aligned_quality"), {"unknown": {"node_id": 77.0}}),
+    "unknown fraction in a refused record": _change(
+        ("alignment_candidate_rejected", "aligned_quality", "policy", "node_id"), 77.0),
+    "refused record with a missing limit": _change(
+        ("alignment_candidate_rejected", "aligned_quality", "growth_limit"), KeyError),
     "uncommitted junction repair": _change(("junction_growth_repair", "committed"), False),
     "uncommitted fan": _change(("planar_growth_fan_repair", "committed"), False),
     "another kind of fan": _change(("planar_growth_fan_repair", "kind"), "curved_growth_fan"),
@@ -254,6 +282,7 @@ MALFORMED = {
     "missing comparison": _change(("alignment_candidate_rejected", "comparison"), KeyError),
     "list for the neighbour repair": _change(("cylindrical_shared_boundary_final_repair",), [{"nodes": [1]}]),
     "not a number": _change(("geometry_approximation_error",), float("nan")),
+    "beyond every number": _change(("geometry_approximation_error",), 10 ** 400),
 }
 
 
@@ -294,6 +323,48 @@ def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
                 remap_mesh_ids(mesh, nodes, elements)
         owner["native_v2"]["shared_nodes"] = [station]
     remap_mesh_ids(mesh, nodes, elements)
+
+
+def test_a_mesh_merged_with_quad_first_names_its_shared_stations():
+    """The merge gives the Native nodes other numbers, and its receipts have to follow."""
+    geometry = GeometryModel()
+    p = geometry.add_points(((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0)))
+    seam = geometry.add_line(p[1], p[2])
+    line = geometry.add_line
+    faces = [
+        geometry.add_face([line(p[0], p[1]), seam, line(p[2], p[3]), line(p[3], p[0])],
+                          surface=Plane((0, 0, 0), (1, 0, 0), (0, 1, 0))),
+        geometry.add_face([line(p[1], p[4]), line(p[4], p[5]), line(p[5], p[2]), seam],
+                          surface=Plane((1, 0, 0), (1, 0, 0), (0, 1, 0)))]
+    quad = geometry.add_plate(geometry.add_points(((3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0))))
+    field = MetricFieldSpec(IsotropicMetricControl(.4), feature_controls=(
+        FeatureDistanceMetricControl(((.83, .5, 0.),), .05, .35, 1.5, "seam"),))
+    mesh = generate_hybrid_mesh(
+        geometry, target_size=.4, strategy="native", recombine=False, native_backend="python",
+        native_options=NativeMeshingOptions(
+            point_placement="frontal_delaunay", metric_mode="isotropic_spatial", metric_field=field,
+            max_insertions=128, max_topology_operations=20000),
+        quad_options=QuadMeshingOptions(), quad_face_ids=[quad])
+
+    def stations(made):
+        return [row for face in faces for owner in (made.hybrid_diagnostics[str(face)],
+                                                    made.hybrid_diagnostics[str(face)]["native_diagnostics"])
+                for row in owner.get("native_v2", {}).get("shared_nodes", ())]
+
+    assert stations(mesh)
+    made = remap_mesh_ids(mesh, {n: 90_000 - n for n in mesh.nodes},
+                          {e: e + 500 for e in (*mesh.quads, *mesh.tris, *mesh.beams)})
+    for checked in (mesh, made):
+        ends = [checked.nodes[checked.nodes_of_edge[seam][i]] for i in (0, -1)]
+        for row in stations(checked):
+            assert row["edge_id"] == seam and row["node_id"] in checked.nodes_of_edge[seam]
+            along = row["station"][0] / row["station"][1]
+            assert checked.nodes[row["node_id"]] == pytest.approx(ends[0] + along * (ends[1] - ends[0]))
+    assert any("shared_nodes" in path for path in check_renumbering(mesh))
+    # Meshes merged before still carry the old number; it can be some other node of the mesh.
+    stations(mesh)[0]["node_id"] = min(set(mesh.nodes) - set(mesh.nodes_of_edge[seam]))
+    with pytest.raises(MeshError, match="not on its edge"):
+        remap_mesh_ids(mesh, {n: n + 10 for n in mesh.nodes}, {e: e + 10 for e in (*mesh.quads, *mesh.tris)})
 
 
 def test_every_record_that_names_the_mesh_is_recomputed_after_a_splice():

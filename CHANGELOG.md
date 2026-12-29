@@ -8,7 +8,10 @@
   published mesh are translated. **Records of a refused candidate (`rejected_candidate`, `aligned_quality`,
   `rejected_fallback_quality`, rejected attempts and the like) keep that candidate's own numbers**: they were refused, or
   translated by mistake where a number happened to occur in the published mesh too. Unknown, malformed and stale records
-  are refused as before. Generated meshes and their records are unchanged.
+  are refused as before. Generated meshes are unchanged. One record is corrected: in a mesh that mixes Quad-first and
+  Native faces, the shared stations of the opt-in frontal route kept the node numbers from before the merge.
+  Still refused: `boundary_orientation`, `cylindrical_refinement` and `deferred_cylindrical_recombination` (evidence bound
+  to one exact mesh), joined parallel meshes with triangles, and curved material faces without their live source.
 - Automatic has a last step for a mesh that misses `structured_options` only because a few neighbouring elements differ
   too much in size. (A mesh that meets those limits and misses stricter `quality_options` is refused as before.)
   When every method has been refused, it makes the best mostly four-sided candidate again and moves a few free points

@@ -31,9 +31,29 @@ class _OwnNumbers:
 OWN_NUMBERS = _OwnNumbers()
 
 
+_LIMITS = _report_fields("minimum_scaled_jacobian maximum_aspect_ratio minimum_angle maximum_angle maximum_warpage", _finite)
+_QUALITY = {
+    "accepted": _boolean, "policy": _LIMITS, **_LIMITS,
+    "violation_counts": {name: _count for name in _LIMITS}, "poor_element_ids": [_count],
+    **_report_fields("maximum_adjacent_element_growth growth_limit growth_relative_tolerance "
+                     "effective_growth_limit", _finite),
+    "growth_violation_count": _count, "growth_violation_pairs": [lambda pair, path: _pair(pair, path)],
+}
+
+
+def _pair(value, path):
+    if len(_list(value, path)) != 3:
+        raise MeshError(f"{path} must be [element, element, ratio]")
+    _count(value[0], path), _count(value[1], path), _finite(value[2], path)
+
+
 def kept_quality(value, path):
-    """A quality record in another candidate's numbering: same schema, unchanged content."""
-    _quality_walk(_mapping(value, path), OWN_NUMBERS, path)
+    """A quality record in another candidate's numbering: every field known, content unchanged.
+
+    Nothing can check its numbers against a mesh, so it must be exactly the record
+    ``hybrid._structured_quality_report`` writes.
+    """
+    _validate_report(value, path, _QUALITY)
     return deepcopy(value)
 
 
@@ -173,6 +193,8 @@ def _x_planar_growth_fan_repair(value, ids):
     for quad, triangles in _mapping(replaced, f"{path}.replaced_quads").items():
         # The first triangle carries on the number of the quad it replaced.
         number = ids.element(_regional._idkey(quad), f"{path}.replaced_quads key", True)
+        if isinstance(quad, str) and quad != str(int(quad)) or str(number) in map(str, made):
+            raise MeshError(f"{path}.replaced_quads key {quad!r} is not one element")
         made[str(number) if isinstance(quad, str) else number] = [
             ids.element(item, f"{path}.replaced_quads item", True)
             for item in _list(triangles, f"{path}.replaced_quads[{quad}]")]

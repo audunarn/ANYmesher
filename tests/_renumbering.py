@@ -19,12 +19,13 @@ _ELEMENTS = re.compile(r"""(
   | hybrid_diagnostics\.planar_growth_fan_repair\.replaced_quads\.\{\d+\}(\[\d+\])?
   | hybrid_diagnostics\.element_policy\.faces\.\{\d+\}\.corner_quality\.\w+\.(max_aspect|min_angle)_element
   | hybrid_diagnostics\.strict_shell_quality\.poor_element_ids\[\]
+  | hybrid_diagnostics\.automation\.attempts\[\]\.problem_element_ids\[\]
 )""", re.X)
 _NODES = re.compile(r"""hybrid_diagnostics\.(
     (junction_growth_repair|alignment_candidate_repaired\.repair)\.(moved_node_ids\[\]|junction_node_pairs\[\]\[[01]\])
   | growth_point_repair\.moved_node_ids\[\]
   | planar_growth_fan_repair\.new_node_ids\[\]
-  | triangulation_backend_by_face\..*\.shared_nodes\[\]\.node_id
+  | (triangulation_backend_by_face\.)?\{\d+\}\..*\.shared_nodes\[\]\.node_id
 )""", re.X)
 
 
@@ -63,6 +64,10 @@ def _compare(old, new, path, nodes, elements, seen):
         assert new == (old if label is None else label[old]), f"{path}: {old!r} became {new!r}"
 
 
+def _scattered(number):
+    return number * 7919 % 100_003, number
+
+
 def check_renumbering(mesh):
     """Renumber ``mesh`` far away from its numbers and back; return the paths that named the mesh."""
     old_nodes, old_elements = sorted(mesh.nodes), sorted((*mesh.quads, *mesh.tris, *mesh.beams, *mesh.couplings))
@@ -81,7 +86,12 @@ def check_renumbering(mesh):
     for node, number in nodes.items():
         assert np.array_equal(mesh.nodes[node], made.nodes[number])
     # A generator may count from 0, a permanent number may not: go back to the numbers plus one.
-    back = remap_mesh_ids(made, {v: k + 1 for k, v in nodes.items()}, {v: k + 1 for k, v in elements.items()})
+    # Pass numbers in another order on the way, so nothing can lean on the order of the old ones.
+    turned_nodes = dict(zip(nodes.values(), sorted(range(5_000_000, 5_000_000 + len(nodes)), key=_scattered)))
+    turned_elements = dict(zip(elements.values(), sorted(range(7_000_000, 7_000_000 + len(elements)), key=_scattered)))
+    turned = remap_mesh_ids(made, turned_nodes, turned_elements)
+    back = remap_mesh_ids(turned, {turned_nodes[v]: k + 1 for k, v in nodes.items()},
+                          {turned_elements[v]: k + 1 for k, v in elements.items()})
     direct = remap_mesh_ids(mesh, {k: k + 1 for k in nodes}, {k: k + 1 for k in elements})
     assert back.hybrid_diagnostics == direct.hybrid_diagnostics
     assert back.structural_preparation == direct.structural_preparation
