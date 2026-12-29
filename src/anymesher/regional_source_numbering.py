@@ -152,12 +152,15 @@ def _recovery_report(record):
 def _face_reports(reports, nm):
     # SurfaceMeshOptions diagnostics and physical quality are local MeshCore
     # row indices. Only native-v2 shared station receipts use global node IDs.
+    from ._regional_candidate_reports import SOURCE_FACE_EXTRAS
     reports = deepcopy(reports)
     for row in reports.values():
         unexpected = set(row) - (regional._BACKEND_REQUIRED | regional._BACKEND_OPTIONAL |
-                                 set(regional._NATIVE_FACE_REPORT) | _MATERIAL_FACE_FIELDS)
+                                 set(regional._NATIVE_FACE_REPORT) | _MATERIAL_FACE_FIELDS | set(SOURCE_FACE_EXTRAS))
         if unexpected:
             raise MeshError(f'unknown source face generation report: {sorted(unexpected)}')
+        for name in set(row) & set(SOURCE_FACE_EXTRAS):
+            regional._validate_report(row[name], name, SOURCE_FACE_EXTRAS[name])
         if 'initial_curvature_size_zones' in row:
             regional._count(row['initial_curvature_size_zones'], 'initial_curvature_size_zones')
         if 'source_cell_resolution' in row:

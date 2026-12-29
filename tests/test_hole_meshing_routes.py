@@ -315,6 +315,10 @@ def test_neutral_hole_strip_meshes_through_the_anyfem_route(plate: bool, size: f
         selected = mesh.hybrid_diagnostics["growth_limited_native_candidate"]
         assert selected["rejected_fallback_quality"]["growth_violation_count"]
         assert selected["accepted_quality"]["accepted"]
+    from _renumbering import check_renumbering
+    named = check_renumbering(mesh)
+    if "planar_growth_fan_repair" in diagnostics:
+        assert "hybrid_diagnostics.planar_growth_fan_repair.new_node_ids[]" in named
 
 
 # ----------------------------------------------------------------------

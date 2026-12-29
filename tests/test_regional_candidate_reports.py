@@ -1,0 +1,304 @@
+"""Permanent numbers for meshes that carry records of candidates, repairs and per-face routes.
+
+A project gives every later mesh new, permanent numbers, and a local update may only build on a
+mesh whose records can all be renumbered. No record is dropped: what names the published mesh is
+translated, what a refused candidate said about its own elements is kept as written.
+"""
+from copy import deepcopy
+
+import pytest
+
+from anygeometry import GeometryModel
+from anymesher import generate_hybrid_mesh
+from anymesher.errors import MeshError
+from anymesher.native_v2 import NativeMeshingOptions
+from anymesher.regional_update import MESH_ID_BEARING_METADATA, SPLICE_RECOMPUTE_METADATA, remap_mesh_ids
+
+from _renumbering import check_renumbering
+from test_regional_update import EM, NM, _production_diagnostics, _tri_mesh
+
+TRI_NM, TRI_EM = {**NM, 7: 107}, {**EM, 4: 14}  # quad 1, beam 2, coupling 3, triangle 4
+
+
+def quality(pairs=(), poor=(), accepted=False):
+    return {
+        "accepted": accepted, "policy": {"minimum_angle": 15.0, "maximum_warpage": 0.5},
+        "violation_counts": {"minimum_angle": len(poor)}, "poor_element_ids": list(poor),
+        "growth_violation_pairs": [list(pair) for pair in pairs], "growth_violation_count": len(pairs),
+        "growth_limit": 1.5, "maximum_aspect_ratio": 2.0,
+    }
+
+
+def junction(committed=True):
+    three = {"growth_violation_count": 1, "maximum_adjacent_element_growth": 1.6, "maximum_aspect_ratio": 2.0}
+    return {"attempted": True, "committed": committed, "junction_node_pairs": [[1, 2]], "face_ids": [30],
+            "moved_node_ids": [4, 7] if committed else [], "relaxation": 0.01, "initial_quality": three,
+            "final_quality": dict(three, growth_violation_count=0)}
+
+
+JUNCTION_MOVED = dict(junction(), junction_node_pairs=[[101, 102]], moved_node_ids=[104, 107])
+STRATEGIES = {"30": "outer_boundary_collar", "31": None}
+
+
+def renumbered(records, mesh=None):
+    mesh = mesh or _tri_mesh()
+    mesh.hybrid_diagnostics = {**_production_diagnostics(), **deepcopy(records)}
+    before = deepcopy(mesh.hybrid_diagnostics)
+    made = remap_mesh_ids(mesh, dict(TRI_NM), dict(TRI_EM))
+    assert mesh.hybrid_diagnostics == before and set(made.hybrid_diagnostics) == set(before)
+    check_renumbering(mesh)
+    return made.hybrid_diagnostics
+
+
+# Numbers 1 and 4 are elements of the published mesh and 77 is not. In a refused candidate
+# neither says anything about the published mesh.
+REFUSED = quality(pairs=[(1, 77, 1.9)], poor=[4, 77])
+
+
+def test_the_quality_of_a_refused_layout_keeps_its_own_numbers():
+    accepted = quality(pairs=[(1, 4, 1.4)], poor=[4], accepted=True)
+    selected = {"accepted": True, "selected_mesh": "native_fallback", "rejected_candidate": REFUSED,
+                "pre_s3_fallback": accepted, "accepted_fallback": accepted}
+    mesh = _tri_mesh()
+    mesh.structural_preparation = {"status": "applied", "structured_layout": {
+        "status": "rejected_fallback", "quality": deepcopy(selected)}}
+    made = renumbered({"structured_quality": selected}, mesh)["structured_quality"]
+    for record in (made, remap_mesh_ids(mesh, TRI_NM, TRI_EM).structural_preparation["structured_layout"]["quality"]):
+        assert record["rejected_candidate"] == REFUSED
+        for name in ("pre_s3_fallback", "accepted_fallback"):
+            assert record[name]["growth_violation_pairs"] == [[11, 14, 1.4]]
+            assert record[name]["poor_element_ids"] == [14]
+    # The same number twice over does not make a stale published record acceptable.
+    selected["accepted_fallback"] = REFUSED
+    with pytest.raises(MeshError, match="stale"):
+        renumbered({"structured_quality": selected})
+
+
+def test_a_refused_attempt_keeps_the_numbers_of_its_own_mesh():
+    rejected = {"method": "structured", "status": "rejected", "error_type": "S3QualityError", "reason": "angles",
+                "problem_element_ids": [4, 77]}
+    record = {"contract_id": "ANYMESHER_AUTOMATIC_RECOVERY_V1", "status": "ready", "mesh_validity": "VALID",
+              "selected_method": "native", "solver_admission": "READY", "quality_warnings": [],
+              "element_families": {"quads": 1, "triangles": 1, "beams": 1, "couplings": 1},
+              "attempts": [rejected, {"method": "native", "status": "selected"}]}
+    assert renumbered({"automation": record})["automation"] == record
+    rejected["problem_element_ids"] = ["77"]
+    with pytest.raises(MeshError):
+        renumbered({"automation": record})
+
+
+def test_a_candidate_repaired_in_place_is_renumbered_with_the_mesh():
+    record = {"reason": "declared_junction_growth_transition", "aligned_selected_strategy_by_face": STRATEGIES,
+              "initial_quality": quality(pairs=[(1, 4, 1.6)]), "accepted_quality": quality(accepted=True),
+              "repair": junction()}
+    made = renumbered({"alignment_candidate_repaired": record, "junction_growth_repair": junction()})
+    assert made["junction_growth_repair"] == JUNCTION_MOVED
+    assert made["alignment_candidate_repaired"] == {
+        **record, "initial_quality": quality(pairs=[(11, 14, 1.6)]), "repair": JUNCTION_MOVED}
+
+
+def test_a_candidate_made_again_keeps_the_numbers_of_the_first_one():
+    record = {"reason": "local_collar_transition_refinement", "aligned_selected_strategy_by_face": STRATEGIES,
+              "initial_quality": REFUSED, "accepted_quality": quality(pairs=[(1, 4, 1.4)], accepted=True)}
+    made = renumbered({"alignment_candidate_repaired": record})["alignment_candidate_repaired"]
+    assert made == {**record, "accepted_quality": quality(pairs=[(11, 14, 1.4)], accepted=True)}
+
+
+REJECTED = {
+    "reason": "whole_mesh_quality_regression", "aligned_selected_strategy_by_face": STRATEGIES,
+    "aligned_quality": REFUSED, "refined_aligned_quality": REFUSED,
+    "accepted_baseline_quality": quality(pairs=[(1, 4, 1.4)], accepted=True),
+    "comparison": {
+        "rejection_metrics": ["element_growth"], "aligned_violation_counts": {"minimum_angle": 0},
+        "baseline_violation_counts": {"minimum_angle": 0}, "aligned_growth_violation_count": 1,
+        "baseline_growth_violation_count": 0, "aligned_maximum_adjacent_element_growth": 1.6,
+        "baseline_maximum_adjacent_element_growth": 1.4},
+    # The attempt on the refused candidate: nodes 1 and 2 here are its own.
+    "repair": junction(committed=False),
+}
+GROWTH_LIMITED = {"reason": "native_fallback_element_growth", "rejected_fallback_quality": REFUSED,
+                  "accepted_quality": quality(poor=[4], accepted=True)}
+FAN = {"kind": "planar_growth_fan", "attempted": True, "committed": True, "replaced_quads": {4: [4]},
+       "new_node_ids": [7], "iterations": 1, "initial_growth_violation_count": 2,
+       "final_quality": quality(accepted=True)}
+
+
+def test_the_records_of_a_replaced_candidate_are_carried():
+    made = renumbered({"alignment_candidate_rejected": REJECTED, "growth_limited_native_candidate": GROWTH_LIMITED,
+                       "planar_growth_fan_repair": FAN})
+    assert made["alignment_candidate_rejected"] == {
+        **REJECTED, "accepted_baseline_quality": quality(pairs=[(11, 14, 1.4)], accepted=True)}
+    assert made["growth_limited_native_candidate"] == {
+        **GROWTH_LIMITED, "accepted_quality": quality(poor=[14], accepted=True)}
+    assert made["planar_growth_fan_repair"] == {**FAN, "replaced_quads": {14: [14]}, "new_node_ids": [107]}
+    # Reopened from a file, the keys are text and stay text.
+    text = renumbered({"planar_growth_fan_repair": {**FAN, "replaced_quads": {"4": [4]}}})
+    assert text["planar_growth_fan_repair"]["replaced_quads"] == {"14": [14]}
+
+
+CORNERS = {"aspect_limit": 5.0, "above_aspect_limit": 0, "max_aspect_ratio": 1.4, "max_aspect_element": 4,
+           "min_angle": 45.0, "min_angle_element": 4}
+POLICY = {"fallback_faces": [30], "faces": {30: {
+    "source_face": 30, "requested": "triangle-only", "attempted": ["native-triangles"], "method": "native-triangles",
+    "reason": None, "quads": 0, "triangles": 1, "quad_area_fraction": 0.0,
+    "corner_quality": {"quads": None, "triangles": CORNERS}}}}
+STRICT = {"num_shell_elements": 2, "max_aspect_ratio": 1.4, "mean_aspect_ratio": 1.2, "max_warp": 0.0,
+          "min_scaled_jacobian": 0.9, "min_angle": 45.0, "max_angle": 90.0, "poor_element_ids": [4], "warnings": []}
+NEIGHBOUR = {"1": {
+    "selected": True, "flips": 1, "attempted_flips": 1, "queue_visits": 9, "initial_score": (0, 3, 2.0, -0.4),
+    "final_score": (0, 0, 1.5, -0.6), "coordinates_changed": False, "moved_nodes": 0, "smoothing_iterations": 0,
+    "attempted_smoothing_iterations": 3, "protected_coordinates_changed": False}}
+# Geometry entities, counts and text; number 1 names no node or element in any of them.
+KEPT = {
+    "geometry_approximation_error": 0.01, "ring_stations_fallback": "refused with rings",
+    "boundary_beam_edges": [1, 20],
+    "curved_beam_b3": {"contract": "straight_sided_b3_chord_midside", "edges": [1], "shell_midsides": "source_arc",
+                       "beam_midsides": "chord_midpoint_of_beam_end_nodes"},
+    "planar_imprint": {"regions": 1, "web_faces": 0, "prepared_faces": 1, "graded_chains": 0, "cancelled_seams": 1,
+                       "subdivided_regions": 0},
+    "imprint_sizing": {"mapped_elements_before": 4, "mapped_elements_after": 1, "changed_edges": 1,
+                       "compatibility_sweeps": 1},
+    "seeding_release": {"released_faces": [1], "reason": "no solution"},
+    "cylindrical_shared_boundary_final_repair": NEIGHBOUR,
+    "automatic_fallback": {"requested": "auto", "selected": "quad_first", "reason": "too many", "estimated": 10,
+                           "maximum": 4, "refusal_seconds": 0.1, "seam_policy": None},
+}
+
+
+def test_element_statistics_name_the_mesh_and_geometry_records_do_not():
+    made = renumbered({"element_policy": POLICY, "strict_shell_quality": STRICT, **KEPT})
+    assert made["element_policy"]["faces"][30]["corner_quality"]["triangles"] == {
+        **CORNERS, "max_aspect_element": 14, "min_angle_element": 14}
+    assert made["strict_shell_quality"] == {**STRICT, "poor_element_ids": [14]}
+    assert {name: made[name] for name in KEPT} == KEPT
+
+
+SCOPE = {"outer_boundary": "evaluated", "hole_boundary": "skipped_declared_junction_interface"}
+FACE = {
+    "requested_backend": "auto", "selected_backend": "python", "actual_backend": "python", "fallback_reason": None,
+    "declared_junction_alignment_scope": SCOPE, "complex_geometry": {"alignment_scope": SCOPE},
+    "boundary_collar_skip_reason": "declared_junction_only_boundary", "plate_region_faces": [30, 1],
+    "chart_fallback": {"from": "physical_metric", "to": "parameter", "reason": "missed"},
+    "cylindrical_material_chart": {
+        "chart": "owner_certified_patch_physical_lengths", "circumferential_length": 2.0, "axial_length": 1.0,
+        "protected_seeds": "existing_global_edge_registry", "periodic_topology": "nonperiodic_owner_patch",
+        "owner_contract": "patch"},
+    "cylindrical_shared_boundary_repair": NEIGHBOUR,
+}
+
+
+def test_what_a_face_says_about_its_own_candidates_is_kept():
+    faces = {30: {**FACE, "structured_action": "native", "working_face_ids": [1], "working_face_diagnostics": [FACE]}}
+    assert renumbered({"triangulation_backend_by_face": faces})["triangulation_backend_by_face"] == faces
+
+
+def _change(path, value):
+    def edit(records):
+        for key in path[:-1]:
+            records = records[key]
+        if value is KeyError:
+            del records[path[-1]]
+        else:
+            records[path[-1]] = value
+    return edit
+
+
+ALL = {"alignment_candidate_rejected": REJECTED, "growth_limited_native_candidate": GROWTH_LIMITED,
+       "planar_growth_fan_repair": FAN, "junction_growth_repair": junction(), "element_policy": POLICY,
+       "strict_shell_quality": STRICT, **KEPT, "triangulation_backend_by_face": {30: FACE},
+       "alignment_candidate_repaired": {
+           "reason": "declared_junction_growth_transition", "aligned_selected_strategy_by_face": STRATEGIES,
+           "initial_quality": quality(), "accepted_quality": quality(accepted=True), "repair": junction()}}
+MALFORMED = {
+    # An unknown field may name nodes or elements, so it is refused wherever it stands.
+    **{f"unknown field in {name}": _change((*name.split("/"), "patch_node_ids"), [1]) for name in (
+        "alignment_candidate_rejected", "alignment_candidate_rejected/aligned_quality",
+        "alignment_candidate_rejected/comparison", "alignment_candidate_rejected/repair",
+        "alignment_candidate_repaired", "alignment_candidate_repaired/repair",
+        "growth_limited_native_candidate", "growth_limited_native_candidate/rejected_fallback_quality",
+        "planar_growth_fan_repair", "junction_growth_repair", "element_policy", "strict_shell_quality",
+        "curved_beam_b3", "planar_imprint", "imprint_sizing", "seeding_release", "automatic_fallback",
+        "cylindrical_shared_boundary_final_repair/1")},
+    **{f"unknown field in the face's {name}": _change(
+        ("triangulation_backend_by_face", 30, *name.split("/"), "patch_node_ids"), [1]) for name in (
+            "complex_geometry", "declared_junction_alignment_scope", "chart_fallback", "cylindrical_material_chart")},
+    "unknown face field": _change(("triangulation_backend_by_face", 30, "patch_node_ids"), [1]),
+    "material region of a face without its source": _change(
+        ("triangulation_backend_by_face", 30, "material_region"), {"source_faces": [1]}),
+    # A record of the published mesh must name it.
+    "stale repair node": _change(("junction_growth_repair", "moved_node_ids"), [77]),
+    "stale junction pair": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 77]]),
+    "junction pair of three": _change(("junction_growth_repair", "junction_node_pairs"), [[1, 2, 3]]),
+    "stale fan triangle": _change(("planar_growth_fan_repair", "replaced_quads"), {4: [4, 77]}),
+    "fan of a remaining quad": _change(("planar_growth_fan_repair", "replaced_quads"), {1: [4]}),
+    "stale fan node": _change(("planar_growth_fan_repair", "new_node_ids"), [77]),
+    "stale accepted quality": _change(("growth_limited_native_candidate", "accepted_quality"), REFUSED),
+    "stale accepted baseline": _change(("alignment_candidate_rejected", "accepted_baseline_quality"), REFUSED),
+    "stale quality before moving points": _change(("alignment_candidate_repaired", "initial_quality"), REFUSED),
+    "stale poor element": _change(("strict_shell_quality", "poor_element_ids"), [77]),
+    "beam as the worst corner": _change(
+        ("element_policy", "faces", 30, "corner_quality", "triangles", "min_angle_element"), 2),
+    # A refused candidate's record is kept, not trusted blindly.
+    "malformed refused pair": _change(
+        ("alignment_candidate_rejected", "aligned_quality", "growth_violation_pairs"), [[1, 2]]),
+    "negative refused element": _change(
+        ("alignment_candidate_rejected", "aligned_quality", "poor_element_ids"), [-1]),
+    "unknown count in a refused record": _change(
+        ("growth_limited_native_candidate", "rejected_fallback_quality", "worst_element"), 1),
+    "uncommitted junction repair": _change(("junction_growth_repair", "committed"), False),
+    "uncommitted fan": _change(("planar_growth_fan_repair", "committed"), False),
+    "another kind of fan": _change(("planar_growth_fan_repair", "kind"), "curved_growth_fan"),
+    "unknown reason": _change(("alignment_candidate_repaired", "reason"), "something else"),
+    "moved points without their repair": _change(("alignment_candidate_repaired", "repair"), KeyError),
+    "made again with a repair": _change(("alignment_candidate_repaired", "reason"), "local_collar_transition_refinement"),
+    "missing comparison": _change(("alignment_candidate_rejected", "comparison"), KeyError),
+    "list for the neighbour repair": _change(("cylindrical_shared_boundary_final_repair",), [{"nodes": [1]}]),
+    "not a number": _change(("geometry_approximation_error",), float("nan")),
+}
+
+
+def test_the_records_that_malformed_ones_start_from_are_accepted():
+    assert set(renumbered(ALL)) >= set(ALL)
+
+
+@pytest.mark.parametrize("change", MALFORMED.values(), ids=MALFORMED)
+def test_stale_malformed_and_unknown_records_are_still_refused(change):
+    records = deepcopy(ALL)
+    change(records)
+    mesh = _tri_mesh()
+    mesh.hybrid_diagnostics = {**_production_diagnostics(), **records}
+    for nodes, elements in ((TRI_NM, TRI_EM), ({n: n for n in TRI_NM}, {e: e for e in TRI_EM})):
+        with pytest.raises(MeshError):
+            remap_mesh_ids(mesh, dict(nodes), dict(elements))
+
+
+def test_shared_stations_of_a_frontal_face_name_nodes_of_the_mesh():
+    geometry = GeometryModel()
+    face = geometry.add_plate(geometry.add_points(((0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0))))
+    mesh = generate_hybrid_mesh(geometry, target_size=.4, strategy="native", recombine=False,
+                                native_options=NativeMeshingOptions(point_placement="frontal_delaunay"))
+    report = mesh.hybrid_diagnostics["triangulation_backend_by_face"][face]
+    check_renumbering(mesh)
+    node = min(mesh.nodes)
+    station = {"local_node_id": 0, "node_id": node, "edge_id": node, "station": (1, 2)}
+    for owner in (report, report["native_diagnostics"]):
+        owner["native_v2"] = {**owner["native_v2"], "shared_nodes": [station]}
+    nodes, elements = {n: n + 500 for n in mesh.nodes}, {e: e + 900 for e in mesh.tris}
+    made = remap_mesh_ids(mesh, nodes, elements).hybrid_diagnostics["triangulation_backend_by_face"][face]
+    for owner in (made, made["native_diagnostics"]):
+        assert owner["native_v2"]["shared_nodes"] == [{**station, "node_id": node + 500}]
+    for owner in (report, report["native_diagnostics"]):
+        for wrong in ({"node_id": 10 ** 6}, {"station": (1, 0)}, {"more": 1}):
+            owner["native_v2"]["shared_nodes"] = [{**station, **wrong}]
+            with pytest.raises(MeshError):
+                remap_mesh_ids(mesh, nodes, elements)
+        owner["native_v2"]["shared_nodes"] = [station]
+    remap_mesh_ids(mesh, nodes, elements)
+
+
+def test_every_record_that_names_the_mesh_is_recomputed_after_a_splice():
+    for name in ("alignment_candidate_repaired", "alignment_candidate_rejected", "growth_limited_native_candidate",
+                 "junction_growth_repair", "planar_growth_fan_repair", "growth_point_repair", "element_policy",
+                 "strict_shell_quality", "triangulation_backend_by_face"):
+        assert f"hybrid_diagnostics.{name}" in MESH_ID_BEARING_METADATA
+        assert f"hybrid_diagnostics.{name}" in SPLICE_RECOMPUTE_METADATA

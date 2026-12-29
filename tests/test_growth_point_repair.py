@@ -591,6 +591,11 @@ def test_a_refused_mesh_is_made_again_within_every_limit(size, stage):
     assert record["committed"] and record["candidate"] == stage and record["moved_node_ids"]
     assert _structured_quality_report(result.mesh, StructuredMeshingOptions.create(options))["accepted"]
     assert len(result.mesh.quads) > len(result.mesh.tris)
+    refused_layout = result.mesh.structural_preparation["structured_layout"]["quality"].get("rejected_candidate")
+    assert (refused_layout is not None) == (stage == "growth_limited")
+    assert refused_layout is None or refused_layout["growth_violation_pairs"]
+    from _renumbering import check_renumbering
+    assert "hybrid_diagnostics.growth_point_repair.moved_node_ids[]" in check_renumbering(result.mesh)
 
 
 def test_a_repair_that_does_not_reach_the_limits_is_refused():

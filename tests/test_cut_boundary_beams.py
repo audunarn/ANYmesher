@@ -35,6 +35,8 @@ def test_cut_beam(saddle, independent):
     elements = mesh.elements_of_edge[edge]
     assert mesh.elements_of_member[member] == elements[::-1]
     assert edge in mesh.hybrid_diagnostics["curved_beam_b3"]["edges"]
+    from _renumbering import check_renumbering
+    check_renumbering(mesh)
     mesh.hybrid_diagnostics.clear()
     stations = [mesh.beams[e][0] for e in elements] + [mesh.beams[elements[-1]][-1]]
     if independent:
