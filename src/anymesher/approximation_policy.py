@@ -137,7 +137,8 @@ def resolve_geometry_approximation(geometry, faces=None, *, geometry_approximati
                 chosen=replace(chosen,adaptation='scale')
             result = _automatic(chosen, scale)
             if joints:
-                pairs=require_unjoined_faces_apart(geometry,selected,result.effective_error,cancellation_check)
+                pairs=require_unjoined_faces_apart(geometry,selected,result.effective_error,cancellation_check,
+                    around=clearance)
                 result=replace(result,section_joint_edges=joints,unjoined_face_pairs=pairs)
             if chosen.adaptation=='local':
                 from anygeometry.local_approximation_field import query_local_approximation_field

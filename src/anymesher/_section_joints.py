@@ -39,9 +39,11 @@ def section_joint_edges(geometry, faces):
     return tuple(sorted(edge for edge, kinds in around.items() if {'flat', 'nurbs'} <= kinds))
 
 
-def require_unjoined_faces_apart(geometry, faces, error, cancellation_check=None):
+def require_unjoined_faces_apart(geometry, faces, error, cancellation_check=None, *, around=None):
     """Prove every two of ``faces`` without a common edge farther apart than twice ``error``; the number of such pairs.
 
+    ``around``: more faces that ``faces`` must keep clear of. One with an edge of ``faces`` is refused: how its elements
+    meet theirs is only checked in one mesh.
     Each point of an accepted cell is within ``error`` of its own face, so their meshes cannot touch. The owner's proof
     takes a face by its edges, which may lie off the surface by the model's surface residual; that is added."""
     from anygeometry._whole_face_reach import apart, face_body
@@ -49,9 +51,17 @@ def require_unjoined_faces_apart(geometry, faces, error, cancellation_check=None
     distance = 2*(float(error)+residual)
     edges = {face: {int(use.edge) for loop in (geometry.faces[face].loop, *geometry.faces[face].holes) for use in loop}
              for face in faces}
+    selected = set(faces)
+    edges.update((face, {int(use.edge) for loop in (geometry.faces[face].loop, *geometry.faces[face].holes) for use in loop})
+                 for face in around or () if face not in selected)
     bodies, pairs = {}, 0
     for first, second in combinations(sorted(edges), 2):
+        if not selected.intersection((first, second)):
+            continue
         if edges[first] & edges[second]:
+            if not selected.issuperset((first, second)):
+                raise MeshError(f'faces {first} and {second} have a common edge and must be meshed together beside a '
+                                'plate-to-shell joint')
             continue
         check_stage(cancellation_check, 'clearance of faces without a common edge')
         for face in (first, second):

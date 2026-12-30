@@ -145,6 +145,20 @@ def test_a_face_without_a_common_edge_must_be_further_away_than_twice_the_error(
             resolve_geometry_approximation(model, faces)
 
 
+def test_faces_around_the_meshed_ones_are_kept_clear_of_too(cut):
+    model = shell_and_plate(((4., 0., 0.), (4., 1., 0.), (4., 1., 1.), (4., 0., 1.)))
+    faces = tuple(sorted(model.faces))
+    alone = next(f for f in faces if not any(len(model.faces_using_edge(use.edge)) > 1 for use in model.faces[f].loop))
+    rest = tuple(f for f in faces if f != alone)
+    pairs = [resolve_geometry_approximation(model, rest, clearance_faces=c).unjoined_face_pairs for c in (rest, faces)]
+    assert pairs[1] == pairs[0]+len(rest)
+    joint = joints.section_joint_edges(model, faces)[0]
+    two = tuple(sorted((next(f for f in rest if type(model.faces[f].surface).__name__ == name and f in model.faces_using_edge(joint))
+                        for name in ('Plane', 'NurbsSurface'))))
+    with pytest.raises(MeshError, match='must be meshed together'):
+        resolve_geometry_approximation(model, two, clearance_faces=faces)
+
+
 def test_a_mesh_that_crosses_away_from_the_joint_is_refused(cut):
     from anymesher.approximation_policy import _record_approximation
     resolution = resolve_geometry_approximation(cut, tuple(sorted(cut.faces)))
