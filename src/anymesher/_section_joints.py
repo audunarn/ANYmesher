@@ -147,12 +147,20 @@ def _only_common(points, first, second):
     distinct[:, 3] = first[:, 3] != first[:, 2]
     shared = same.any(axis=2) & distinct
     number = shared.sum(axis=1)
+    # two opposite corners of a four-sided element: the way between them is inside its hull, not an edge of it
+    other = same.any(axis=1)
+    other[:, 3] &= second[:, 3] != second[:, 2]
+    number[(number == 2) & (_opposite(shared, first) | _opposite(other, second))] = 9
     good = np.zeros(len(first), dtype=bool)
     for count, proof in ((0, _apart), (1, _apart_at_a_corner), (2, _apart_at_an_edge)):
-        rows = np.flatnonzero(number == count)                                  # three common corners: never proved
+        rows = np.flatnonzero(number == count)                                  # three common corners or two opposite ones: never proved
         if len(rows):
             good[rows] = proof(points, first[rows], second[rows], shared[rows])
     return good
+
+
+def _opposite(shared, rows):
+    return (rows[:, 3] != rows[:, 2]) & (shared[:, 0] & shared[:, 2] | shared[:, 1] & shared[:, 3])
 
 
 def _apart(points, first, second, _shared):
