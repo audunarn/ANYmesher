@@ -644,3 +644,41 @@ def test_scalar_reply_is_strict(bad):
     good = pb._scalar_reply((np.zeros(3), (0.5, 0.5), 0.0))
     assert good[1] == (0.5, 0.5)
     assert pb._scalar_reply((np.zeros(3), (0.0, 1.0), 0.0))[1] == (0.0, 1.0)  # bounds are inclusive
+
+
+def test_native_spawn_ordered_projection_parity_and_scalar_consumption(monkeypatch):
+    """Exercise the actual contained spawn pool with the native geometry install."""
+    if anygeometry.backend_info()["backend"] != "native" or not pb._projection_runtime._supported():
+        pytest.skip("requires a native ANYgeometry install on standard CPython")
+    identity = pb._identity()
+    assert identity is not None and identity[4] == "native"
+    geometry, mesh, faces = cylinders_fixture(2)
+    doc = anygeometry.to_dict(geometry)
+    jobs = []
+    for i in (1, 0):
+        a, b = centroid(mesh, 3 * i + 1), centroid(mesh, 3 * i + 2)
+        jobs.append((doc, identity, [(faces[i], [a, np.stack([b, a]), np.stack([a])])]))
+    results = pb.run_projection_jobs(jobs, lambda label: None)
+    assert results is not None
+    for (_, _, entries), result in zip(jobs, results, strict=True):
+        (face, requests), = entries
+        (returned_face, rows), = result
+        assert returned_face == face
+        for request, row in zip(requests, rows, strict=True):
+            project = geometry.project_to_face if request.ndim == 1 else geometry.project_to_face_many
+            expected = project(face, request)
+            for actual, serial in zip(row, expected, strict=True):
+                assert np.shape(actual) == np.shape(serial)
+                assert np.asarray(actual).tobytes() == np.asarray(serial).tobytes()
+
+    monkeypatch.setattr(pb, "MIN_SINGLES", 2)
+    requests = requests_all(mesh)
+    replies = pb.prefetch_scalar_projections(geometry, requests, poll=lambda label: None, environ=ENV)
+    assert replies is not None
+    for face, point in reversed(requests):
+        got = replies.take_scalar(geometry, face, point)
+        expected = geometry.project_to_face(face, point)
+        assert got is not None
+        for a, b in zip(got, expected, strict=True):
+            assert np.asarray(a).tobytes() == np.asarray(b).tobytes()
+        assert replies.take_scalar(geometry, face, point) is None

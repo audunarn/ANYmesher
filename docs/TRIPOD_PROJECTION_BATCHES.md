@@ -14,7 +14,44 @@ Three phases may precompute answers. The parent still owns the decisions, includ
 | Repair | Initial single-row projections of eligible quad corners, only when the whole-face screen does not serve the repair (customised owner or context) | 4,096 positions and two eligible faces |
 | S3 | Scalar centroid projections for ordinary cylinders in the full owner pass, except full-turn cylinders with one boundary loop (ANYgeometry answers those faster than a worker starts) | 4,096 positions and two eligible faces |
 
-A phase with more than 400,000 eligible points stays serial. A smaller eligible set still requires the standard geometry model, Python backend, supported projection methods and compatible context. Unsupported configurations, custom methods and open geometry edits use the existing owner path. Each reply is consumed at most once, at the original call site. The live owner and query must still match, including the model ID, committed revision, tolerance, face and exact float64 coordinates. The first triangle-only pass and certified UV inputs keep their original routes.
+A phase with more than 400,000 eligible points stays serial. A smaller eligible set still requires the standard geometry model, an eligible geometry backend, supported projection methods and compatible context. Unsupported configurations, custom methods and open geometry edits use the existing owner path. Each reply is consumed at most once, at the original call site. The live owner and query must still match, including the model ID, committed revision, tolerance, face and exact float64 coordinates. The first triangle-only pass and certified UV inputs keep their original routes.
+
+### Cancellation and refusal
+
+The process pool bounds cleanup. Python geometry on a free-threaded build
+uses cooperative thread cancellation between batches. Shutdown waits for
+any active owner call to finish and has no time limit. The S3 scalar pass
+has no per-query cancellation callback. Its pool still checks for worker
+failures. Unexpected exceptions while constructing rim requests can surface
+during prefetch, before the original serial loop.
+
+### Native ANYgeometry eligibility
+
+The Python geometry backend retains both pool modes. Native geometry can use
+the spawn pool on standard GIL-enabled CPython. Free-threaded builds stay
+serial for native geometry even if an extension has enabled the GIL. The
+current ANYgeometry core targets the stable ABI. Use separate compatible
+installations for standard and free-threaded interpreters. An unloadable
+geometry extension remains an import error.
+
+For either backend, spawned workers must match the parent's geometry Python
+sources and mesher projection sources. With native geometry they must also
+match interpreter, ABI, core build and path, binary contents and loaded
+entry points. The native proof checks the core's build_info method against
+the public backend report and checks the five kernel bindings. ANYgeometry
+selects its own backend. Keep installed files stable throughout a run. Job boundaries check
+file contents and live bindings. Per-query checks use in-memory bindings
+only. Unknown builds, missing evidence or a mismatch decline prefetch.
+The worker validates its independent model and keeps the original query
+order. A worker that loses its runtime identity refuses the job.
+
+Verify with the projection batch suites and `tests/test_projection_runtime.py`.
+On the supported native install, require the two-worker spawn parity test
+in `tests/test_s3_projection_batches.py` to run without a skip. It compares
+ordered points, UVs and distances with serial owner calls. Also verify the
+Python backend separately. The two-worker fixture passed with ANYgeometry
+985ccb8e on standard CPython 3.14.2 for Windows. This check covers two
+small cylinders. Full mesh equivalence and native worker timings remain open.
 
 If an ordinary speculative query refuses, the entire speculative set is discarded. The original ordered calls reproduce the authoritative result or refusal. Cancellation, a crashed worker, a pool failure or incomplete cleanup aborts the operation. No worker publishes a mesh.
 

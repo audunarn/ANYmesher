@@ -19,7 +19,9 @@ boundary can say so: it turns an ordinary ``Exception`` into the payload-free
 lifecycle/transport failure (begin, submit, drain, end, a cancelled task),
 cancellation and teardown errors always propagate (``MeshError`` for the
 pool failures, the caller's own exception for cancellation, with cleanup
-evidence attached) after bounded disposal: never a serial retry.  Only a
+evidence attached) after pool disposal: never a serial retry. Process cleanup
+has a deadline. Thread cancellation is cooperative between batches and
+shutdown waits for in-flight calls, with no wall-time guarantee. Only a
 startup containment refusal declines before any work.  A daemon/child process
 never owns a pool or thread route.
 
@@ -49,6 +51,7 @@ import numpy as np
 import anygeometry
 from anygeometry import GeometryModel
 
+from . import _projection_runtime
 from . import charts as _charts
 from ._projection_options import ENV_WORKERS, requested_workers  # noqa: F401  (re-exported)
 from .charts import ChartProjection, FaceChart
@@ -180,7 +183,14 @@ def _scalar_native():
 
 def _backend():
     try:
-        return anygeometry.backend_info()["backend"]
+        info = anygeometry.backend_info()
+        name = info["backend"]
+        if name == "native":
+            if not _gil_enabled() or not _projection_runtime.matches(anygeometry, info):
+                return None
+        elif name != "python" or _projection_runtime.native_loaded(anygeometry):
+            return None
+        return name
     except Exception:
         return None
 
@@ -203,13 +213,27 @@ def _print(function):
 def _identity():
     """Portable runtime/backend/native fingerprint, or None when not trustworthy."""
     native, backend = _native(), _backend()
-    if native is None or backend != "python":
+    if native is None or backend not in ("python", "native"):
         return None
+    extra = ()
+    if backend == "native":
+        scalar_methods = _scalar_native()
+        if scalar_methods is None:
+            return None
+        runtime = _projection_runtime.fingerprint(native + scalar_methods)
+        if runtime is None:
+            return None
+        extra = (runtime,)
+    elif _gil_enabled():
+        sources = _projection_runtime.source_identity()
+        if sources is None:
+            return None
+        extra = (sources,)
     scalar = vars(GeometryModel).get(_SCALAR[0])  # the scalar requests run it in the worker
     return (getattr(anygeometry, "__version__", None), getattr(anygeometry, "__file__", None),
             sys.version, np.__version__, backend, tuple(map(_print, native)),
             tuple(getattr(sys.modules.get(m), "__file__", None) for m in (_MODEL, _CHARTS, _DOMAIN)),
-            _print(scalar) if type(scalar) is FunctionType else None)
+            _print(scalar) if type(scalar) is FunctionType else None) + extra
 
 
 def _portable(value) -> bool:
@@ -361,6 +385,8 @@ def _project_job(payload, cancellation_check=None):
             else:
                 rows.append(_arrays(method(face_id, points), len(points)))
         out.append((face_id, rows))
+    if _ambient() or _identity() != identity:
+        raise MeshError("projection worker runtime changed during projection")
     return out
 
 
@@ -412,7 +438,7 @@ def _state(owner):
     # Static class/instance dict checks only: no descriptor, __getattr__ or property is called.
     # A live transaction can change geometry without advancing the committed
     # revision. Match the S3 deferral and publication guards even at consumption.
-    if (backend != "python" or klass is not GeometryModel
+    if (backend not in ("python", "native") or klass is not GeometryModel
             or vars(owner).get("_transaction_journal") is not None
             or vars(klass).get(_NAMES[-1]) is not native[0]
             or _shadowed(owner, *_NAMES)
@@ -487,7 +513,8 @@ def _scalar_state(owner):
     if _scalar_native() is None or _native() is None:
         return None
     backend = _backend()  # a backend change between prefetch and consumption differs the state
-    if backend != "python" or not all(_native_bound(owner, n, GeometryModel) for n in _SCALAR):
+    if (backend not in ("python", "native")
+            or not all(_native_bound(owner, n, GeometryModel) for n in _SCALAR)):
         return None
     return (id(owner), str(owner.model_id), int(owner.revision), owner.tolerance, backend)
 
@@ -751,6 +778,7 @@ def _run_processes(jobs, poll):
                 else:
                     results[index] = value
             if declined:
+                _require_alive(pool)  # a crash during drain takes precedence over refusal
                 raise _Declined("a projection worker refused the speculative set")
             poll(_LABEL)
         _require_alive(pool)  # a crash after the last answer is still a crash
@@ -903,7 +931,7 @@ def _fetch(geometry, owner, state, state_of, entries, sizes, workers, poll):
             return None
         document = anygeometry.to_dict(owner)
         identity = _identity()
-        if identity is None or not _portable(document):
+        if identity is None or identity[4] != state[-1] or not _portable(document):
             return None
         jobs = [(document, identity, [entries[i] for i in group]) for group in partition(sizes, workers)]
     except Exception:
