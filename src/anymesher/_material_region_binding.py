@@ -2082,7 +2082,32 @@ def _station_balance_splits(geometry, owner_stations, maximum_gradation):
     return tuple(sorted(splits))
 
 
-def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None,quadratic_free=False,cut_stations=None):
+class _StationBalanceExhausted(MeshError):
+    """The halving of long boundary pieces did not settle within its rounds."""
+
+
+def _balanced_station_union(*arguments, report, **options):
+    """``_prepare_curvilinear_station_union`` with the default gradation, and with 2 where that does not settle.
+
+    A piece longer than the limit times its neighbour is halved. With 2 the half is still the longer of the two, so the
+    shortest piece of the network never gets shorter and the rounds end. With 1.5 a piece 1.6 times longer than its
+    neighbour becomes the shorter one, 0.8 of it, which can make the next neighbour too long, and so on without end. The
+    second plan starts from the first stations, with an allowance of its own and a quarter of the rounds, so that a
+    refusal stays about as quick. ``report`` gets the two limits when the second one is used."""
+    try:
+        return _prepare_curvilinear_station_union(*arguments, maximum_gradation=1.5, **options)
+    except _StationBalanceExhausted as error:
+        refusal = error
+    try:
+        stations = _prepare_curvilinear_station_union(*arguments, maximum_gradation=2., _rounds=lambda depth: depth//4, **options)
+    except _StationBalanceExhausted:
+        raise refusal from None
+    report.update(requested=1.5, used=2., reason='balancing with the requested gradation did not settle')
+    return stations
+
+
+def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None,quadratic_free=False,cut_stations=None,
+                                       _rounds=lambda depth: depth):
     """Authenticate a complete shared plan before allocating any boundary IDs."""
     from .hybrid import _station_parameters
     from contextlib import nullcontext
@@ -2108,6 +2133,8 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
             requested=_pair_sampling_parameters(binding,own,shared_parameters)
             for edge,targets in binding.prepare_curvilinear_seed(requested,cancellation_check).items():
                 shared_parameters.setdefault(edge,set()).update(targets)
+        if maximum_gradation is not None:
+            depth_limit=_rounds(depth_limit)
         for round_number in range(1 if maximum_gradation is None else depth_limit+1):
             owner_stations={}
             for binding in bindings:
@@ -2124,7 +2151,7 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
                 for binding in bindings: binding.validate(None)
                 return owner_stations
             if round_number == depth_limit:
-                raise MeshError('boundary station balancing qualification depth exhausted')
+                raise _StationBalanceExhausted('boundary station balancing qualification depth exhausted')
             for edge,parameter in splits: shared_parameters[edge].add(parameter)
             # Every numerical split is processed by fresh owner sampling under
             # this ONE operation allowance, before any shared registry exists.

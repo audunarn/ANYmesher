@@ -533,6 +533,8 @@ def generate_hybrid_mesh_result_parallel(
             any(face_requires_curvilinear(geometry,face) for face in selected))
     if active_local:
         return _serial(geometry,options,'live local approximation field requires serial owner context')
+    if getattr(resolution,'section_joint_edges',()):
+        return _serial(geometry,options,'plate-to-shell joints are checked on the whole mesh')
     if parallel.executor is not None and parallel.pool_lease is not None:
         raise ValueError(
             "pass either executor or pool_lease to ParallelOptions, not both"

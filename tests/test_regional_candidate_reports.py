@@ -223,6 +223,7 @@ KEPT = {
     "imprint_sizing": {"mapped_elements_before": 4, "mapped_elements_after": 1, "changed_edges": 1,
                        "compatibility_sweeps": 1},
     "seeding_release": {"released_faces": [1], "reason": "no solution"},
+    "boundary_station_gradation": {"requested": 1.5, "used": 2.0, "reason": "not settled"},
     "cylindrical_shared_boundary_final_repair": NEIGHBOUR,
     "automatic_fallback": {"requested": "auto", "selected": "quad_first", "reason": "too many", "estimated": 10,
                            "maximum": 4, "refusal_seconds": 0.1, "seam_policy": None},
@@ -286,7 +287,8 @@ MALFORMED = {
         "alignment_candidate_repaired", "alignment_candidate_repaired/repair",
         "growth_limited_native_candidate", "growth_limited_native_candidate/rejected_fallback_quality",
         "planar_growth_fan_repair", "junction_growth_repair", "element_policy", "strict_shell_quality",
-        "curved_beam_b3", "planar_imprint", "imprint_sizing", "seeding_release", "automatic_fallback",
+        "curved_beam_b3", "planar_imprint", "imprint_sizing", "seeding_release", "boundary_station_gradation",
+        "automatic_fallback",
         "cylindrical_shared_boundary_final_repair/1")},
     **{f"unknown field in the face's {name}": _change(
         ("triangulation_backend_by_face", 30, *name.split("/"), "patch_node_ids"), [1]) for name in (
