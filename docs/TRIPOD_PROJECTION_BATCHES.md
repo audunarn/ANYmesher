@@ -51,7 +51,7 @@ in `tests/test_s3_projection_batches.py` to run without a skip. It compares
 ordered points, UVs and distances with serial owner calls. Also verify the
 Python backend separately. The two-worker fixture passed with ANYgeometry
 985ccb8e on standard CPython 3.14.2 for Windows. This check covers two
-small cylinders. Full mesh equivalence and native worker timings remain open.
+small cylinders. See the [four-configuration check](#four-configuration-tripod-check) for the larger case.
 
 If an ordinary speculative query refuses, the entire speculative set is discarded. The original ordered calls reproduce the authoritative result or refusal. Cancellation, a crashed worker, a pool failure or incomplete cleanup aborts the operation. No worker publishes a mesh.
 
@@ -162,3 +162,28 @@ All five failing IDs reproduced with matching causes on unchanged `793e946`, on 
 | Two thin-volume reuse tests | The historical frozen study inputs described in [Testing](TESTING.md) were unavailable. No replacement was generated. |
 
 The observed differences in failure logs were source line offsets in `hybrid.py` and time-dependent receipt fields. The unchanged policy, tolerance and refusal checks stayed in force.
+
+
+## Four-configuration tripod check
+
+The [recorded revisions](CPP_CORE.md#resuming-the-c-migration) used the
+same native ANYmesher wheel with the default Python mapped kernel. The
+offscreen ANYfem test above used target size 0.5, method recovery, eight
+planner threads, single-threaded BLAS and the original 1,000 s guard.
+Change only the projection worker count and the ANYgeometry backend.
+Keep the native extension isolated from the free-threaded planner.
+
+| Geometry backend | Serial | Eight projection workers |
+| --- | ---: | ---: |
+| Python | 753.4 s | 350.0 s |
+| Native | 761.1 s | 360.6 s |
+
+Each cell is a single observation on a shared host. Both parallel runs
+used eight processes and 1,512 batches. The improvement tracked projection
+concurrency. The small backend differences are inconclusive.
+
+All four runs adopted the same plan and produced identical ordered
+projection records. All 28 serialized mesh fields agreed after normalizing
+two verified per-run geometry UUID references and excluding the elapsed
+intersection-application time. No coordinates were rounded. Aspect and
+warp warnings remained and the meshes reported `certifiable=false`.

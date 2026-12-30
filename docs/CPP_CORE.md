@@ -51,8 +51,8 @@ samples and results and int64 offsets. The adapter copies the Coons output
 into writable storage for mesh node views. A cancelled call publishes no
 result to its caller. Verify this route with the standalone core tests,
 `tests/test_mapped_cpp.py` and `tests/test_mapped_batch_contract.py` in
-fresh required-native and disabled-native environments. Numerical equivalence
-and performance remain unverified.
+fresh required-native and disabled-native environments. See the [restart notes](#resuming-the-c-migration)
+for the scope of completed checks.
 
 ## Storage and publication
 
@@ -145,3 +145,35 @@ T3 snapshots, cancellation, validation, recombination, quality, and source
 distribution and installed-wheel tests. Preserve the frozen evidence and
 existing release gates. Static review does not establish numerical equivalence,
 performance or release readiness.
+
+
+## Resuming the C++ migration
+
+Development paused after the first mapped kernels and projection-worker
+integration. The reviewed source is in ANYmesher commit
+`ab95c0981803d654ad679acff03e8e6595c4fff7`, including the projection work
+in `95493542888f4cf603bb382163defc6c994afd15`. The corresponding dependencies
+were ANYgeometry `985ccb8ed8f40c9e4042539d0c9f94da3cf847d5` and ANYfem
+`3cd1fbb5647532a87a2ce0ebe0ce90eb917c5494`. A fresh clone and clean builds
+suffice. Keep local binaries and build directories out of the source tree.
+
+1. Use the revisions above to reproduce the baseline, or compare them with
+   current main before extending the code. Follow the build steps above.
+   Set `ANYMESHER_REQUIRE_NATIVE=1` for the native build and
+   `ANYMESHER_DISABLE_NATIVE=1` in a separate environment for the Python
+   control. Verify the imported paths and `anygeometry.backend_info()`.
+2. Recheck the mapped tests above and the projection cases in
+   `test_projection_runtime.py`, `test_quad_projection_batches.py`,
+   `test_repair_projection_batches.py` and `test_s3_projection_batches.py`.
+   Keep the existing refusal, cancellation and ordering checks.
+3. Before changing defaults, compare `mapped_kernel="python"` and
+   `mapped_kernel="native"` on the same representative Q4 and Q8 inputs.
+   Hold geometry backend, projection workers and thread counts fixed.
+   Verify coordinates, IDs, connectivity, quality and refusals before timing.
+
+The original Windows CPython 3.14.2 verification passed standalone CTest
+1/1, fresh build and wheel checks, and 2,765 selected pytest executions
+with 509 skips across configurations. These counts include overlapping
+selections. The [tripod comparison](TRIPOD_PROJECTION_BATCHES.md#four-configuration-tripod-check)
+kept the mapped kernel at its Python default. Performance of the opt-in
+C++ mapped path remains an open question. Release qualification is separate.
