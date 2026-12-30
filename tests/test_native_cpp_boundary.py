@@ -57,6 +57,31 @@ def _native_predicate_signs() -> tuple[int, int, int, int, int]:
     )
 
 
+@pytest.mark.parametrize("backend", ["python", "compiled"])
+@pytest.mark.parametrize("clockwise", [False, True])
+def test_incircle_raw_winding_and_normalized_oracle(monkeypatch, backend, clockwise):
+    if backend == "python":
+        monkeypatch.setattr(native_cpp, "_compiled", None)
+    elif not native_cpp.NATIVE_CPP_AVAILABLE:
+        pytest.skip("requires a compiled extension")
+
+    triangle = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0))
+    if clockwise:
+        triangle = triangle[::-1]
+    winding = -1 if clockwise else 1
+    # Exercise clear decisions and uncertain values one ULP from the circle.
+    for y, normalized in (
+        (0.0, 1),
+        (-2.0, -1),
+        (np.nextafter(-1.0, 0.0), 1),
+        (-1.0, 0),
+        (np.nextafter(-1.0, -np.inf), -1),
+    ):
+        point = (0.0, y)
+        assert np.sign(adaptive_incircle(*triangle, point)) == normalized
+        assert np.sign(native_cpp.incircle(*triangle, point)) == winding * normalized
+
+
 def test_python_fallback_orientation_and_incidence(monkeypatch) -> None:
     monkeypatch.setattr(native_cpp, "_compiled", None)
 
@@ -112,3 +137,45 @@ def test_compiled_batch_matches_scalar_predicate() -> None:
     np.testing.assert_allclose(
         native_cpp.orient2d_many(POINTS, TRIANGLES), expected, rtol=0.0, atol=0.0
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "compiled"])
+@pytest.mark.parametrize("invalid", [-1, np.iinfo(np.uint64).max])
+def test_negative_or_wrapped_triangle_rows_are_refused(monkeypatch, backend, invalid):
+    if backend == "python":
+        monkeypatch.setattr(native_cpp, "_compiled", None)
+    elif not native_cpp.NATIVE_CPP_AVAILABLE:
+        pytest.skip("requires a compiled extension")
+
+    rows = np.array([[0, 1, invalid]], dtype=np.uint64 if invalid > 0 else np.int64)
+    before = rows.copy()
+    with pytest.raises(IndexError, match="missing point"):
+        native_cpp.orient2d_many(POINTS, rows)
+    with pytest.raises(ValueError, match="negative index"):
+        native_cpp.triangle_edge_incidence(rows)
+    np.testing.assert_array_equal(rows, before)
+
+    empty = np.empty((0, 3), dtype=np.int64)
+    assert native_cpp.orient2d_many(POINTS, empty).shape == (0,)
+    assert native_cpp.triangle_edge_incidence(empty).shape == (0, 4)
+
+
+@pytest.mark.parametrize("backend", ["python", "compiled"])
+def test_batch_orientation_preserves_uncertain_signs_across_chunks(monkeypatch, backend):
+    if backend == "python":
+        monkeypatch.setattr(native_cpp, "_compiled", None)
+    elif not native_cpp.NATIVE_CPP_AVAILABLE:
+        pytest.skip("requires a compiled extension")
+
+    # n*n - (n-1)*(n+1) is one. Both products round to n*n in binary64.
+    n = 2.0**40
+    points = np.array([[0., 0.], [n, n - 1], [n + 1, n], [1., 0.], [0., 1.]])
+    special = np.array([[0, 1, 2], [0, 2, 1], [0, 1, 1]], dtype=np.int64)
+    expected = [native_cpp.orient2d(*points[row]) for row in special]
+    assert expected == [1.0, -1.0, 0.0]
+    rows = np.vstack((np.tile([0, 3, 4], (4095, 1)), special))
+    actual = native_cpp.orient2d_many(points, rows)
+    np.testing.assert_array_equal(actual[:-3], np.ones(4095))
+    np.testing.assert_array_equal(actual[-3:], expected)
+    if backend == "compiled":
+        assert native_cpp._compiled.orient2d_many(points, special) == expected

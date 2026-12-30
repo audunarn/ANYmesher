@@ -613,6 +613,11 @@ def limit_metric_gradation(
         raise MeshError("cancellation_interval must be a positive integer")
     if np.any(connections < 0) or np.any(connections >= len(coordinates)):
         raise MeshError("gradation edge index is out of range")
+    if cancellation_check is not None:
+        # A callback can hold aliases to the original arrays. Use one stable
+        # input for every sweep and the convergence check on either backend.
+        coordinates = coordinates.copy()
+        connections = connections.copy()
     if (
         coordinates.shape[1] == 2
         and len(connections) >= min(_NATIVE_GRADATION_BATCH_THRESHOLD,_NATIVE_BATCH_THRESHOLD)

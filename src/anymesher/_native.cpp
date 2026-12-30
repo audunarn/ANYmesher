@@ -1,15 +1,19 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include "_native_buffer.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <map>
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 
+#include <anymesher/mapped.hpp>
+#include <anymesher/topology.hpp>
 #include "_triangulation_native.hpp"
 #include "_exact_probe_native.hpp"
 #include "_ghost_seed_native.hpp"
@@ -19,40 +23,6 @@
 
 namespace {
 
-long double orient2d_value(
-    long double ax,
-    long double ay,
-    long double bx,
-    long double by,
-    long double cx,
-    long double cy) {
-    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-}
-
-long double incircle_value(
-    long double ax,
-    long double ay,
-    long double bx,
-    long double by,
-    long double cx,
-    long double cy,
-    long double dx,
-    long double dy) {
-    const long double adx = ax - dx;
-    const long double ady = ay - dy;
-    const long double bdx = bx - dx;
-    const long double bdy = by - dy;
-    const long double cdx = cx - dx;
-    const long double cdy = cy - dy;
-    const long double abdet = adx * bdy - bdx * ady;
-    const long double bcdet = bdx * cdy - cdx * bdy;
-    const long double cadet = cdx * ady - adx * cdy;
-    const long double alift = adx * adx + ady * ady;
-    const long double blift = bdx * bdx + bdy * bdy;
-    const long double clift = cdx * cdx + cdy * cdy;
-    return alift * bcdet + blift * cadet + clift * abdet;
-}
-
 bool is_float64(const Py_buffer& view) {
     return view.itemsize == static_cast<Py_ssize_t>(sizeof(double)) &&
            view.format != nullptr &&
@@ -61,65 +31,8 @@ bool is_float64(const Py_buffer& view) {
              view.format[1] == 'd'));
 }
 
-bool is_integer(const Py_buffer& view) {
-    if (view.format == nullptr) {
-        return false;
-    }
-    const char prefix = view.format[0];
-    if (prefix == '<' || prefix == '>' || prefix == '!') {
-        return false;
-    }
-    const char code = (prefix == '=' || prefix == '@')
-                          ? view.format[1]
-                          : prefix;
-    const bool integer_code =
-        code == 'b' || code == 'B' || code == 'h' || code == 'H' ||
-        code == 'i' || code == 'I' || code == 'l' || code == 'L' ||
-        code == 'q' || code == 'Q';
-    return integer_code &&
-           (view.itemsize == 1 || view.itemsize == 2 ||
-            view.itemsize == 4 || view.itemsize == 8);
-}
-
-long long integer_at(const Py_buffer& view, Py_ssize_t row, Py_ssize_t column) {
-    const char* address = static_cast<const char*>(view.buf) +
-                          row * view.strides[0] + column * view.strides[1];
-    const char prefix = view.format[0];
-    const char code = (prefix == '=' || prefix == '@')
-                          ? view.format[1]
-                          : prefix;
-    const bool is_unsigned =
-        code == 'B' || code == 'H' || code == 'I' ||
-        code == 'L' || code == 'Q';
-    if (!is_unsigned) {
-        switch (view.itemsize) {
-            case 1: return *reinterpret_cast<const std::int8_t*>(address);
-            case 2: return *reinterpret_cast<const std::int16_t*>(address);
-            case 4: return *reinterpret_cast<const std::int32_t*>(address);
-            case 8: return *reinterpret_cast<const std::int64_t*>(address);
-            default: return -1;
-        }
-    }
-    unsigned long long value = 0;
-    switch (view.itemsize) {
-        case 1: value = *reinterpret_cast<const std::uint8_t*>(address); break;
-        case 2: value = *reinterpret_cast<const std::uint16_t*>(address); break;
-        case 4: value = *reinterpret_cast<const std::uint32_t*>(address); break;
-        case 8: value = *reinterpret_cast<const std::uint64_t*>(address); break;
-        default: return -1;
-    }
-    if (value > static_cast<unsigned long long>(
-                    std::numeric_limits<long long>::max())) {
-        return -1;
-    }
-    return static_cast<long long>(value);
-}
-
-double point_at(const Py_buffer& view, Py_ssize_t row, Py_ssize_t column) {
-    const char* address = static_cast<const char*>(view.buf) +
-                          row * view.strides[0] + column * view.strides[1];
-    return *reinterpret_cast<const double*>(address);
-}
+using anymesher_buffer::integer_at;
+using anymesher_buffer::is_integer;
 
 bool acquire_matrix(
     PyObject* object,
@@ -146,12 +59,51 @@ bool acquire_matrix(
     return true;
 }
 
+struct TriangleReader {
+    const Py_buffer& rows;
+
+    anymesher::Triangle operator()(std::size_t index) const {
+        const auto row = static_cast<Py_ssize_t>(index);
+        return {integer_at(rows, row, 0), integer_at(rows, row, 1), integer_at(rows, row, 2)};
+    }
+};
+
+// The guard restores the GIL before exception translation. interrupted()
+// leaves the GIL held on failure, with the original host exception set.
+template<class Work>
+bool run_kernel(Work work, void (*reject)(const char*) = nullptr) {
+    try {
+        using Guard = anymesher_native_v2::SignalAwareGilRelease;
+        Guard release;
+        work(anymesher::Cancellation{
+            [](void* context) { return static_cast<Guard*>(context)->interrupted(); },
+            &release});
+        return true;
+    } catch (const anymesher::MeshError& error) {
+        if (!PyErr_Occurred()) {
+            if (reject) {
+                reject(error.what());
+            } else {
+                PyErr_SetString(error.code == anymesher::ErrorCode::missing_node
+                                    ? PyExc_IndexError : PyExc_ValueError, error.what());
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+    } catch (const std::length_error& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_OverflowError, error.what());
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "native mesh kernel failed");
+    }
+    return false;
+}
+
 PyObject* py_orient2d(PyObject*, PyObject* args) {
     double ax, ay, bx, by, cx, cy;
     if (!PyArg_ParseTuple(args, "dddddd:orient2d", &ax, &ay, &bx, &by, &cx, &cy)) {
         return nullptr;
     }
-    return PyFloat_FromDouble(static_cast<double>(orient2d_value(ax, ay, bx, by, cx, cy)));
+    return PyFloat_FromDouble(static_cast<double>(anymesher::orient2d_value(ax, ay, bx, by, cx, cy)));
 }
 
 PyObject* py_incircle(PyObject*, PyObject* args) {
@@ -170,7 +122,7 @@ PyObject* py_incircle(PyObject*, PyObject* args) {
         return nullptr;
     }
     return PyFloat_FromDouble(
-        static_cast<double>(incircle_value(ax, ay, bx, by, cx, cy, dx, dy)));
+        static_cast<double>(anymesher::incircle_value(ax, ay, bx, by, cx, cy, dx, dy)));
 }
 
 PyObject* py_orient2d_many(PyObject*, PyObject* args) {
@@ -194,34 +146,20 @@ PyObject* py_orient2d_many(PyObject*, PyObject* args) {
     }
 
     const Py_ssize_t count = triangles.shape[0];
-    const Py_ssize_t point_count = points.shape[0];
-    std::vector<double> values(static_cast<std::size_t>(count));
-    bool invalid_index = false;
-    Py_BEGIN_ALLOW_THREADS
-    for (Py_ssize_t row = 0; row < count; ++row) {
-        const long long ia = integer_at(triangles, row, 0);
-        const long long ib = integer_at(triangles, row, 1);
-        const long long ic = integer_at(triangles, row, 2);
-        if (ia < 0 || ib < 0 || ic < 0 || ia >= point_count || ib >= point_count ||
-            ic >= point_count) {
-            invalid_index = true;
-            continue;
-        }
-        values[static_cast<std::size_t>(row)] = static_cast<double>(orient2d_value(
-            point_at(points, ia, 0),
-            point_at(points, ia, 1),
-            point_at(points, ib, 0),
-            point_at(points, ib, 1),
-            point_at(points, ic, 0),
-            point_at(points, ic, 1)));
-    }
-    Py_END_ALLOW_THREADS
+    std::vector<double> values;
+    const bool ok = run_kernel([&](anymesher::Cancellation cancel) {
+        auto point = [&](anymesher::Id id) {
+            const auto row = static_cast<Py_ssize_t>(id);
+            return std::array<double, 2>{
+                anymesher_buffer::scalar_at<double>(points, row, 0),
+                anymesher_buffer::scalar_at<double>(points, row, 1)};
+        };
+        values = anymesher::orient2d_many(
+            points.shape[0], count, point, TriangleReader{triangles}, cancel);
+    });
     PyBuffer_Release(&triangles);
     PyBuffer_Release(&points);
-    if (invalid_index) {
-        PyErr_SetString(PyExc_IndexError, "triangle connectivity references a missing point");
-        return nullptr;
-    }
+    if (!ok) return nullptr;
     PyObject* result = PyList_New(count);
     if (result == nullptr) {
         return nullptr;
@@ -242,49 +180,15 @@ PyObject* py_triangle_adjacency(PyObject*, PyObject* object) {
     if (!acquire_matrix(object, triangles, 3, false, "triangles")) {
         return nullptr;
     }
-    using Edge = std::pair<long long, long long>;
-    struct Incidence {
-        long long left = -1;
-        long long right = -1;
-        int count = 0;
-    };
-    std::map<Edge, Incidence> incidence;
-    bool invalid_index = false;
-    bool nonmanifold = false;
-    Py_BEGIN_ALLOW_THREADS
-    for (Py_ssize_t row = 0; row < triangles.shape[0]; ++row) {
-        const std::array<long long, 3> tri = {
-            integer_at(triangles, row, 0),
-            integer_at(triangles, row, 1),
-            integer_at(triangles, row, 2),
-        };
-        if (tri[0] < 0 || tri[1] < 0 || tri[2] < 0) {
-            invalid_index = true;
-            continue;
-        }
-        for (int local = 0; local < 3; ++local) {
-            long long first = tri[local];
-            long long second = tri[(local + 1) % 3];
-            Edge edge = std::minmax(first, second);
-            auto& item = incidence[edge];
-            if (item.count == 0) {
-                item.left = row;
-            } else if (item.count == 1) {
-                item.right = row;
-            } else {
-                nonmanifold = true;
-            }
-            ++item.count;
-        }
-    }
-    Py_END_ALLOW_THREADS
+    anymesher::Adjacency incidence;
+    const bool ok = run_kernel([&](anymesher::Cancellation cancel) {
+        incidence = anymesher::triangle_adjacency(
+            triangles.shape[0], TriangleReader{triangles}, cancel);
+    });
     PyBuffer_Release(&triangles);
-    if (invalid_index) {
-        PyErr_SetString(PyExc_ValueError, "triangle connectivity contains a negative index");
-        return nullptr;
-    }
-    if (nonmanifold) {
-        PyErr_SetString(PyExc_ValueError, "triangle connectivity contains a nonmanifold edge");
+    if (!ok) return nullptr;
+    if (incidence.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX)) {
+        PyErr_SetString(PyExc_OverflowError, "too many triangle edges");
         return nullptr;
     }
     PyObject* result = PyList_New(static_cast<Py_ssize_t>(incidence.size()));
@@ -308,7 +212,13 @@ PyObject* py_triangle_adjacency(PyObject*, PyObject* object) {
     return result;
 }
 
+#include "_mapped_native.hpp"
+
 PyMethodDef methods[] = {
+    {"mapped_demand", mapped_binding::demand, METH_VARARGS, "Accumulate sampled edge demand."},
+    {"mapped_coons", mapped_binding::blend, METH_VARARGS, "Blend sampled mapped boundaries."},
+    {"mapped_offsets", mapped_binding::offsets, METH_VARARGS, "Index a mapped cell batch."},
+    {"mapped_quality", mapped_binding::quality, METH_VARARGS, "Report mapped corner metrics."},
     {"orient2d", py_orient2d, METH_VARARGS, "Robust long-double 2D orientation."},
     {"incircle", py_incircle, METH_VARARGS, "Robust long-double in-circle predicate."},
     {"orient2d_many", py_orient2d_many, METH_VARARGS, "Batch triangle orientations with the GIL released."},

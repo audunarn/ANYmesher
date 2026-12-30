@@ -255,7 +255,14 @@ def incircle(
     third: Sequence[float],
     point: Sequence[float],
 ) -> float:
-    """Oriented in-circle determinant with a dependency-free fallback."""
+    """Return the raw in-circle determinant, with sign set by vertex order.
+
+    For a counterclockwise triangle an interior point gives a positive value
+    and an exterior point gives a negative value. Clockwise order reverses
+    those signs. A point on the circle gives zero in either order. Use
+    ``anymesher.triangulation.incircle`` for an interior-positive predicate
+    independent of the winding of a nondegenerate triangle.
+    """
 
     values = [np.asarray(item, dtype=np.float64) for item in (first, second, third, point)]
     if any(item.shape != (2,) for item in values):
@@ -299,14 +306,34 @@ def orient2d_many(points: Any, triangles: Any) -> np.ndarray:
     require_coordinate_range(made_points)
     if made_triangles.ndim != 2 or made_triangles.shape[1] != 3:
         raise ValueError("triangles must have shape (m, 3)")
-    if _compiled is not None:
-        return np.asarray(
-            _compiled.orient2d_many(made_points, made_triangles), dtype=np.float64
-        )
-    coordinates = made_points[made_triangles]
-    first = coordinates[:, 1] - coordinates[:, 0]
-    second = coordinates[:, 2] - coordinates[:, 0]
-    return first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]
+    if made_triangles.size and (
+        made_triangles.min() < 0 or made_triangles.max() >= len(made_points)
+    ):
+        raise IndexError("triangle connectivity references a missing point")
+
+    # Use the same anchor and certainty test as orient2d. Bound temporary
+    # storage and handle older extensions that return unfiltered estimates.
+    result = np.empty(len(made_triangles), dtype=np.float64)
+    for start in range(0, len(result), 4096):
+        rows = made_triangles[start:start + 4096]
+        coordinates = made_points[rows]
+        first = coordinates[:, 1] - coordinates[:, 0]
+        second = coordinates[:, 2] - coordinates[:, 0]
+        left = first[:, 0] * second[:, 1]
+        right = first[:, 1] * second[:, 0]
+        batch = result[start:start + len(rows)]
+        if _compiled is None:
+            batch[:] = left - right
+        else:
+            batch[:] = _compiled.orient2d_many(made_points, rows)
+        error = 8.0 * np.finfo(float).eps * (np.abs(left) + np.abs(right))
+        uncertain = np.flatnonzero(~(np.abs(batch) > error))
+        if uncertain.size:
+            from .triangulation import orient2d as adaptive_orient2d
+
+            for row in uncertain:
+                batch[row] = adaptive_orient2d(*coordinates[row])
+    return result
 
 
 def triangle_edge_incidence(triangles: Any) -> np.ndarray:
@@ -317,6 +344,8 @@ def triangle_edge_incidence(triangles: Any) -> np.ndarray:
         raise ValueError("triangles must have shape (m, 3)")
     if _compiled is not None:
         return np.asarray(_compiled.triangle_adjacency(made), dtype=np.int64).reshape((-1, 4))
+    if made.size and made.min() < 0:
+        raise ValueError("triangle connectivity contains a negative index")
     incidence: dict[tuple[int, int], list[int]] = {}
     for row, triangle in enumerate(made):
         for index in range(3):

@@ -158,7 +158,8 @@ def edge_demand(
 
 
 def edge_distribution(
-    geometry: GeometryModel, edge_id: int, divisions: int, size_field: SizeField
+    geometry: GeometryModel, edge_id: int, divisions: int, size_field: SizeField,
+    *, _cumulative_demand=None,
 ) -> np.ndarray:
     """Interior node parameters along an edge, graded by the size field.
 
@@ -176,8 +177,11 @@ def edge_distribution(
     points = geometry.sample_edge(edge_id, parameters)
     steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
     midpoints = 0.5 * (points[:-1] + points[1:])
-    demand = steps / size_field.size_at(midpoints)
-    cumulative = np.concatenate(([0.0], np.cumsum(demand)))
+    sizes = size_field.size_at(midpoints)
+    if _cumulative_demand is None:
+        cumulative = np.concatenate(([0.0], np.cumsum(steps / sizes)))
+    else:
+        cumulative = _cumulative_demand(steps, sizes)
     total = float(cumulative[-1])
     if total <= 0.0:
         raise SeedingConflict(f"edge {edge_id} has no length to divide")

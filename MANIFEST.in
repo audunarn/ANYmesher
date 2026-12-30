@@ -14,8 +14,7 @@ recursive-include benchmarks/sg1 *.py
 include src/anymesher/_native.cpp
 global-exclude __pycache__
 global-exclude *.py[cod]
-include src/anymesher/_triangulation_native.hpp
-include src/anymesher/_exact_probe_native.hpp
-include src/anymesher/_ghost_seed_native.hpp
-include src/anymesher/_native_v2.hpp
-include src/anymesher/_finite_hull_native.hpp
+include src/anymesher/*.hpp
+include src/cpp/CMakeLists.txt
+recursive-include src/cpp/include *.hpp
+recursive-include src/cpp/tests *.cpp

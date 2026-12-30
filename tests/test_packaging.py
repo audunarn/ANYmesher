@@ -291,6 +291,10 @@ def test_sdist_contains_the_installed_wheel_smoke_and_cylinder_fixture(
     assert f"{root}/tools/run_dev_smoke.py" in members
     assert f"{root}/benchmarks/native_v2_cylinder_cases.py" in members
     assert f"{root}/src/anymesher/_exact_probe_native.hpp" in members
+    for pattern in ("src/anymesher/*.hpp", "src/cpp/include/anymesher/*.hpp", "src/cpp/tests/*.cpp"):
+        for path in REPOSITORY_ROOT.glob(pattern):
+            assert f"{root}/{path.relative_to(REPOSITORY_ROOT).as_posix()}" in members
+    assert f"{root}/src/cpp/CMakeLists.txt" in members
     assert f"{root}/src/anymesher/_exact_arithmetic_check.py" in members
     assert f"{root}/tests/test_exact_arithmetic_contraction.py" in members
 

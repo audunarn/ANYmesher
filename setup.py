@@ -75,11 +75,15 @@ if os.environ.get("ANYMESHER_DISABLE_NATIVE", "0") not in {"1", "true", "TRUE"}:
         Extension(
             "anymesher._native",
             ["src/anymesher/_native.cpp"],
+            include_dirs=["src/cpp/include"],
             depends=[
+                *sorted(path.as_posix() for path in Path("src/cpp/include/anymesher").glob("*.hpp")),
+                "src/anymesher/_native_buffer.hpp",
                 "src/anymesher/_triangulation_native.hpp",
                 "src/anymesher/_exact_probe_native.hpp",
                 "src/anymesher/_ghost_seed_native.hpp",
                 "src/anymesher/_quality_pipeline_native.hpp",
+                "src/anymesher/_mapped_native.hpp",
                 "src/anymesher/_native_v2.hpp",
                 "src/anymesher/_native_t3_storage.hpp",
                 "src/anymesher/_finite_hull_native.hpp",

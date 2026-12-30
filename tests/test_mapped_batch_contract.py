@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from anygeometry import OrientedEdge
 
-from anymesher import mapped
+from anymesher import _mapped_cpp, generate_mesh, mapped, native_cpp
 from anymesher.mesh import Mesh
 from anymesher.serialize import mesh_to_dict
 
@@ -20,7 +20,21 @@ def test_mapped_quadratic_batches_preserve_scalar_grid_and_ids(nu, nv):
     _assert_scalar_grid(nu, nv, 2)
 
 
-def _assert_scalar_grid(nu, nv, step, *, reject_fold=False):
+@pytest.fixture
+def compiled_mapped():
+    if native_cpp._compiled is None:
+        pytest.skip("requires compiled mapped kernels")
+    _mapped_cpp.require()
+    return _mapped_cpp
+
+
+@pytest.mark.parametrize("step", [1, 2])
+@pytest.mark.parametrize("nu,nv", [(1, 1), (1, 7), (3, 5), (32, 64), (3, 683)])
+def test_native_grid_matches_scalar_oracle(compiled_mapped, nu, nv, step):
+    _assert_scalar_grid(nu, nv, step, kernels=compiled_mapped)
+
+
+def _assert_scalar_grid(nu, nv, step, *, reject_fold=False, kernels=None):
     mesh = Mesh(order="quadratic" if step == 2 else "linear")
     u, v = step*nu, step*nv
     nodes, elements = mapped._Counter(), mapped._Counter()
@@ -80,12 +94,12 @@ def _assert_scalar_grid(nu, nv, step, *, reject_fold=False):
     if reject_fold:
         before = nodes._value, elements._value
         with pytest.raises(mapped.MeshError, match="folds over"):
-            mapped._build_face(geometry, mesh, 7, nodes, elements)
+            mapped._build_face(geometry, mesh, 7, nodes, elements, kernels=kernels)
         assert (nodes._value, elements._value) == before
         assert not mesh.quads and not mesh.grid_of_face and not mesh.elements_of_face
         assert {k: p.tobytes() for k, p in mesh.nodes.items()} == protected
         return
-    mapped._build_face(geometry, mesh, 7, nodes, elements)
+    mapped._build_face(geometry, mesh, 7, nodes, elements, kernels=kernels)
     assert nodes._value == next_node and elements._value == next_element
     assert mesh.grid_of_face[7].dtype == expected_grid.dtype
     np.testing.assert_array_equal(mesh.grid_of_face[7], expected_grid)
@@ -123,7 +137,10 @@ def test_serialized_array_subclass_retains_reference_iteration():
 
 
 @pytest.mark.parametrize("order,step", [("linear", 1), ("quadratic", 2)])
-def test_public_adjacent_faces_share_all_reversed_stations(order, step):
+@pytest.mark.parametrize("kernel", ["python", "native"])
+def test_public_adjacent_faces_share_all_reversed_stations(order, step, kernel):
+    if kernel == "native" and native_cpp._compiled is None:
+        pytest.skip("requires compiled mapped kernels")
     from anygeometry import GeometryModel
 
     model = GeometryModel()
@@ -139,7 +156,14 @@ def test_public_adjacent_faces_share_all_reversed_stations(order, step):
 
     left = face([model.add_line(a, b), edge, model.add_line(c, d), model.add_line(d, a)])
     right = face([model.add_line(b, e), model.add_line(e, f), model.add_line(f, c), edge], reverse=edge)
-    mesh = mapped.generate_mesh(model, target_size=.125, order=order)
+    mesh = generate_mesh(model, backend="mapped", target_size=.125, order=order,
+                         mapped_kernel=kernel)
+    if kernel == "native":
+        reference = mapped.generate_mesh(model, target_size=.125, order=order)
+        assert mesh_to_dict(mesh) == mesh_to_dict(reference)
+        assert list(mesh.nodes) == list(reference.nodes)
+        assert list(mesh.quads.items()) == list(reference.quads.items())
+        assert all(p.tobytes() == reference.nodes[n].tobytes() for n, p in mesh.nodes.items())
     chain = mesh.nodes_of_edge[edge]
     assert len(chain) == step*8 + 1
     np.testing.assert_array_equal(mesh.grid_of_face[left][-1, :], chain)
@@ -163,3 +187,9 @@ def test_public_adjacent_faces_share_all_reversed_stations(order, step):
 def test_fold_fails_before_reserving_ids_or_mutating_mesh(monkeypatch, step):
     monkeypatch.setattr(mapped, "grid_folds", lambda _: True)
     _assert_scalar_grid(4, 5, step, reject_fold=True)
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_native_fold_rejected_before_id_allocation(monkeypatch, compiled_mapped, step):
+    monkeypatch.setattr(mapped, "grid_folds", lambda _: True)
+    _assert_scalar_grid(4, 5, step, reject_fold=True, kernels=compiled_mapped)
