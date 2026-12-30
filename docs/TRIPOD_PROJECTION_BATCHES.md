@@ -14,7 +14,44 @@ Three phases may precompute answers. The parent still owns the decisions, includ
 | Repair | Initial single-row projections of eligible quad corners, only when the whole-face screen does not serve the repair (customised owner or context) | 4,096 positions and two eligible faces |
 | S3 | Scalar centroid projections for ordinary cylinders in the full owner pass, except full-turn cylinders with one boundary loop (ANYgeometry answers those faster than a worker starts) | 4,096 positions and two eligible faces |
 
-A phase with more than 400,000 eligible points stays serial. A smaller eligible set still requires the standard geometry model, Python backend, supported projection methods and compatible context. Unsupported configurations, custom methods and open geometry edits use the existing owner path. Each reply is consumed at most once, at the original call site. The live owner and query must still match, including the model ID, committed revision, tolerance, face and exact float64 coordinates. The first triangle-only pass and certified UV inputs keep their original routes.
+A phase with more than 400,000 eligible points stays serial. A smaller eligible set still requires the standard geometry model, an eligible geometry backend, supported projection methods and compatible context. Unsupported configurations, custom methods and open geometry edits use the existing owner path. Each reply is consumed at most once, at the original call site. The live owner and query must still match, including the model ID, committed revision, tolerance, face and exact float64 coordinates. The first triangle-only pass and certified UV inputs keep their original routes.
+
+### Cancellation and refusal
+
+The process pool bounds cleanup. Python geometry on a free-threaded build
+uses cooperative thread cancellation between batches. Shutdown waits for
+any active owner call to finish and has no time limit. The S3 scalar pass
+has no per-query cancellation callback. Its pool still checks for worker
+failures. Unexpected exceptions while constructing rim requests can surface
+during prefetch, before the original serial loop.
+
+### Native ANYgeometry eligibility
+
+The Python geometry backend retains both pool modes. Native geometry can use
+the spawn pool on standard GIL-enabled CPython. Free-threaded builds stay
+serial for native geometry even if an extension has enabled the GIL. The
+current ANYgeometry core targets the stable ABI. Use separate compatible
+installations for standard and free-threaded interpreters. An unloadable
+geometry extension remains an import error.
+
+For either backend, spawned workers must match the parent's geometry Python
+sources and mesher projection sources. With native geometry they must also
+match interpreter, ABI, core build and path, binary contents and loaded
+entry points. The native proof checks the core's build_info method against
+the public backend report and checks the five kernel bindings. ANYgeometry
+selects its own backend. Keep installed files stable throughout a run. Job boundaries check
+file contents and live bindings. Per-query checks use in-memory bindings
+only. Unknown builds, missing evidence or a mismatch decline prefetch.
+The worker validates its independent model and keeps the original query
+order. A worker that loses its runtime identity refuses the job.
+
+Verify with the projection batch suites and `tests/test_projection_runtime.py`.
+On the supported native install, require the two-worker spawn parity test
+in `tests/test_s3_projection_batches.py` to run without a skip. It compares
+ordered points, UVs and distances with serial owner calls. Also verify the
+Python backend separately. The two-worker fixture passed with ANYgeometry
+985ccb8e on standard CPython 3.14.2 for Windows. This check covers two
+small cylinders. See the [four-configuration check](#four-configuration-tripod-check) for the larger case.
 
 If an ordinary speculative query refuses, the entire speculative set is discarded. The original ordered calls reproduce the authoritative result or refusal. Cancellation, a crashed worker, a pool failure or incomplete cleanup aborts the operation. No worker publishes a mesh.
 
@@ -125,3 +162,28 @@ All five failing IDs reproduced with matching causes on unchanged `793e946`, on 
 | Two thin-volume reuse tests | The historical frozen study inputs described in [Testing](TESTING.md) were unavailable. No replacement was generated. |
 
 The observed differences in failure logs were source line offsets in `hybrid.py` and time-dependent receipt fields. The unchanged policy, tolerance and refusal checks stayed in force.
+
+
+## Four-configuration tripod check
+
+The [recorded revisions](CPP_CORE.md#resuming-the-c-migration) used the
+same native ANYmesher wheel with the default Python mapped kernel. The
+offscreen ANYfem test above used target size 0.5, method recovery, eight
+planner threads, single-threaded BLAS and the original 1,000 s guard.
+Change only the projection worker count and the ANYgeometry backend.
+Keep the native extension isolated from the free-threaded planner.
+
+| Geometry backend | Serial | Eight projection workers |
+| --- | ---: | ---: |
+| Python | 753.4 s | 350.0 s |
+| Native | 761.1 s | 360.6 s |
+
+Each cell is a single observation on a shared host. Both parallel runs
+used eight processes and 1,512 batches. The improvement tracked projection
+concurrency. The small backend differences are inconclusive.
+
+All four runs adopted the same plan and produced identical ordered
+projection records. All 28 serialized mesh fields agreed after normalizing
+two verified per-run geometry UUID references and excluding the elapsed
+intersection-application time. No coordinates were rounded. Aspect and
+warp warnings remained and the meshes reported `certifiable=false`.

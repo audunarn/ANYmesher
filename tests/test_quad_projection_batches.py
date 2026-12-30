@@ -283,7 +283,10 @@ def test_real_native_methods_are_canonical_at_import():
     assert vars(RealModel)["project_to_face_many"] is pb._BASE[0]
     assert pb._BASE[0].__module__ == "anygeometry.model"
     identity = pb._identity()
-    assert identity is None if pb._backend() != "python" else identity[4] == "python"
+    if pb._backend() is None:
+        assert identity is None
+    else:
+        assert identity is not None and identity[4] == pb._backend()
 
 
 def _forged(module, qualname):
@@ -1310,3 +1313,94 @@ def test_production_floors_keep_small_models_serial(fakes):
     fakes.monkeypatch.setattr(pb, "MIN_POINTS", 1536)  # the fixture lowered it; restore production
     no_pool(fakes)
     assert prefetch(fakes, make_domains(fakes.owner)) is None  # 400 points < 1536
+
+
+@pytest.fixture
+def native_jobs(fakes):
+    # Exercise dispatch and the real job boundary independently of the install.
+    fakes.monkeypatch.setattr(pb, "_project_job", REAL_JOB)
+    fakes.monkeypatch.setattr(pb, "_backend", lambda: "native")
+    fakes.monkeypatch.setattr(pb._projection_runtime, "fingerprint", lambda methods: ("build-A",))
+    return fakes
+
+
+@pytest.mark.parametrize("mode", ["rim", "singles"])
+def test_matching_native_jobs_keep_original_pool_lifecycle(native_jobs, mode):
+    assert run_mode(native_jobs, mode) is not None
+    assert FakePool.instances[0].calls == ["begin", "end", ("shutdown", False)]
+
+
+@pytest.mark.parametrize("worker", ["python", "different-native"])
+def test_worker_runtime_mismatch_refuses_the_set_and_disposes(native_jobs, worker):
+    def mismatch(payload, cancellation_check=None):
+        with native_jobs.monkeypatch.context() as patch:
+            if worker == "python":
+                patch.setattr(pb, "_backend", lambda: "python")
+            else:
+                patch.setattr(pb._projection_runtime, "fingerprint", lambda methods: ("build-B",))
+            return REAL_JOB(payload, cancellation_check)
+
+    native_jobs.monkeypatch.setattr(pb, "_project_job", mismatch)
+    assert run_mode(native_jobs, "rim") is None
+    assert not OWNER_CALLS
+    assert FakePool.instances[0].calls == ["begin", "cancel", "pending", ("shutdown", True)]
+
+
+def test_native_parent_drift_before_publication_declines_all(native_jobs):
+    run = pb.run_projection_jobs
+
+    def drift(jobs, poll):
+        out = run(jobs, poll)
+        assert out is not None
+        native_jobs.monkeypatch.setattr(pb._projection_runtime, "fingerprint", lambda methods: None)
+        return out
+
+    native_jobs.monkeypatch.setattr(pb, "run_projection_jobs", drift)
+    assert run_mode(native_jobs, "rim") is None
+    assert FakePool.instances[0].calls == ["begin", "end", ("shutdown", False)]
+
+
+def test_native_replies_invalidate_on_change_without_per_query_disk_access(native_jobs):
+    domains = make_domains(native_jobs.owner)
+    replies = prefetch(native_jobs, domains)
+    assert replies is not None
+    native_jobs.monkeypatch.setattr(pb._projection_runtime, "fingerprint",
+                                    lambda methods: pytest.fail("unexpected file scan"))
+    assert replies.take(domains[0], domains[0].batches()[0]) is not None
+    with native_jobs.monkeypatch.context() as patch:
+        patch.setattr(pb, "_backend", lambda: None)
+        assert replies.take(domains[1], domains[1].batches()[0]) is None
+    assert replies.take(domains[1], domains[1].batches()[0]) is None
+
+
+def test_native_cancellation_remains_authoritative(native_jobs):
+    stop = KeyboardInterrupt()
+
+    def cancel(label):
+        raise stop
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        prefetch(native_jobs, make_domains(native_jobs.owner), poll=cancel)
+    assert caught.value is stop
+    assert FakePool.instances[0].calls == ["begin", "cancel", "pending", ("shutdown", True)]
+
+
+def test_python_spawn_source_mismatch_declines_before_reconstruction(fakes):
+    fakes.monkeypatch.setattr(pb._projection_runtime, "source_identity", lambda: ("parent",))
+    identity = pb._identity()
+    assert identity is not None
+    fakes.monkeypatch.setattr(pb._projection_runtime, "source_identity", lambda: ("worker",))
+    fakes.monkeypatch.setattr(pb.anygeometry, "from_dict", lambda doc: pytest.fail("reconstructed"))
+    with pytest.raises(MeshError, match="runtime differs"):
+        REAL_JOB(({}, identity, []))
+    fakes.monkeypatch.setattr(pb._projection_runtime, "source_identity", lambda: None)
+    no_pool(fakes)
+    assert run_mode(fakes, "rim") is None
+
+
+def test_native_refusal_does_not_mask_worker_death_during_drain(native_jobs):
+    FakePool.dead_from = 2
+    native_jobs.monkeypatch.setattr(pb, "_project_job", lambda *a, **k: pb._REFUSED)
+    with pytest.raises(MeshError, match="worker died"):
+        run_mode(native_jobs, "rim")
+    assert FakePool.instances[0].calls == ["begin", "cancel", "pending", ("shutdown", True)]

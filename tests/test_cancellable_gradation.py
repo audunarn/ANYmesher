@@ -220,3 +220,32 @@ def test_convergence_guard_uses_the_reference_tolerance():
         require_gradation_convergence(
             points, edges, np.array([.25, .75 + tolerance * 2]), 1.5,
         )
+
+
+@pytest.mark.parametrize("backend", ["python", "compiled"])
+def test_callback_mutation_does_not_change_gradation_inputs(monkeypatch, backend):
+    if backend == "compiled":
+        require_kernel()
+    else:
+        monkeypatch.setattr(metric, "_native_v2_available", lambda: False)
+    monkeypatch.setattr(metric, "_NATIVE_GRADATION_BATCH_THRESHOLD", 1)
+    points = np.array([[0., 0.], [1., 0.]])
+    edges = np.array([[0, 1]], dtype=np.int64)
+    targets = np.array([1., 4.])
+    phases = []
+
+    def mutate(phase):
+        if not phases:
+            points[1, 0] = 9.
+            edges[0, 1] = 0
+            targets[0] = 3.
+        phases.append(phase)
+
+    result, count = metric.limit_metric_gradation(
+        points, edges, targets, 1.5, cancellation_check=mutate, cancellation_interval=4096
+    )
+    expected_phase = ("native-v2 compiled gradation prepare" if backend == "compiled"
+                      else "native-v2 metric gradation sweep")
+    assert expected_phase in phases
+    np.testing.assert_array_equal(result, [1., 1.5])
+    assert count == 2

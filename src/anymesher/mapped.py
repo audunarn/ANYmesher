@@ -110,6 +110,7 @@ def generate_mesh(
     seeding: Seeding | None = None,
     refinements: Iterable[Refinement] = (),
     order: str = "linear",
+    mapped_kernel: str = "python",
     _independent_beams: bool = True,
     _beam_shell: Mesh | None = None,
 ) -> Mesh:
@@ -128,7 +129,19 @@ def generate_mesh(
     mesh has the same *elements* as a linear one at the same division counts,
     with mid-side nodes added -- so element counts stay comparable and only the
     interpolation improves.
+
+    Set *mapped_kernel* to "native" to require the optional C++ station,
+    blend and connectivity kernels. The default "python" uses NumPy.
     """
+
+    kernels = None
+    if mapped_kernel == "native":
+        from . import _mapped_cpp
+
+        _mapped_cpp.require()
+        kernels = _mapped_cpp
+    elif mapped_kernel != "python":
+        raise MeshError(f"unknown mapped kernel {mapped_kernel!r}")
 
     if order not in ELEMENT_ORDERS:
         raise MeshError(
@@ -218,9 +231,10 @@ def generate_mesh(
         geometry, mesh, active_edges, seeding, size_field, next_node,
         midpoint_edges=frozenset(beam_edge_ids) - source_shell_edges,
         required_corners=attachment_stations,
+        kernels=kernels,
     )
     for face_id in faces:
-        _build_face(geometry, mesh, face_id, next_node, next_element)
+        _build_face(geometry, mesh, face_id, next_node, next_element, kernels=kernels)
 
     offsets = dict(beam_offsets or {})
     offset_registry: dict[tuple[int, tuple[str, str, str]], int] = {}
@@ -631,6 +645,7 @@ def _build_edge_nodes(
     *,
     midpoint_edges: frozenset[int] = frozenset(),
     required_corners: Mapping[int, set[float]] | None = None,
+    kernels=None,
 ) -> None:
     """Interior nodes along every active edge, in the edge's own direction.
 
@@ -641,6 +656,11 @@ def _build_edge_nodes(
     """
 
     steps_per_division = 2 if mesh.is_quadratic else 1
+    distribution = edge_distribution
+    if kernels is not None:
+        from functools import partial
+
+        distribution = partial(edge_distribution, _cumulative_demand=kernels.cumulative_demand)
     required_corners = {} if required_corners is None else required_corners
     for edge_id in active_edges:
         edge = geometry.edges[edge_id]
@@ -648,7 +668,7 @@ def _build_edge_nodes(
         sequence = [mesh.node_of_vertex[edge.start]]
         anchors = sorted(required_corners.get(edge_id, ()))
         if anchors:
-            corners = sorted((0.0, *edge_distribution(
+            corners = sorted((0.0, *distribution(
                 geometry, edge_id, seeding[edge_id], size_field), 1.0))
             for anchor in anchors:
                 nearest = min(range(len(corners)), key=lambda index: abs(corners[index]-anchor))
@@ -670,7 +690,7 @@ def _build_edge_nodes(
             stations = len(parameters) + 1
         if stations > 1:
             if not anchors:
-                parameters = edge_distribution(
+                parameters = distribution(
                     geometry, edge_id, stations, size_field
                 )
             if mesh.is_quadratic and edge_id in midpoint_edges and not anchors:
@@ -678,7 +698,7 @@ def _build_edge_nodes(
                 # Grading all 2n stations independently displaces the middle
                 # node from its chord midpoint, violating the B3 contract.
                 corners = np.concatenate((
-                    [0.0], edge_distribution(geometry, edge_id, seeding[edge_id], size_field), [1.0]
+                    [0.0], distribution(geometry, edge_id, seeding[edge_id], size_field), [1.0]
                 ))
                 enriched = np.empty(2 * len(corners) - 1, dtype=float)
                 enriched[::2] = corners
@@ -721,6 +741,8 @@ def _build_face(
     face_id: int,
     next_node: _Counter,
     next_element: _Counter,
+    *,
+    kernels=None,
 ) -> None:
     face = geometry.faces[face_id]
     sides = face.sides()
@@ -760,7 +782,8 @@ def _build_face(
     grid[0, :] = side_d
     grid[u_stations, :] = side_b
 
-    blended = coons_grid(
+    blend = coons_grid if kernels is None else kernels.coons_grid
+    blended = blend(
         np.array([mesh.nodes[node] for node in side_a]),
         np.array([mesh.nodes[node] for node in side_b]),
         np.array([mesh.nodes[node] for node in side_c]),
@@ -803,6 +826,10 @@ def _build_face(
     # There is no list or array of intermediate rows for the whole face.
     for start in range(0, len(element_ids), 2048):
         stop = min(start + 2048, len(element_ids))
+        if kernels is not None:
+            rows = kernels.connectivity(grid, step, start, stop)
+            mesh.quads.update(zip(element_ids[start:stop], map(tuple, rows.tolist())))
+            continue
         i, j = np.divmod(np.arange(start, stop, dtype=np.intp), n_v)
         if step == 2:
             i *= 2
