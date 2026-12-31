@@ -31,8 +31,8 @@ _ACCURACY = 0.1 * _LIMIT
 _KNOWN = (Cylinder, Cone, ExtrudedSurface, RuledSurface, CoonsSurface, NurbsSurface)
 # More facets, or chords of a profile, are not made.
 _MOST = 20000
-# Distances of points from the middles of facets that are worked out together.
-_AT_ONCE = 4_000_000
+# Pairs of a point and a piece of facets that are looked at together.
+_AT_ONCE = 1_000_000
 
 
 def _support(face):
@@ -242,13 +242,31 @@ def _from_facets(centre, ring, reach, points: np.ndarray, accuracy: float) -> np
     middle = centre.mean(axis=0)
     p, c = points - middle, centre - middle
     apart = np.sqrt(np.maximum(np.sum(p * p, axis=1)[:, None] + np.sum(c * c, axis=1) - 2.0 * p @ c.T, 0.0))
-    # Only pieces that can be nearer than the nearest middle of a piece.
-    row, piece = np.nonzero(apart - reach <= apart.min(axis=1)[:, None] + accuracy)
-    distance = apart.min(axis=1)
-    for k in range(8):
-        corners = np.stack((centre[piece], ring[k, piece], ring[(k + 1) % 8, piece]), axis=1)
-        np.minimum.at(distance, row, _from_triangles(points[row], corners))
+    # First the piece whose middle is nearest, then those that can be nearer than that:
+    # by the ball round the piece, and by the box round it, which is much smaller for a steep one.
+    distance = _from_pieces(centre, ring, points, apart.argmin(axis=1))
+    row, piece = np.nonzero(apart - reach <= distance[:, None] + accuracy)
+    low, high = np.minimum(centre, ring.min(axis=0)), np.maximum(centre, ring.max(axis=0))
+    found, lot, few = [], _AT_ONCE // 20, _AT_ONCE // 200
+    for i in range(0, len(row), lot):
+        own, other = row[i:i + lot], piece[i:i + lot]
+        gap = np.linalg.norm(np.maximum(np.maximum(low[other] - points[own], points[own] - high[other]), 0.0), axis=1)
+        near = gap < distance[own]
+        found.append((gap[near], own[near], other[near]))
+    if found:
+        gap, row, piece = (np.concatenate(part) for part in zip(*found))
+        order = np.argsort(gap, kind="stable")      # the nearest boxes first leave the fewest others to look at
+        gap, row, piece = gap[order], row[order], piece[order]
+        for i in range(0, len(row), few):
+            near = i + np.flatnonzero(gap[i:i + few] < distance[row[i:i + few]])
+            np.minimum.at(distance, row[near], _from_pieces(centre, ring, points[row[near]], piece[near]))
     return distance
+
+
+def _from_pieces(centre, ring, points: np.ndarray, piece: np.ndarray) -> np.ndarray:
+    """Distance of points from the eight triangles of a piece each, matched one to one."""
+    return np.min([_from_triangles(points, np.stack((centre[piece], ring[k, piece], ring[(k + 1) % 8, piece]), axis=1))
+                   for k in range(8)], axis=0)
 
 
 def _by_guess(place, grid: np.ndarray, enough: float) -> np.ndarray | None:
@@ -332,7 +350,9 @@ def _place_between_sides(geometry, face, surface):
     The kernel has every such surface place the points of the edges of its face,
     and no others: elsewhere its inverse may fail, and only the surface knows
     where its chart ends. So the parameters inside are blended from those of
-    the four sides, as the places of a mapped mesh are.
+    the four sides, as the places of a mapped mesh are. A chart so skewed that
+    neighbouring numbers give places far apart has none in between to compare
+    with, and its face is refused.
     """
     sides = []
     for k, side in enumerate(face.sides()):

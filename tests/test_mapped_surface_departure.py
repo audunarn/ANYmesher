@@ -531,6 +531,21 @@ def test_a_surface_of_very_many_pieces_is_measured_in_lots(monkeypatch) -> None:
     assert len(lots) > 1
 
 
+def test_a_net_of_many_tall_spikes_is_measured_with_few_triangles(monkeypatch) -> None:
+    n, looked = 24, []
+    k = (0.0, *np.linspace(0.0, 1.0, n).tolist(), 1.0)
+    net = [[(i / (n - 1), j / (n - 1), 2.0 * (-1) ** (i + j) if 0 < i < n - 1 and 0 < j < n - 1 else 0.0)
+            for j in range(n)] for i in range(n)]
+    model = GeometryModel()
+    face = _whole(model, NurbsSurface(1, 1, k, k, net))
+    from_triangles = _support_departure._from_triangles
+    monkeypatch.setattr(_support_departure, "_from_triangles",
+                        lambda points, corners: looked.append(len(points)) or from_triangles(points, corners))
+    assert not check_mappable(model, face).ok
+    assert max(looked) <= 100_000       # at a time, for the memory
+    assert sum(looked) <= 1_000_000     # in all, for the time
+
+
 def test_a_rim_whose_length_cannot_be_found_is_refused_by_name() -> None:
     model, step = GeometryModel(), 2.0 * math.pi / 3.0
     arcs = [EllipticArc((0.0, 0.0, 2000.0), (2.0, 0.0, 2000.0), (0.0, 2.0, 0.0), i * step - 0.23, step) for i in range(3)]
@@ -568,6 +583,16 @@ def test_a_panel_of_another_kind_with_leaning_parameters_stays_mapped(lean) -> N
     assert check_mappable(model, face).ok
     nodes = np.array([node for node in generate_mesh(model, target_size=0.5).nodes.values()])
     assert np.abs(np.hypot(nodes[:, 0], nodes[:, 1]) - 2.0).max() < 1e-12
+
+
+def test_a_chart_with_no_places_between_its_neighbouring_numbers_is_refused_by_name() -> None:
+    # Half way up, the last number below 1 lies more than 50 degrees from 1.
+    model = GeometryModel()
+    face = _between(model, *[EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, 0.5 * math.pi)
+                             for z in (0.0, 15.0)], _SkewedPipe(4e16))
+    assert not check_mappable(model, face).ok
+    with pytest.raises(MeshError, match="bulges between its edges"):
+        generate_mesh(model, target_size=0.5)
 
 
 class _Sheet:
