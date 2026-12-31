@@ -3815,6 +3815,9 @@ def _merge_quad_first_and_legacy(
         quad_faces
     )
     merged_mesh.hybrid_diagnostics["legacy_face_ids"] = sorted(legacy_faces)
+    if "boundary_station_gradation" in legacy_mesh.hybrid_diagnostics:
+        merged_mesh.hybrid_diagnostics["boundary_station_gradation"] = dict(
+            legacy_mesh.hybrid_diagnostics["boundary_station_gradation"])
     merged_mesh.hybrid_diagnostics["quad_first"] = quad_diagnostics
 
     legacy_strategies: dict[int, str] = {

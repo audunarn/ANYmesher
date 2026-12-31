@@ -6,7 +6,8 @@ things are proved in place of the field's clearance:
 
 * faces without a common edge are farther apart than twice the error, so their approximations cannot meet
   (``require_unjoined_faces_apart``, before anything is meshed);
-* the elements of the finished mesh meet in their common nodes and edges only (``require_elements_apart``).
+* the shell elements of the finished mesh meet in their common nodes and edges only (``require_elements_apart``).
+  Beams are not looked at, here as in every other mesh: a member that crosses a face is a matter of the model.
 
 Both fail closed: what is not proved is refused.
 """

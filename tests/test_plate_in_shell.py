@@ -102,9 +102,8 @@ def test_the_default_policy_uses_one_common_error_and_says_so(cut):
     assert result.effective_error == .001*result.reference_scale
     validate_geometry_approximation_binding(cut, result)
     report = result.to_dict()
-    assert report['section_joints'] == {'method': 'common_error', 'edges': list(result.section_joint_edges),
-                                        'unjoined_face_pairs': result.unjoined_face_pairs}
-    report['section_joints']['element_pairs'] = 7
+    assert report['section_joints'] == {'method': 'common_error', 'edges': list(result.section_joint_edges)}
+    report['section_joints'].update(unjoined_face_pairs=2, element_pairs=7)
     assert _approximation_report(report) == report
     with pytest.raises(MeshError):
         _approximation_report({**report, 'section_joints': {**report['section_joints'], 'nodes': [1]}})
@@ -128,6 +127,11 @@ def test_a_selection_without_a_joint_keeps_the_local_field(cut):
     assert not joints.section_joint_edges(cut, shells) and not joints.section_joint_edges(cut, flat)
 
 
+def unjoined(model, resolution, faces=None):
+    from anymesher.approximation_policy import _unjoined_faces_apart
+    return _unjoined_faces_apart(model, resolution.clearance_face_ids if faces is None else faces, resolution, None)
+
+
 @pytest.mark.parametrize('gap, good', ((.02, True), (.001, False), (0., False)))
 def test_a_face_without_a_common_edge_must_be_further_away_than_twice_the_error(gap, good):
     """The error is 1.5 to 3 mm here; the plate beside the end of the first one is joined to nothing."""
@@ -140,7 +144,7 @@ def test_a_face_without_a_common_edge_must_be_further_away_than_twice_the_error(
         model.add_plate((corner, *model.add_points(((1.625, 2.5, 1.375), (1.875, 2.5, 1.375), (1.875, 2.25, 1.375)))))
     faces = tuple(sorted(model.faces))
     if good:
-        assert resolve_geometry_approximation(model, faces).unjoined_face_pairs >= 4
+        assert unjoined(model, resolve_geometry_approximation(model, faces)) >= 4
     else:
         with pytest.raises(MeshError, match='no common edge and are not proved farther apart than twice the approximation error'):
             resolve_geometry_approximation(model, faces)
@@ -151,7 +155,7 @@ def test_faces_around_the_meshed_ones_are_kept_clear_of_too(cut):
     faces = tuple(sorted(model.faces))
     alone = next(f for f in faces if not any(len(model.faces_using_edge(use.edge)) > 1 for use in model.faces[f].loop))
     rest = tuple(f for f in faces if f != alone)
-    pairs = [resolve_geometry_approximation(model, rest, clearance_faces=c).unjoined_face_pairs for c in (rest, faces)]
+    pairs = [unjoined(model, resolve_geometry_approximation(model, rest, clearance_faces=c), rest) for c in (rest, faces)]
     assert pairs[1] == pairs[0]+len(rest)
     joint = joints.section_joint_edges(model, faces)[0]
     two = tuple(sorted((next(f for f in rest if type(model.faces[f].surface).__name__ == name and f in model.faces_using_edge(joint))
@@ -182,13 +186,46 @@ def test_products_that_vanish_prove_nothing():
         joints.require_elements_apart(flat)
 
 
-def test_a_resolution_for_fewer_faces_is_refused():
-    from anymesher import generate_hybrid_mesh
+def meshed_with(model, resolution, source, faces=None):
+    """The report of a mesh that comes from elsewhere, for faces of ``model`` and a live resolution."""
+    from anymesher import approximation_policy as policy
+    result = NS(mesh=mesh(FLOOR, (1, 2, 3, 4), (2, 5, 6, 3)))
+    result.mesh.hybrid_diagnostics = {}
+    policy._resolve_public_approximation(lambda geometry, **options: result)(model, face_ids=faces,
+        geometry_approximation_error=resolution.effective_error, geometry_approximation_resolution=resolution,
+        geometry_approximation_source=source)
+    return result.mesh.hybrid_diagnostics['geometry_approximation']['section_joints']
+
+
+def test_a_live_resolution_is_proved_for_the_faces_that_are_meshed():
     model = shell_and_plate(((1.6265, 2., .25), (1.6265, 2.2, .25), (1.6265, 2.2, .5), (1.6265, 2., .5)))     # too near
-    fewer = resolve_geometry_approximation(model, tuple(sorted(model.faces))[:-1])
-    with pytest.raises(MeshError, match='made for fewer faces'):
-        generate_hybrid_mesh(model, target_size=1., geometry_approximation_error=fewer.effective_error,
-                             geometry_approximation_resolution=fewer, geometry_approximation_source=model)
+    faces = tuple(sorted(model.faces))
+    fewer = resolve_geometry_approximation(model, faces[:-1])
+    with pytest.raises(MeshError, match='not proved farther apart'):            # more faces than it was made for
+        meshed_with(model, fewer, model)
+    far = shell_and_plate(((4., 0., 0.), (4., 1., 0.), (4., 1., 1.), (4., 0., 1.)))
+    whole = resolve_geometry_approximation(far, tuple(sorted(far.faces)))       # a plate that gives no scale belongs to it
+    assert meshed_with(far, whole, far)['unjoined_face_pairs'] == unjoined(far, whole) > 0
+    assert set(whole.face_ids) < set(whole.clearance_face_ids)
+    with pytest.raises(MeshError, match='not proved farther apart'):            # another model with the same face numbers
+        meshed_with(model, whole, far)
+    small = GeometryModel()
+    small.add_plate(small.add_points(((0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.))))
+    with pytest.raises(MeshError, match='missing from the meshed model'):
+        meshed_with(small, whole, far)
+
+
+def test_a_mesh_from_two_routes_keeps_the_record_of_the_second_limit():
+    from anymesher.hybrid import _merge_quad_first_and_legacy
+    from quad_first.test_q_beam_station_merge import _inputs
+    geometry, face, _edge, shell, other = _inputs()
+    record = {'requested': 1.5, 'used': 2., 'reason': 'test'}
+    for expected in (None, record):
+        if expected:
+            other.mesh.hybrid_diagnostics['boundary_station_gradation'] = dict(record)
+        merged = _merge_quad_first_and_legacy(geometry, quad_faces=frozenset((face,)), legacy_faces=frozenset(),
+                                              quad_result=shell, legacy_result=other).mesh
+        assert merged.hybrid_diagnostics.get('boundary_station_gradation') == expected
 
 
 def test_a_source_changed_by_the_element_check_is_noticed(cut, monkeypatch):
@@ -221,12 +258,12 @@ def test_a_mesh_that_crosses_away_from_the_joint_is_refused(cut):
     walls = {**FLOOR, 7: (1, 0, 1), 8: (1, 1, 1)}
     result = NS(mesh=mesh(walls, (1, 2, 3, 4), (2, 5, 6, 3), (2, 3, 8, 7)))
     result.mesh.hybrid_diagnostics = {}
-    _record_approximation(result, resolution, None)
+    _record_approximation(result, resolution, 2, None)
     assert result.mesh.hybrid_diagnostics['geometry_approximation']['section_joints']['element_pairs'] == 3
     result.mesh.nodes[7] = np.array((1.5, .5, -1.))
     result.mesh.hybrid_diagnostics = {}
     with pytest.raises(MeshError, match='common nodes only'):
-        _record_approximation(result, resolution, None)
+        _record_approximation(result, resolution, 2, None)
     assert not result.mesh.hybrid_diagnostics
 
 
@@ -280,7 +317,27 @@ def test_what_settles_with_one_and_a_half_is_unchanged_and_not_recorded(monkeypa
         assert stations == union(lengths, material._prepare_curvilinear_station_union, monkeypatch, maximum_gradation=1.5)[0]
 
 
-def test_the_refusal_stays_and_costs_at_most_a_quarter_more_rounds(monkeypatch):
+def test_two_is_used_also_when_the_halving_uses_up_the_allowed_work(monkeypatch):
+    from anygeometry.plane_nurbs import PlaneNurbsNotCertified
+    real, limits = Straight.prepare_curvilinear_seed, []
+
+    def sample(self, parameters, cancellation_check=None, *, refine=True):
+        if sum(map(len, parameters.values())) > limits[0]:
+            raise PlaneNurbsNotCertified('qualification budget exhausted')
+        return real(self, parameters, cancellation_check, refine=refine)
+    settled = union(ENDLESS, material._prepare_curvilinear_station_union, monkeypatch, maximum_gradation=2.)[0]
+    monkeypatch.setattr(Straight, 'prepare_curvilinear_seed', sample)
+    limits[:] = [sum(map(len, settled.values()))]
+    report = {}
+    assert union(ENDLESS, material._balanced_station_union, monkeypatch, report=report)[0] == settled and report['used'] == 2.
+    for limit in (limits[0]-1, 5):                                              # too little for both, and for the first stations
+        limits[:], report = [limit], {}
+        with pytest.raises(PlaneNurbsNotCertified, match='budget exhausted'):
+            union(ENDLESS, material._balanced_station_union, monkeypatch, report=report)
+        assert not report
+
+
+def test_the_refusal_stays_and_costs_at_most_half_as_many_rounds_again(monkeypatch):
     real = material._station_balance_splits                                     # here 2 does not settle either
     before = []
     monkeypatch.setattr(material, '_station_balance_splits', lambda *a: before.append(1) or real(a[0], a[1], 1.5))
@@ -290,7 +347,7 @@ def test_the_refusal_stays_and_costs_at_most_a_quarter_more_rounds(monkeypatch):
     del before[:]
     with pytest.raises(MeshError):
         union(ENDLESS, material._balanced_station_union, monkeypatch, report={})
-    assert len(before) <= first*1.25+1
+    assert len(before) <= first*1.5+1
 
 
 def test_another_refusal_is_not_repeated(monkeypatch):

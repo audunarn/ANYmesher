@@ -2089,18 +2089,20 @@ class _StationBalanceExhausted(MeshError):
 def _balanced_station_union(*arguments, report, **options):
     """``_prepare_curvilinear_station_union`` with the default gradation, and with 2 where that does not settle.
 
-    A piece longer than the limit times its neighbour is halved, by its parameter. With 2 the half is still the longer of
-    the two where the parameter runs evenly, so the shortest piece never gets shorter and the rounds end; where it does
-    not, the rounds may end or be refused as before. With 1.5 a piece 1.6 times longer than its
+    A piece whose chord is longer than the limit times its neighbour's is halved, by its parameter. Where that halves the
+    chord too, as on a straight edge, a half with the limit 2 is still the longer of the two, so the shortest piece never
+    gets shorter and the rounds end; on other edges they mostly end, or are refused as before. With 1.5 a piece 1.6 times longer than its
     neighbour becomes the shorter one, 0.8 of it, which can make the next neighbour too long, and so on without end. The
-    second plan starts from the first stations, with an allowance of its own and a quarter of the rounds, so that a
-    refusal stays about as quick. ``report`` gets the two limits when the second one is used."""
+    rounds are all used, or the owner refuses pieces that the halving made: they cost more work than the plan may use.
+    The second plan starts from the first stations, with an allowance of its own and half the rounds, so that a refusal
+    stays limited. ``report`` gets the two limits when the second one is used."""
     try:
-        return _prepare_curvilinear_station_union(*arguments, maximum_gradation=1.5, **options)
+        return _prepare_curvilinear_station_union(*arguments, maximum_gradation=1.5, _halving=_StationBalanceExhausted, **options)
     except _StationBalanceExhausted as error:
-        refusal = error
+        refusal = error.__cause__ or error
     try:
-        stations = _prepare_curvilinear_station_union(*arguments, maximum_gradation=2., _rounds=lambda depth: depth//4, **options)
+        stations = _prepare_curvilinear_station_union(*arguments, maximum_gradation=2., _rounds=lambda depth: depth//2,
+                                                      _halving=_StationBalanceExhausted, **options)
     except _StationBalanceExhausted:
         raise refusal from None
     report.update(requested=1.5, used=2., reason='balancing with the requested gradation did not settle')
@@ -2108,10 +2110,13 @@ def _balanced_station_union(*arguments, report, **options):
 
 
 def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None,quadratic_free=False,cut_stations=None,
-                                       _rounds=lambda depth: depth):
-    """Authenticate a complete shared plan before allocating any boundary IDs."""
+                                       _rounds=lambda depth: depth,_halving=None):
+    """Authenticate a complete shared plan before allocating any boundary IDs.
+
+    ``_halving``: the error to raise from the owner's refusal of stations that the balancing has added."""
     from .hybrid import _station_parameters
     from contextlib import nullcontext
+    from anygeometry.plane_nurbs import PlaneNurbsNotCertified
     from anygeometry.prepared_material_curvilinear import prepared_material_boundary_sampling_operation
     bindings=tuple(bindings)
     scope = (nullcontext(None) if maximum_gradation is None else
@@ -2158,7 +2163,12 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
             # this ONE operation allowance, before any shared registry exists.
             for binding in _pair_sampling_order(bindings):
                 requested={edge:tuple(sorted(values)) for edge,values in shared_parameters.items()}
-                for edge,targets in binding.prepare_curvilinear_seed(requested,cancellation_check).items():
+                try:
+                    sampled=binding.prepare_curvilinear_seed(requested,cancellation_check)
+                except PlaneNurbsNotCertified as error:
+                    if _halving is None: raise
+                    raise _halving(str(error)) from error
+                for edge,targets in sampled.items():
                     shared_parameters.setdefault(edge,set()).update(targets)
         raise MeshError('boundary station balancing did not complete')
 
