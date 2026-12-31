@@ -90,13 +90,17 @@ def _diamond(half, height):
 def _shell(height):
     """A 4 x 4 m NURBS shell with flat edges."""
     model, at = GeometryModel(), (0.0, 1.0, 2.0, 3.0, 4.0)
-    surface = NurbsSurface(4, 4, (0.0,) * 5 + (1.0,) * 5, (0.0,) * 5 + (1.0,) * 5, tuple(
-        tuple((x, y, height if 0.0 < x < 4.0 and 0.0 < y < 4.0 else 0.0) for y in at) for x in at))
+    return model, _whole(model, NurbsSurface(4, 4, (0.0,) * 5 + (1.0,) * 5, (0.0,) * 5 + (1.0,) * 5, tuple(
+        tuple((x, y, height if 0.0 < x < 4.0 and 0.0 < y < 4.0 else 0.0) for y in at) for x in at)))
+
+
+def _whole(model, surface):
+    """The whole of a NURBS surface as one face."""
     chart = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
     points = model.add_points([tuple(surface.evaluate(*uv)) for uv in chart])
     edges = [model.add_curve(points[i], points[(i + 1) % 4], CurveOnSurface(
         surface, NurbsCurve(1, (0.0, 0.0, 1.0, 1.0), (chart[i], chart[(i + 1) % 4])))) for i in range(4)]
-    return model, model.add_face(edges, surface=surface)
+    return model.add_face(edges, surface=surface)
 
 
 ROUTES = {
@@ -305,23 +309,55 @@ def test_a_flat_blend_whose_samples_crowd_at_its_ends_is_found_flat(crowd) -> No
         assert _distance(crowded, points) == pytest.approx(0.1, abs=1e-5)
 
 
+@pytest.mark.parametrize("weights", (
+    ((1.0, 1.0), (1.0, 0.5)), ((1.0, 1.0), (1.0, 50.0)), ((1.0, 1.0), (1.0, 500.0)), ((1.0, 1000.0), (1000.0, 1.0)),
+), ids=str)
+def test_a_flat_nurbs_patch_is_found_flat_whatever_its_weights(weights) -> None:
+    net = (((0.0, 0.0, 0.0), (0.0, 1.0, 0.0)), ((1.0, 0.0, 0.0), (1.0, 1.0, 0.0)))
+    surface = NurbsSurface(1, 1, (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), net, weights)
+    model = GeometryModel()
+    assert check_mappable(model, _whole(model, surface)).ok
+    if max(map(max, weights)) < 1000.0:     # beyond that the edges themselves are divided too unevenly to be filled
+        assert generate_mesh(model, target_size=0.25).quads
+    t = np.linspace(0.0, 1.0, 25)
+    grid = np.stack((*np.meshgrid(t, t, indexing="ij"), np.zeros((25, 25))), axis=-1)
+    assert _distance(surface, grid, 5e-4).max() <= 1e-3
+
+
+@pytest.mark.parametrize("oval", (
+    ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 0.01, 0.0), 0.0, math.pi), (0.0, 0.0, 3.0), (0.0, 2.0)),
+    ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 0.01, 0.0)), (0.0, 0.0, 3.0)),
+), ids=("two halves", "whole"))
+def test_a_narrow_oval_with_one_rim_is_refused(oval) -> None:
+    # So narrow that the filling of the rim is nowhere far from the wall.
+    model = GeometryModel()
+    model.add_face(_rim(model, 4, second=0.01), surface=oval)
+    for mesh in (generate_mesh, generate_hybrid_mesh_result):
+        with pytest.raises(MeshError, match="single rim"):
+            mesh(model, target_size=10.0)
+
+
 class _Sheet:
     """No more than the kernel asks of a surface."""
 
-    def __init__(self, rise):
-        self.rise = rise
+    def __init__(self, rise, start=0.0):
+        self.rise, self.start = rise, start
 
     def evaluate(self, u, v):
+        u, v = u - self.start, v - self.start
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            raise ValueError("outside the chart")
         return np.array([u, v, 16.0 * self.rise * u * (1.0 - u) * v * (1.0 - v)])
 
     def local_uv(self, point):
-        return float(point[0]), float(point[1])
+        return float(point[0]) + self.start, float(point[1]) + self.start
 
 
-def test_a_surface_of_another_kind_is_compared_through_what_every_surface_offers() -> None:
-    model, face = _unit_square(_Sheet(0.0))
+@pytest.mark.parametrize("start", (0.0, 2.0))
+def test_a_surface_of_another_kind_is_compared_through_what_every_surface_offers(start) -> None:
+    model, face = _unit_square(_Sheet(0.0, start))
     assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
-    model, face = _unit_square(_Sheet(0.2))
+    model, face = _unit_square(_Sheet(0.2, start))
     assert not check_mappable(model, face).ok
     with pytest.raises(MeshError, match="_Sheet"):
         generate_mesh(model, target_size=0.5)

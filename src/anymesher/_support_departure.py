@@ -9,6 +9,7 @@ fill then spans the rim like a drum skin, and a cone becomes a flat disc.
 from __future__ import annotations
 
 import numpy as np
+from anygeometry.extrusions import EllipseDirectrix
 from anygeometry.nurbs import NurbsSurface
 from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, Plane, RuledSurface
 
@@ -26,6 +27,8 @@ _LIMIT = 0.005
 _CHORD_LIMIT = 0.5 * _LIMIT
 # A place this near counts as found, whether or not there is a still nearer one.
 _ENOUGH = 0.1 * _LIMIT
+# Parts of a step that are tried: far down, for a surface whose parameters are very uneven.
+_PARTS = tuple(0.5 ** k for k in range(20))
 # Places of a surface, per direction, that the search for the nearest one starts from.
 _SEEDS = 25
 
@@ -98,29 +101,29 @@ def _by_length(lines, breaks) -> tuple[np.ndarray, np.ndarray]:
     return along[:last + 1] / along[-1], t[:last + 1]
 
 
-def _descend(evaluate, at: np.ndarray, points: np.ndarray, enough: float, low, high, rounds: int = 100) -> np.ndarray:
+def _descend(evaluate, at: np.ndarray, points: np.ndarray, enough: float, low, high) -> tuple[np.ndarray, np.ndarray]:
     """Distance from each point to the nearest place found on a curve or surface, searched from ``at``.
 
     ``evaluate(t)`` gives the places ``(n, 3)`` and slopes ``(n, k, 3)`` at the
     parameters ``(n, k)``, which stay between ``low`` and ``high``. The search
     goes down by Gauss-Newton steps, shortened or taken one parameter at a time
-    where the whole step does not help. It stops where a point is near
-    ``enough``. Each result is the distance to a real place, so it is never too
-    small.
+    where the whole step does not help much. It stops where a point is near
+    ``enough`` or its slope promises no gain. Each result is the distance to a
+    real place, so it is never too small. The second result tells the points
+    whose slope still promised a gain that no step gave.
     """
     at = at.copy()
     places, slopes = evaluate(at)
     distance = np.linalg.norm(places - points, axis=1)
-    left = np.flatnonzero(distance > enough)
-    places, slopes = places[left], slopes[left]
-    for _ in range(rounds):
+    left, count, stuck = np.flatnonzero(distance > enough), at.shape[1], np.zeros(len(at), dtype=bool)
+    for _ in range(100):
         if not len(left):
             break
-        pull = np.einsum("nkj,nj->nk", slopes, points[left] - places)
-        square = np.einsum("nkj,nlj->nkl", slopes, slopes)
+        here, slope, before = at[left], slopes[left], distance[left]
+        pull = np.einsum("nkj,nj->nk", slope, points[left] - places[left])
+        square = np.einsum("nkj,nlj->nkl", slope, slope)
         own = np.einsum("nkk->nk", square)
         single = np.divide(pull, own, out=np.zeros_like(pull), where=own > 0.0)
-        count = at.shape[1]
         steps = [single * (np.arange(count) == k) for k in range(count)]
         if count == 2:
             determinant = own[:, 0] * own[:, 1] - square[:, 0, 1] ** 2
@@ -128,23 +131,63 @@ def _descend(evaluate, at: np.ndarray, points: np.ndarray, enough: float, low, h
                              own[:, 0] * pull[:, 1] - square[:, 0, 1] * pull[:, 0]), axis=1)
             regular = determinant > 1.0e-12 * own[:, 0] * own[:, 1]
             steps.insert(0, np.divide(full, determinant[:, None], out=np.zeros_like(full), where=regular[:, None]))
-        before, best, where = distance[left], distance[left].copy(), at[left].copy()
-        for scale in (1.0, 0.5, 0.125, 1.0 / 64.0, 1.0 / 4096.0):
+        gain = np.max([np.einsum("nk,nk->n", pull, np.clip(here + step, low, high) - here) for step in steps], axis=0)
+        worth = gain > 1.0e-4 * before ** 2
+        stuck[left] = worth
+        for scale in _PARTS:
+            reached = distance[left]
             for step in steps:
-                slow = np.flatnonzero(best >= before * (1.0 - 1.0e-4))
+                slow = np.flatnonzero(worth & (distance[left] > np.maximum(0.7 * before, enough)))
                 if not len(slow):
                     break
-                trial = np.clip(at[left[slow]] + scale * step[slow], low, high)
-                found, slope = evaluate(trial)
+                trial = np.clip(here[slow] + scale * step[slow], low, high)
+                found, turned = evaluate(trial)
                 length = np.linalg.norm(found - points[left[slow]], axis=1)
-                better = length < best[slow]
-                rows = slow[better]
-                best[rows], where[rows], places[rows], slopes[rows] = (
-                    length[better], trial[better], found[better], slope[better])
-        distance[left], at[left] = best, where
-        on = (best > enough) & (best < before * (1.0 - 1.0e-4))
-        left, places, slopes = left[on], places[on], slopes[on]
-    return distance
+                better = length < distance[left[slow]]
+                rows = left[slow[better]]
+                at[rows], places[rows], slopes[rows], distance[rows] = (
+                    trial[better], found[better], turned[better], length[better])
+            # Once a part of the step has helped, a shorter one is tried only as long as that helps more.
+            worth &= (distance[left] < reached) | (reached >= before)
+        stuck[left] &= distance[left] > enough
+        left = left[(distance[left] > enough) & (distance[left] < before * (1.0 - 1.0e-4))]
+    return distance, stuck
+
+
+def _start(samples: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Index of the nearest sample to each point."""
+    centre = samples.mean(axis=0)
+    table = samples - centre
+    return np.argmin(np.sum(table * table, axis=1) - 2.0 * (points - centre) @ table.T, axis=1)
+
+
+def _pieces(place) -> np.ndarray:
+    """Lowest and highest parameters ``(n, 2, 2)`` of the pieces of a surface, halved until none is long.
+
+    Unlike lines of equal parameter this gives a place near every point of a
+    surface with very uneven weights.
+    """
+    t = np.linspace(0.0, 1.0, 9)
+    low = np.stack(np.meshgrid(t[:-1], t[:-1], indexing="ij"), axis=-1).reshape(-1, 2)
+    high, done, long = low + t[1], [], None
+    for _ in range(60):
+        corners = place(np.concatenate((low, np.stack((high[:, 0], low[:, 1]), axis=1),
+                                        np.stack((low[:, 0], high[:, 1]), axis=1), high))).reshape(4, -1, 3)
+        if long is None:
+            long = np.linalg.norm(np.ptp(corners.reshape(-1, 3), axis=0)) / _SEEDS
+        sides = np.linalg.norm(corners[[1, 3, 2, 3]] - corners[[0, 2, 0, 1]], axis=2)
+        sides = np.stack((sides[:2].max(axis=0), sides[2:].max(axis=0)), axis=1)
+        split = sides.max(axis=1) > long
+        done.append(np.stack((low, high), axis=1)[~split])
+        if not np.any(split) or sum(map(len, done)) + np.count_nonzero(split) > 20000:
+            done.append(np.stack((low, high), axis=1)[split])
+            break
+        low, high, along = low[split], high[split], np.argmax(sides[split], axis=1)
+        rows, middle = np.arange(len(low)), 0.5 * (low + high)
+        upper, lower = low.copy(), high.copy()
+        upper[rows, along], lower[rows, along] = middle[rows, along], middle[rows, along]
+        low, high = np.concatenate((low, upper)), np.concatenate((lower, high))
+    return np.concatenate(done)
 
 
 def _nearest(evaluate, place, breaks, points: np.ndarray, enough: float, guess: np.ndarray | None = None) -> np.ndarray:
@@ -160,9 +203,6 @@ def _nearest(evaluate, place, breaks, points: np.ndarray, enough: float, guess: 
         distance = np.linalg.norm(place(guess) - points, axis=1)
         if distance.max() <= _CHORD_LIMIT / _ENOUGH * enough:       # all of it well within the limit
             return distance
-        left = np.flatnonzero(distance > enough)
-        if len(left):
-            distance[left] = _descend(evaluate, guess[left], points[left], enough, 0.0, 1.0, 10)
     left = np.flatnonzero(distance > enough)
     if not len(left):
         return distance
@@ -191,11 +231,21 @@ def _nearest(evaluate, place, breaks, points: np.ndarray, enough: float, guess: 
 
     even = np.linspace(0.0, 1.0, _SEEDS)
     seeds = np.stack(np.meshgrid(*(even,) * count, indexing="ij"), axis=-1).reshape(-1, count)
-    samples = place(stored(seeds))
-    centre = samples.mean(axis=0)
-    table = samples - centre
-    start = np.argmin(np.sum(table * table, axis=1) - 2.0 * (points[left] - centre) @ table.T, axis=1)
-    distance[left] = np.minimum(distance[left], _descend(by_length, seeds[start], points[left], enough, 0.0, 1.0))
+    start = seeds[_start(place(stored(seeds)), points[left])]
+    distance[left], _ = _descend(by_length, start, points[left], enough, 0.0, 1.0)
+    left = np.flatnonzero(distance > enough)
+    if count == 2 and len(left):
+        pieces = _pieces(place)
+        pieces = pieces[_start(place(pieces.mean(axis=1)), points[left])]
+        # From the middle of the nearest piece, and from its corners where that does not lead on.
+        corners = [pieces.mean(axis=1), *(np.stack((pieces[:, i, 0], pieces[:, j, 1]), axis=1) for i in (0, 1) for j in (0, 1))]
+        again = np.arange(len(left))
+        for corner in corners:
+            length, stuck = _descend(evaluate, corner[again], points[left[again]], enough, 0.0, 1.0)
+            distance[left[again]] = np.minimum(distance[left[again]], length)
+            again = again[stuck & (distance[left[again]] > enough)]
+            if not len(again):
+                break
     return distance
 
 
@@ -222,13 +272,19 @@ def _by_its_own_inverse(surface, points: np.ndarray, enough: float) -> np.ndarra
         value, slopes = places(uv), np.empty((len(uv), 2, 3))
         for k in range(2):
             shift = np.zeros_like(uv)
-            shift[:, k] = np.where(uv[:, k] < 0.5, 1.0e-6, -1.0e-6)
+            shift[:, k] = np.where(2.0 * uv[:, k] < low[k] + high[k], step[k], -step[k])
             slopes[:, k] = (places(uv + shift) - value) / shift[:, k, None]
         return value, slopes
 
+    # Only the surface knows where its chart ends, so the search stays among the parameters it gave itself.
     start = np.array([surface.local_uv(point) for point in points], dtype=float)
-    low, high = np.minimum(start.min(axis=0), 0.0), np.maximum(start.max(axis=0), 1.0)
-    return _descend(evaluate, start, points, enough, low, high)
+    low, high = start.min(axis=0), start.max(axis=0)
+    step = 1.0e-6 * (high - low)
+    distance = np.linalg.norm(places(start) - points, axis=1)
+    left = np.flatnonzero(distance > enough)
+    if len(left) and np.all(step > 0.0):
+        distance[left], _ = _descend(evaluate, start[left], points[left], enough, low, high)
+    return distance
 
 
 def _distance(surface, places: np.ndarray, enough: float = 0.0) -> np.ndarray:
@@ -368,14 +424,23 @@ def _single_rim(geometry, face) -> bool:
             # Through the tip of a cone the loop encloses the face.
             return None if radius.min() <= 1.0e-9 * radius.max() else np.arctan2(y, x) / (2.0 * np.pi)
     elif isinstance(surface, ExtrudedSurface):
-        ends = np.asarray(surface.directrix.point(np.array([0.0, 1.0])), dtype=float)
-        lower, upper = surface.directrix.bounds()
-        if np.linalg.norm(ends[1] - ends[0]) > 1.0e-9 * np.linalg.norm(upper - lower):
-            return False
-        first, last = surface.u_range
+        directrix = surface.directrix
+        if isinstance(directrix, EllipseDirectrix):
+            # Whatever part of the oval is stored: a loop goes round it or it does not.
+            frame = np.linalg.pinv(np.stack((directrix.u_vector, directrix.v_vector, surface.vector), axis=1))
 
-        def angle(points):
-            return first + surface.local_uv_many(points)[:, 0] * (last - first)
+            def angle(points):
+                x, y = (frame @ (points - directrix.center).T)[:2]
+                return np.arctan2(y, x) / (2.0 * np.pi)
+        else:
+            ends = np.asarray(directrix.point(np.array([0.0, 1.0])), dtype=float)
+            lower, upper = directrix.bounds()
+            if np.linalg.norm(ends[1] - ends[0]) > 1.0e-9 * np.linalg.norm(upper - lower):
+                return False
+            first, last = surface.u_range
+
+            def angle(points):
+                return first + surface.local_uv_many(points)[:, 0] * (last - first)
     else:
         return False
     total = 0.0
