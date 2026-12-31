@@ -49,6 +49,11 @@ def _polyline(points: np.ndarray, t: np.ndarray) -> np.ndarray:
     return points[index] + (points[index + 1] - points[index]) * (t * spans - index)[:, None]
 
 
+def _samples(points: np.ndarray) -> np.ndarray:
+    """Parameters of the points of an evenly divided polyline, of every so many where there are very many."""
+    return np.linspace(0.0, 1.0, len(points))[::len(points) // 129 + 1]
+
+
 def _ruled(surface, uv: np.ndarray) -> np.ndarray:
     first, second = (_polyline(side, uv[:, 0]) for side in (surface.first_boundary, surface.second_boundary))
     return first + uv[:, 1, None] * (second - first)
@@ -113,11 +118,13 @@ def _twist(grid: np.ndarray) -> np.ndarray:
     return 0.5 * np.divide(apart, size, out=np.zeros_like(size), where=size > 0.0).max(axis=(0, 1))
 
 
-def _facets(place, accuracy: float, points: np.ndarray) -> np.ndarray:
+def _facets(place, breaks, accuracy: float, points: np.ndarray) -> np.ndarray:
     """Places ``(3, 3, n, 3)`` on ``n`` pieces of the surface ``place(uv)`` over the unit square.
 
     Each piece is halved until it is short, straight and hardly twisted, so
-    that the triangles between its nine places follow the surface. Nothing is
+    that the triangles between its nine places follow the surface. The first
+    division is at the ``breaks`` of both parameters, where the surface may turn
+    or begin to bulge, so that none of that hides inside a piece. Nothing else is
     assumed about the parameters, which may be very uneven. Pieces too far away
     to be nearest to any of the ``points`` are left out, so a small face cut
     out of a large surface needs no more facets than others.
@@ -125,9 +132,10 @@ def _facets(place, accuracy: float, points: np.ndarray) -> np.ndarray:
     heart = 0.5 * (points.min(axis=0) + points.max(axis=0))
     spread = np.linalg.norm(points - heart, axis=1).max()
     nearest = np.inf
-    t = np.linspace(0.0, 1.0, 9)
-    low = np.stack(np.meshgrid(t[:-1], t[:-1], indexing="ij"), axis=-1).reshape(-1, 2)
-    high, done, long = low + t[1], [], None
+    t = [np.union1d(np.linspace(0.0, 1.0, 9), np.clip(own, 0.0, 1.0)) for own in breaks]
+    low = np.stack(np.meshgrid(t[0][:-1], t[1][:-1], indexing="ij"), axis=-1).reshape(-1, 2)
+    high = np.stack(np.meshgrid(t[0][1:], t[1][1:], indexing="ij"), axis=-1).reshape(-1, 2)
+    done, long = [], None
     for _ in range(80):
         at = np.stack((low, 0.5 * (low + high), high))
         uv = np.stack([np.stack((at[i, :, 0], at[j, :, 1]), axis=1) for i in range(3) for j in range(3)])
@@ -161,9 +169,9 @@ def _facets(place, accuracy: float, points: np.ndarray) -> np.ndarray:
     return np.concatenate(done, axis=2)
 
 
-def _from_surface(place, points: np.ndarray, accuracy: float) -> np.ndarray:
+def _from_surface(place, breaks, points: np.ndarray, accuracy: float) -> np.ndarray:
     """Distance of points from the surface ``place(uv)`` over the unit square, drawn with facets."""
-    grid = _facets(place, accuracy, points)
+    grid = _facets(place, breaks, accuracy, points)
     centre = grid[1, 1]
     ring = grid[[0, 1, 2, 2, 2, 1, 0, 0], [0, 0, 0, 1, 2, 2, 2, 1]]
     reach = np.linalg.norm(ring - centre, axis=2).max(axis=0)
@@ -179,8 +187,12 @@ def _from_surface(place, points: np.ndarray, accuracy: float) -> np.ndarray:
     return distance
 
 
-def _guess(place, grid: np.ndarray) -> np.ndarray | None:
-    """Parameters of a filled grid whose corners are those of the surface itself; ``None`` for any other face."""
+def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
+    """Distance of a filled grid from the places of a whole patch that belong to it by their order.
+
+    Never too small, and for an ordinary patch near enough to need no closer
+    look. ``None`` where the corners of the grid are not those of the surface.
+    """
     chart = np.array([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
     own, corners = place(chart), grid[[0, -1, -1, 0], [0, 0, -1, -1]]
     apart = np.linalg.norm(own[None] - corners[:, None], axis=2)
@@ -188,9 +200,24 @@ def _guess(place, grid: np.ndarray) -> np.ndarray | None:
     if len(set(match.tolist())) < 4 or apart.min(axis=1).max() > _LIMIT * np.linalg.norm(np.ptp(corners, axis=0)):
         return None
     p00, p10, p11, p01 = chart[match]
-    s, t = (np.linspace(0.0, 1.0, n) for n in grid.shape[:2])
-    s, t = s[:, None, None], t[None, :, None]
-    return ((1.0 - t) * ((1.0 - s) * p00 + s * p10) + t * ((1.0 - s) * p01 + s * p11)).reshape(-1, 2)
+    even = [np.linspace(0.0, 1.0, n) for n in grid.shape[:2]]
+
+    def at(s, t):
+        s, t = s[:, None, None], t[None, :, None]
+        uv = (1.0 - t) * ((1.0 - s) * p00 + s * p10) + t * ((1.0 - s) * p01 + s * p11)
+        return place(uv.reshape(-1, 2)).reshape(grid.shape)
+
+    found = at(*even)
+    distance = np.linalg.norm(found - grid, axis=2)
+    if distance.max() <= 0.5 * _LIMIT * np.linalg.norm(np.ptp(corners, axis=0)):
+        return distance
+    # The sides are divided evenly by length, the parameters of the surface may not be.
+    stations = []
+    for k, line in enumerate(even):
+        length = np.linalg.norm(np.diff(found, axis=k), axis=2).sum(axis=1 - k)
+        along = np.concatenate(([0.0], np.cumsum(length)))
+        stations.append(np.interp(line * along[-1], along, line) if along[-1] > 0.0 else line)
+    return np.minimum(distance, np.linalg.norm(at(*stations) - grid, axis=2))
 
 
 def _by_its_own_inverse(surface, points: np.ndarray) -> np.ndarray:
@@ -201,13 +228,13 @@ def _by_its_own_inverse(surface, points: np.ndarray) -> np.ndarray:
     not asked for any other place, and a point for which it has none, because
     it lies off the surface or for any other reason, is not compared.
     """
-    distance = np.zeros(len(points))
+    distance = np.full(len(points), np.nan)
     for i, point in enumerate(points):
         try:
             distance[i] = np.linalg.norm(np.asarray(surface.evaluate(*surface.local_uv(point)), dtype=float) - point)
         except Exception:  # noqa: BLE001 - what a surface of another kind raises is its own affair
             pass
-    return distance
+    return np.where(np.isfinite(distance), distance, 0.0)
 
 
 def _distance(surface, places: np.ndarray, accuracy: float) -> np.ndarray:
@@ -240,19 +267,26 @@ def _distances(surface, places: np.ndarray, points: np.ndarray, accuracy: float)
         return _from_curve(lambda t: across(np.asarray(surface.directrix.point(low + wide * t))), across(points), accuracy)
     if isinstance(surface, RuledSurface):
         def place(uv): return _ruled(surface, uv)
+        breaks = (_samples(surface.first_boundary), ())
     elif isinstance(surface, CoonsSurface):
         def place(uv): return _blended(surface, uv)
+        breaks = (np.append(_samples(surface.bottom), _samples(surface.top)),
+                  np.append(_samples(surface.left), _samples(surface.right)))
     elif isinstance(surface, NurbsSurface):
         place = surface.evaluate_many
+        breaks = [(np.asarray(knots) - low) / (high - low) for knots, (low, high) in (
+            (surface.knots_u, surface.u_range), (surface.knots_v, surface.v_range))]
     else:
-        return _by_its_own_inverse(surface, points)
-    guess = _guess(place, places) if places.ndim == 3 else None
-    if guess is not None:
-        # The filling of a whole patch, with even parameters, is its surface: no search is needed.
-        distance = np.linalg.norm(place(guess) - points, axis=1)
-        if distance.max() <= _CHORD_LIMIT / _ACCURACY * accuracy:
-            return distance
-    return _from_surface(place, points, accuracy)
+        # Each place may take the surface a search of its own, so few are asked for.
+        few = np.zeros(places.shape[:-1], dtype=bool)
+        few[(slice(None, None, 4),) * few.ndim] = True
+        distance = np.zeros(few.shape)
+        distance[few] = _by_its_own_inverse(surface, places[few])
+        return distance
+    guess = _by_guess(place, places) if places.ndim == 3 else None
+    if guess is not None and guess.max() <= _LIMIT / _ACCURACY * accuracy:
+        return guess
+    return _from_surface(place, breaks, points, accuracy)
 
 
 def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tuple[float, float]:
@@ -276,7 +310,7 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
         size = float(np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0)))
         distance = _distance(surface, grid, _ACCURACY * size)
         sides = max(float(side.max()) for side in (distance[0], distance[-1], distance[:, 0], distance[:, -1]))
-        if sides <= _CHORD_LIMIT * size or fineness >= 256:
+        if sides <= _CHORD_LIMIT * size or distance.max() <= _LIMIT * size or fineness >= 256:
             return max(float(distance[1:-1, 1:-1].max()) - sides, 0.0), size
         fineness *= 4
 

@@ -303,6 +303,24 @@ def test_the_distance_agrees_with_many_points_of_the_surface() -> None:
         assert near == pytest.approx(sampled, abs=0.03)
 
 
+def test_a_narrow_bulge_between_the_knots_is_seen() -> None:
+    k = (0.0, 0.0, 0.0, 0.126, 0.142, 0.1705, 0.1865, 1.0, 1.0, 1.0)
+    net = [[(0.5 * (k[i + 1] + k[i + 2]), float(j), 0.6 if (i, j) == (3, 1) else 0.0) for j in range(3)] for i in range(7)]
+    model = GeometryModel()
+    face = _whole(model, NurbsSurface(2, 2, k, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0), net))
+    assert not check_mappable(model, face).ok
+    with pytest.raises(MeshError, match="bulges between its edges"):
+        generate_mesh(model, target_size=1.0 / 32.0)
+
+
+@pytest.mark.parametrize("degrees", (60.0, 90.0, 180.0, 315.0))
+def test_an_ordinary_nurbs_panel_of_a_pipe_needs_no_facets(degrees, monkeypatch) -> None:
+    model = GeometryModel()
+    face = _whole(model, cylinder_to_nurbs(Cylinder((0.0, 0.0, 0.0), UP, EAST, 2.0, 8.0, 0.0, math.radians(degrees))))
+    monkeypatch.setattr(_support_departure, "_facets", None)
+    assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
+
+
 def test_a_twisted_patch_cut_from_a_larger_one_is_found_right() -> None:
     # Every line of equal parameter is straight; only the twist takes flat facets off the surface.
     lift = [[(a - 1.0 / 32.0) * (b - 1.0 / 32.0) for b in (0.0, 1.0)] for a in (0.0, 1.0)]
@@ -425,11 +443,13 @@ class _SlantedChart:
     def local_uv(self, point):
         u = 2.0 + min(max(math.atan2(point[1], point[0]) / (0.5 * math.pi), 0.0), 1.0)
         if abs(math.hypot(point[0], point[1]) - 2.0) > self.reach:
-            raise RuntimeError("off the surface")
+            if self.reach > 1e-11:
+                raise RuntimeError("off the surface")
+            return math.nan, math.nan
         return u, u + point[2] / 8.0
 
 
-@pytest.mark.parametrize("reach", (1.0, 1e-10))
+@pytest.mark.parametrize("reach", (1.0, 1e-10, 1e-12))
 def test_a_surface_of_another_kind_is_not_asked_for_places_outside_its_chart(reach) -> None:
     model = GeometryModel()
     arcs = [EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, math.pi / 2) for z in (0.0, 8.0)]
