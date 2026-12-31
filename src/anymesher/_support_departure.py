@@ -49,9 +49,45 @@ def _polyline(points: np.ndarray, t: np.ndarray) -> np.ndarray:
     return points[index] + (points[index + 1] - points[index]) * (t * spans - index)[:, None]
 
 
-def _samples(points: np.ndarray) -> np.ndarray:
-    """Parameters of the points of an evenly divided polyline, of every so many where there are very many."""
-    return np.linspace(0.0, 1.0, len(points))[::len(points) // 129 + 1]
+def _spans(t: np.ndarray, travel: np.ndarray, degree: int, accuracy: float) -> np.ndarray:
+    """Parameters that divide a direction of a surface so that no bulge hides between the places sampled.
+
+    Between two ``t`` the surface is a polynomial of ``degree``, or a quotient
+    of two. One that is flat at more places than its degree is flat all over,
+    so each span gets as many parts as that takes with three places in each.
+    Spans in which the surface has hardly travelled are taken together.
+    """
+    kept = [0]
+    for i in range(1, len(t) - 1):
+        if travel[i] - travel[kept[-1]] > 5.0 * accuracy:
+            kept.append(i)
+    t = np.append(t[kept], t[-1])
+    parts = max(1, degree - 1)
+    return np.unique(np.concatenate([t[:-1] + (t[1:] - t[:-1]) * k / parts for k in range(parts)] + [t[-1:]]))
+
+
+def _travel(*lines: np.ndarray) -> np.ndarray:
+    """How far lines ``(n, 3)`` of matched points have come at each point, the farthest of them."""
+    steps = np.max([np.linalg.norm(np.diff(line, axis=0), axis=1) for line in lines], axis=0)
+    return np.concatenate(([0.0], np.cumsum(steps)))
+
+
+def _samples(accuracy: float, *sides: np.ndarray) -> np.ndarray:
+    """Divisions at the points of evenly divided polylines, at every so many where there are very many."""
+    found = []
+    for points in sides:
+        rows = np.append(np.arange(len(points) - 1)[::len(points) // 129 + 1], len(points) - 1)
+        found.append(_spans(rows / (len(points) - 1), _travel(points)[rows], 1, accuracy))
+    return np.concatenate(found)
+
+
+def _knot_spans(knots, degree: int, limits, controls: np.ndarray, accuracy: float) -> np.ndarray:
+    """Divisions at the knots of one direction of a NURBS surface, the first one of ``controls``."""
+    knots, (low, high) = np.asarray(knots, dtype=float), limits
+    middle = np.array([knots[i + 1:i + degree + 1].mean() for i in range(len(controls))])
+    travel = _travel(*np.swapaxes(controls, 0, 1))
+    t = np.unique(np.concatenate(([low], knots[(knots > low) & (knots < high)], [high])))
+    return (_spans(t, np.interp(t, middle, travel), degree, accuracy) - low) / (high - low)
 
 
 def _ruled(surface, uv: np.ndarray) -> np.ndarray:
@@ -220,20 +256,42 @@ def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
     return np.minimum(distance, np.linalg.norm(at(*stations) - grid, axis=2))
 
 
-def _by_its_own_inverse(surface, points: np.ndarray) -> np.ndarray:
-    """Distance from the place that a surface itself gives for each point.
+def _by_its_own_inverse(surface, places: np.ndarray, accuracy: float) -> np.ndarray:
+    """Distance of points ``(..., 3)`` from the places that a surface itself gives for them.
 
     For a surface that offers no more than the kernel asks of every one:
-    ``evaluate`` and ``local_uv``. Only it knows where its chart ends, so it is
-    not asked for any other place, and a point for which it has none, because
-    it lies off the surface or for any other reason, is not compared.
+    ``evaluate`` and ``local_uv``. A point for which it has no place, because it
+    lies off the surface or for any other reason, is not compared. Each inverse
+    may be a search, so in a grid it is asked for every fourth station; between
+    those the parameters are interpolated, and asked for only where that leads
+    to a place too far away.
     """
-    distance = np.full(len(points), np.nan)
-    for i, point in enumerate(points):
+    def ask(method, *values):
         try:
-            distance[i] = np.linalg.norm(np.asarray(surface.evaluate(*surface.local_uv(point)), dtype=float) - point)
+            found = np.asarray(method(*values), dtype=float)
         except Exception:  # noqa: BLE001 - what a surface of another kind raises is its own affair
-            pass
+            return np.nan
+        return found if np.all(np.isfinite(found)) else np.nan
+
+    def distance_at(uv, points):
+        value = np.full((len(points), 3), np.nan)
+        for i in np.flatnonzero(np.all(np.isfinite(uv), axis=1)):
+            value[i] = ask(surface.evaluate, float(uv[i, 0]), float(uv[i, 1]))
+        return np.linalg.norm(value - points, axis=1)
+
+    points = places.reshape(-1, 3)
+    uv, distance = np.full((len(points), 2), np.nan), np.full(len(points), np.nan)
+    if places.ndim == 3:
+        rows, columns = (np.unique(np.append(np.arange(0, n, 4), n - 1)) for n in places.shape[:2])
+        few = np.array([[ask(surface.local_uv, places[i, j]) * np.ones(2) for j in columns] for i in rows])
+        across = np.stack([[np.interp(np.arange(places.shape[1]), columns, line) for line in few[:, :, k]] for k in (0, 1)])
+        uv = np.stack([np.stack([np.interp(np.arange(places.shape[0]), rows, line) for line in one.T], axis=1)
+                       for one in across], axis=-1).reshape(-1, 2)
+        distance = distance_at(uv, points)
+    far = np.flatnonzero(~(distance <= 5.0 * accuracy))
+    if len(far):
+        uv = np.array([ask(surface.local_uv, points[i]) * np.ones(2) for i in far])
+        distance[far] = np.fmin(distance[far], distance_at(uv, points[far]))
     return np.where(np.isfinite(distance), distance, 0.0)
 
 
@@ -267,22 +325,18 @@ def _distances(surface, places: np.ndarray, points: np.ndarray, accuracy: float)
         return _from_curve(lambda t: across(np.asarray(surface.directrix.point(low + wide * t))), across(points), accuracy)
     if isinstance(surface, RuledSurface):
         def place(uv): return _ruled(surface, uv)
-        breaks = (_samples(surface.first_boundary), ())
+        first, second = surface.first_boundary, surface.second_boundary
+        breaks = (_samples(accuracy, first, second), ())
     elif isinstance(surface, CoonsSurface):
         def place(uv): return _blended(surface, uv)
-        breaks = (np.append(_samples(surface.bottom), _samples(surface.top)),
-                  np.append(_samples(surface.left), _samples(surface.right)))
+        breaks = _samples(accuracy, surface.bottom, surface.top), _samples(accuracy, surface.left, surface.right)
     elif isinstance(surface, NurbsSurface):
         place = surface.evaluate_many
-        breaks = [(np.asarray(knots) - low) / (high - low) for knots, (low, high) in (
-            (surface.knots_u, surface.u_range), (surface.knots_v, surface.v_range))]
+        net = np.asarray(surface.controls, dtype=float)
+        breaks = (_knot_spans(surface.knots_u, surface.degree_u, surface.u_range, net, accuracy),
+                  _knot_spans(surface.knots_v, surface.degree_v, surface.v_range, np.swapaxes(net, 0, 1), accuracy))
     else:
-        # Each place may take the surface a search of its own, so few are asked for.
-        few = np.zeros(places.shape[:-1], dtype=bool)
-        few[(slice(None, None, 4),) * few.ndim] = True
-        distance = np.zeros(few.shape)
-        distance[few] = _by_its_own_inverse(surface, places[few])
-        return distance
+        return _by_its_own_inverse(surface, places, accuracy).reshape(-1)
     guess = _by_guess(place, places) if places.ndim == 3 else None
     if guess is not None and guess.max() <= _LIMIT / _ACCURACY * accuracy:
         return guess

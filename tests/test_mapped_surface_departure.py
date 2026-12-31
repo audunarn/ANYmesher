@@ -313,6 +313,28 @@ def test_a_narrow_bulge_between_the_knots_is_seen() -> None:
         generate_mesh(model, target_size=1.0 / 32.0)
 
 
+def test_a_wave_inside_one_knot_span_is_seen() -> None:
+    # Flat at both ends and in the middle of the span, with a bulge on either side.
+    k = (0.0,) * 7 + (0.14,) * 6 + (0.18,) * 6 + (1.0,) * 7
+    xs = [*np.linspace(0.0, 0.2, 7), *np.linspace(0.2, 0.36, 7)[1:], *np.linspace(0.36, 1.0, 7)[1:]]
+    wave = (0.0, 0.0, 3.2, -4.8, 3.2, 0.0, 0.0)
+    net = [[(float(x), float(j), wave[i - 6] if 6 <= i <= 12 and j == 1 else 0.0) for j in range(3)] for i, x in enumerate(xs)]
+    model = GeometryModel()
+    face = _whole(model, NurbsSurface(6, 2, k, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0), net))
+    assert not check_mappable(model, face).ok
+
+
+def test_a_flat_patch_with_very_many_crowded_knots_is_checked_with_few_facets(monkeypatch) -> None:
+    t = np.linspace(0.0, 1.0, 129)
+    knots, at = (0.0, *t.tolist(), 1.0), (t ** 16).tolist()
+    model = GeometryModel()
+    face = _whole(model, NurbsSurface(1, 1, knots, knots, [[(x, y, 0.0) for y in at] for x in at]))
+    made, facets = [], _support_departure._facets
+    monkeypatch.setattr(_support_departure, "_facets", lambda *args: made.append(facets(*args)) or made[-1])
+    assert check_mappable(model, face).ok
+    assert all(one.shape[2] < 5000 for one in made)
+
+
 @pytest.mark.parametrize("degrees", (60.0, 90.0, 180.0, 315.0))
 def test_an_ordinary_nurbs_panel_of_a_pipe_needs_no_facets(degrees, monkeypatch) -> None:
     model = GeometryModel()
@@ -445,16 +467,32 @@ class _SlantedChart:
         if abs(math.hypot(point[0], point[1]) - 2.0) > self.reach:
             if self.reach > 1e-11:
                 raise RuntimeError("off the surface")
-            return math.nan, math.nan
+            return (math.nan, math.nan) if self.reach > 1e-13 else (math.inf, point[2])
         return u, u + point[2] / 8.0
 
 
-@pytest.mark.parametrize("reach", (1.0, 1e-10, 1e-12))
+@pytest.mark.parametrize("reach", (1.0, 1e-10, 1e-12, 1e-14))
 def test_a_surface_of_another_kind_is_not_asked_for_places_outside_its_chart(reach) -> None:
     model = GeometryModel()
     arcs = [EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, math.pi / 2) for z in (0.0, 8.0)]
     face = _between(model, *arcs, _SlantedChart(reach))
     assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
+
+
+class _NarrowBulge:
+    """Flat but for a bulge three stations wide, between those for which the inverse is asked first."""
+
+    def evaluate(self, u, v):
+        t = 8.0 * (u - 0.203125)
+        return np.array([u, v, 0.56 * math.sin(math.pi * t) ** 2 * v * (1.0 - v) if 0.0 < t < 1.0 else 0.0])
+
+    def local_uv(self, point):
+        return float(point[0]), float(point[1])
+
+
+def test_a_narrow_bulge_of_a_surface_of_another_kind_is_seen() -> None:
+    model, face = _unit_square(_NarrowBulge())
+    assert not check_mappable(model, face).ok
 
 
 class _Sheet:
