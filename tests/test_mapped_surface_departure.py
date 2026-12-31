@@ -135,8 +135,9 @@ def test_the_mapped_function_refuses_a_single_rim(surface) -> None:
         model, face = _one_rim(surface)
         with pytest.raises(MeshError, match="single rim"):
             generate_mesh(model, target_size=size)
-    report = check_mappable(model, face)
-    assert not report.ok and any("Divide it into panels" in message for message in report.messages)
+    for count in (3, 4):
+        report = check_mappable(*_one_rim(surface, count))
+        assert not report.ok and any("Divide it into panels" in message for message in report.messages)
 
 
 @pytest.mark.parametrize("surface", (CONE, WALL), ids=("cone", "wall"))
@@ -244,6 +245,20 @@ def test_a_turn_that_is_hidden_in_a_long_climb_is_counted() -> None:
     assert not has_single_rim(model, face)
 
 
+@pytest.mark.parametrize("weight", (50.0, 5000.0))
+def test_a_rim_with_a_very_unevenly_parameterized_edge_is_refused(weight) -> None:
+    wall = cylinder_to_nurbs(Cylinder((0.0, 0.0, 0.0), UP, EAST, 2.0, 1.0, 0.0, math.radians(240.0)))
+    model, sweep = GeometryModel(), math.radians(40.0)
+    curves = [CurveOnSurface(wall, NurbsCurve(1, (0.0, 0.0, 1.0, 1.0), ((0.0, 0.0), (1.0, 0.0)), (weight, 1.0)))]
+    curves += [EllipticArc((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), (6 + i) * sweep, sweep) for i in range(3)]
+    points = model.add_points([tuple(curve.evaluate(0.0)) for curve in curves])
+    edges = [model.add_curve(points[i], points[(i + 1) % 4], curves[i]) for i in range(4)]
+    face = model.add_face(edges, surface=SHALLOW)
+    assert not check_mappable(model, face).ok
+    with pytest.raises(MeshError, match="single rim"):
+        generate_mesh(model, target_size=10.0, overrides={edge: 1 for edge in model.edges})
+
+
 def _patch_far_from_even():
     """A flat skew patch whose weights crowd nearly all of the chart at one side."""
     model = GeometryModel()
@@ -261,7 +276,7 @@ def test_a_flat_patch_with_very_uneven_weights_is_found_flat() -> None:
     assert generate_mesh(model, target_size=0.5).quads
     s, t = np.meshgrid(np.linspace(0.0, 1.0, 11), np.linspace(0.0, 1.0, 11))
     points = np.stack((0.45 * s + 0.55 * t, t, 0.0 * s), axis=-1).reshape(-1, 3)
-    assert _distance(surface, points).max() < 1e-6
+    assert _distance(surface, points, 1e-4).max() < 1e-9
 
 
 def _sampled(surface, points, count=1201):
@@ -281,27 +296,37 @@ def test_the_distance_agrees_with_many_points_of_the_surface() -> None:
                 next(iter(dome.faces.values())).surface)
     points = np.random.default_rng(7).uniform((0.2, 0.2, -0.5), (2.8, 1.8, 1.5), (40, 3))
     for surface in surfaces:
-        near, sampled = _distance(surface, points), _sampled(surface, points)
-        assert np.all(near <= 1.001 * sampled + 1e-3)      # the search ends where a step gains less than 1e-4
+        near, sampled = _distance(surface, points, 1e-4), _sampled(surface, points)
+        assert np.all(near <= sampled + 5e-4)
         assert near == pytest.approx(sampled, abs=0.03)
+
+
+@pytest.mark.parametrize("size", (1.0, 0.1, 0.001))
+def test_a_small_part_of_a_large_surface_is_measured_as_closely(size) -> None:
+    wall = cylinder_to_nurbs(Cylinder((0.0, 0.0, 0.0), UP, EAST, 1.0, 2.0, 0.0, 3.0))
+    angle, z = np.meshgrid(1.0 + size * np.linspace(0.0, 1.0, 25), 1.0 + size * np.linspace(0.0, 1.0, 25))
+    for off in (0.0, 0.02 * size):
+        points = np.stack(((1.0 + off) * np.cos(angle), (1.0 + off) * np.sin(angle), z), axis=-1).reshape(-1, 3)
+        assert _distance(wall, points, 5e-4 * size) == pytest.approx(off, abs=6e-4 * size)
 
 
 def test_the_distance_from_a_leaning_extrusion_is_measured_square_to_its_lines() -> None:
     # Swept at 45 degrees along x: a point 0.1 outside the end of the profile is 0.1 / sqrt(2) from the surface.
     surface = ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)), (1.0, 0.0, 1.0))
     points = np.array([(1.1, 0.0, 0.0), (0.0, 1.1, 0.0), (3.1, 0.0, 2.0)])
-    assert _distance(surface, points)[0] == pytest.approx(0.1 / math.sqrt(2.0), abs=1e-9)
-    assert np.all(_distance(surface, points)[1:] <= (0.1 + 1e-9, 0.1 / math.sqrt(2.0) + 1e-9))
+    near = _distance(surface, points, 1e-5)
+    assert near[0] == pytest.approx(0.1 / math.sqrt(2.0), abs=2e-5)
+    assert np.all(near[1:] <= (0.1 + 2e-5, 0.1 / math.sqrt(2.0) + 2e-5))
     # Almost flat along x, the lines pass close to every point inside the profile.
     surface = ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)), (1000.0, 0.0, 1.0))
-    assert _distance(surface, np.array([(0.9, 0.0, 0.0)]))[0] < 2e-4
+    assert _distance(surface, np.array([(0.9, 0.0, 0.0)]), 1e-5)[0] < 2e-4
 
 
 def test_the_distance_past_the_tip_of_a_cone_is_that_to_the_tip() -> None:
     opening = Cone((0.0, 0.0, 0.0), UP, EAST, 0.0, 2.0, 2.0)
     points = np.array([(0.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (2.0, 0.0, 1.0)])
-    assert _distance(opening, points) == pytest.approx((1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
-    assert _distance(CONE, points * (1.0, 1.0, -1.0) + (0.0, 0.0, 2.0)) == pytest.approx(
+    assert _distance(opening, points, 0.0) == pytest.approx((1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
+    assert _distance(CONE, points * (1.0, 1.0, -1.0) + (0.0, 0.0, 2.0), 0.0) == pytest.approx(
         (1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
 
 
@@ -321,7 +346,7 @@ def test_a_flat_blend_whose_samples_crowd_at_its_ends_is_found_flat(crowd) -> No
     assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.25).quads
     points = np.random.default_rng(3).uniform((0.0, 0.0, 0.1), (1.0, 1.0, 0.1), (200, 3))
     for crowded in (surface, RuledSurface(x, x + (0.0, 1.0, 0.0))):
-        assert _distance(crowded, points) == pytest.approx(0.1, abs=1e-5)
+        assert _distance(crowded, points, 5e-4) == pytest.approx(0.1, abs=1e-9)
 
 
 @pytest.mark.parametrize("weights", (
@@ -336,21 +361,22 @@ def test_a_flat_nurbs_patch_is_found_flat_whatever_its_weights(weights) -> None:
         assert generate_mesh(model, target_size=0.25).quads
     t = np.linspace(0.0, 1.0, 25)
     grid = np.stack((*np.meshgrid(t, t, indexing="ij"), np.zeros((25, 25))), axis=-1)
-    assert _distance(surface, grid, 5e-4).max() <= 1e-3
+    assert _distance(surface, grid, 5e-4).max() <= 1e-9
 
 
-@pytest.mark.parametrize("weight", (100.0, 1000.0, 10000.0))
-def test_a_flat_nurbs_patch_with_one_heavy_control_is_found_flat_soon(weight) -> None:
+@pytest.mark.parametrize("weight", (100.0, 1000.0, 1e6))
+@pytest.mark.parametrize("middle", ((0.5, 0.5, 0.0), (0.08, 0.85, 0.0)), ids=("centred", "aside"))
+def test_a_flat_nurbs_patch_with_one_heavy_control_is_found_flat_soon(weight, middle) -> None:
     at, knots = (0.0, 0.5, 1.0), (0.0,) * 3 + (1.0,) * 3
-    net = tuple(tuple((x, y, 0.0) for y in at) for x in at)
+    net = [[(x, y, 0.0) for y in at] for x in at]
+    net[1][1] = middle
     model = GeometryModel()
-    surface = NurbsSurface(2, 2, knots, knots, net, ((1.0, 1.0, 1.0), (1.0, weight, 1.0), (1.0, 1.0, 1.0)))
+    face = _whole(model, NurbsSurface(2, 2, knots, knots, net, ((1.0, 1.0, 1.0), (1.0, weight, 1.0), (1.0, 1.0, 1.0))))
     asked, evaluate_many = [], NurbsSurface.evaluate_many
-    face = _whole(model, surface)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(NurbsSurface, "evaluate_many", lambda self, uv: asked.append(1) or evaluate_many(self, uv))
         assert not leaves_surface(model, face)
-    assert len(asked) < 1500        # thousands of rounds for a few points took seconds
+    assert len(asked) < 100         # a search with thousands of small rounds took seconds
     assert generate_mesh(model, target_size=0.25).quads
 
 
@@ -369,7 +395,10 @@ def test_a_narrow_oval_with_one_rim_is_refused(oval) -> None:
 
 
 class _SlantedChart:
-    """A quarter of a pipe wall whose chart is a slanted strip."""
+    """A quarter of a pipe wall whose chart is a slanted strip; it places no point farther off than ``reach``."""
+
+    def __init__(self, reach):
+        self.reach = reach
 
     def evaluate(self, u, v):
         if not (2.0 <= u <= 3.0 and u - 1e-12 <= v <= u + 1.0 + 1e-12):
@@ -379,13 +408,16 @@ class _SlantedChart:
 
     def local_uv(self, point):
         u = 2.0 + min(max(math.atan2(point[1], point[0]) / (0.5 * math.pi), 0.0), 1.0)
+        if abs(math.hypot(point[0], point[1]) - 2.0) > self.reach:
+            raise ValueError("off the surface")
         return u, u + point[2] / 8.0
 
 
-def test_a_surface_of_another_kind_is_not_asked_for_places_outside_its_chart() -> None:
+@pytest.mark.parametrize("reach", (1.0, 1e-10))
+def test_a_surface_of_another_kind_is_not_asked_for_places_outside_its_chart(reach) -> None:
     model = GeometryModel()
     arcs = [EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, math.pi / 2) for z in (0.0, 8.0)]
-    face = _between(model, *arcs, _SlantedChart())
+    face = _between(model, *arcs, _SlantedChart(reach))
     assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
 
 

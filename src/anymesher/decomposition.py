@@ -53,6 +53,12 @@ class MappabilityReport:
         return f"face {self.face_id}: {state}. " + " ".join(self.messages)
 
 
+_SINGLE_RIM = (
+    "its single rim goes round its surface, so the edges do not enclose the "
+    "face. Divide it into panels between straight edges."
+)
+
+
 def check_mappable(geometry: GeometryModel, face_id: int) -> MappabilityReport:
     """Report whether a face is suitable for the mapped quad backend."""
 
@@ -65,6 +71,7 @@ def check_mappable(geometry: GeometryModel, face_id: int) -> MappabilityReport:
     if len(face.corners) != 4:
         counts = (0, 0, 0, 0)
         messages.append(
+            _SINGLE_RIM if has_single_rim(geometry, face_id) else
             f"the boundary has only {len(face.loop)} edges; a mapped face "
             "needs four sides. Split the boundary, or use triangle_to_quads "
             "for a three-sided region."
@@ -94,10 +101,7 @@ def check_mappable(geometry: GeometryModel, face_id: int) -> MappabilityReport:
             "into four-sided patches or mesh it natively."
         )
     elif has_single_rim(geometry, face_id):
-        messages.append(
-            "its single rim goes round its surface, so the edges do not enclose "
-            "the face. Divide it into panels between straight edges."
-        )
+        messages.append(_SINGLE_RIM)
     elif grid is not None and leaves_surface(geometry, face_id, grid):
         messages.append(
             "the surface bulges between the four declared sides, so a mapped "
