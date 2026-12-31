@@ -1,0 +1,182 @@
+"""A mapped face is filled from its sides; the result must lie on the surface.
+
+Through 0.5.0 nothing compared the two. A cone stored as one face, or a
+cylinder wall with one of its rims, has a boundary of four edges and was
+published as a flat disc across that rim, without a message.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from anygeometry import GeometryModel, OrientedEdge
+from anygeometry.exact_curves import EllipticArc
+from anygeometry.extrusions import EllipseDirectrix
+from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface
+from anygeometry.surfaces import Cone, Cylinder, ExtrudedSurface, Plane, RuledSurface
+
+from anymesher import StructuredMeshingOptions, check_mappable
+from anymesher._support_departure import fill_departure, leaves_surface
+from anymesher._mapped_fold import mapped_face_grid
+from anymesher.errors import MeshError
+from anymesher.hybrid import generate_hybrid_mesh_result
+from anymesher.mapped import generate_mesh
+
+UP, EAST = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
+CONE = Cone((0.0, 0.0, 0.0), UP, EAST, 2.0, 0.0, 2.0)
+SHALLOW = Cone((0.0, 0.0, 0.0), UP, EAST, 2.0, 0.0, 0.02)
+WALL = Cylinder((0.0, 0.0, 0.0), UP, EAST, 2.0, 3.0)
+OVAL = ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 1.0, 0.0)), (0.0, 0.0, 3.0))
+
+
+def _rim(model, count, second=2.0, height=0.0, turn=1.0):
+    step = turn * 2.0 * math.pi / count
+    arcs = [EllipticArc((0.0, 0.0, height), (2.0, 0.0, 0.0), (0.0, second, 0.0), i * step, step) for i in range(count)]
+    points = model.add_points([tuple(arc.evaluate(0.0)) for arc in arcs])
+    return [model.add_curve(points[i], points[(i + 1) % count], arcs[i]) for i in range(count)]
+
+
+def _one_rim(surface, count=4, turn=1.0):
+    model = GeometryModel()
+    second = 1.0 if surface is OVAL else 2.0
+    return model, model.add_face(_rim(model, count, second, turn=turn), surface=surface)
+
+
+def _between(model, lower, upper, surface):
+    """A panel between two arcs that both run from the first to the second straight side."""
+    points = model.add_points([tuple(curve.evaluate(t)) for curve in (lower, upper) for t in (0.0, 1.0)])
+    loop = [(model.add_curve(points[0], points[1], lower), True), (model.add_line(points[1], points[3]), True),
+            (model.add_curve(points[2], points[3], upper), False), (model.add_line(points[0], points[2]), False)]
+    return model.add_face_from_loop([OrientedEdge(*use) for use in loop], (0, 1, 2, 3), surface=surface)
+
+
+def _pipe_panel(slope=0.0, sweep=math.pi / 2):
+    model = GeometryModel()
+    arcs = (EllipticArc((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, sweep),
+            EllipticArc((0.0, 0.0, 8.0), (2.0, 0.0, 2.0 * slope), (0.0, 2.0, 0.0), 0.0, sweep))
+    return model, _between(model, *arcs, Cylinder((0.0, 0.0, 0.0), UP, EAST, 2.0, 20.0))
+
+
+def _cone_panel():
+    model = GeometryModel()
+    arcs = (EllipticArc((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, math.pi / 2),
+            EllipticArc((0.0, 0.0, 2.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.0, math.pi / 2))
+    return model, _between(model, *arcs, Cone((0.0, 0.0, 0.0), UP, EAST, 2.0, 1.0, 2.0))
+
+
+def _half_pipe():
+    model, t = GeometryModel(), np.linspace(0.0, 1.0, 65)
+    arcs = [EllipticArc((0.0, y, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.0, math.pi) for y in (0.0, 3.0)]
+    return model, _between(model, *arcs, RuledSurface(*(arc.evaluate(t) for arc in arcs)))
+
+
+def _diamond(half, height):
+    """Cut out of a pipe wall by four sloping planes: the wall bulges between the four sides."""
+    model, slope = GeometryModel(), height / math.sin(half)
+
+    def side(up, sign, first, last):
+        return EllipticArc((0.0, 0.0, up * height), (1.0, 0.0, 0.0), (0.0, 1.0, -up * sign * slope), first, last - first)
+
+    curves = (side(-1.0, 1.0, 0.0, half), side(1.0, 1.0, half, 0.0),
+              side(1.0, -1.0, 0.0, -half), side(-1.0, -1.0, -half, 0.0))
+    points = model.add_points([tuple(curve.evaluate(0.0)) for curve in curves])
+    edges = [model.add_curve(points[i], points[(i + 1) % 4], curves[i]) for i in range(4)]
+    return model, model.add_face(edges, surface=Cylinder((0.0, 0.0, -3.0), UP, (-1.0, 0.0, 0.0), 1.0, 6.0))
+
+
+def _shell(height):
+    """A 4 x 4 m NURBS shell with flat edges."""
+    model, at = GeometryModel(), (0.0, 1.0, 2.0, 3.0, 4.0)
+    surface = NurbsSurface(4, 4, (0.0,) * 5 + (1.0,) * 5, (0.0,) * 5 + (1.0,) * 5, tuple(
+        tuple((x, y, height if 0.0 < x < 4.0 and 0.0 < y < 4.0 else 0.0) for y in at) for x in at))
+    chart = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+    points = model.add_points([tuple(surface.evaluate(*uv)) for uv in chart])
+    edges = [model.add_curve(points[i], points[(i + 1) % 4], CurveOnSurface(
+        surface, NurbsCurve(1, (0.0, 0.0, 1.0, 1.0), (chart[i], chart[(i + 1) % 4])))) for i in range(4)]
+    return model, model.add_face(edges, surface=surface)
+
+
+ROUTES = {
+    "automatic": {}, "mapped": {"strategy": "mapped"}, "native": {"strategy": "native"},
+    "quadratic": {"order": "quadratic"}, "triangles": {"recombine": False},
+    "structured": {"structured_options": StructuredMeshingOptions()},
+}
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("surface", (CONE, SHALLOW, WALL, OVAL), ids=("cone", "shallow", "wall", "oval"))
+def test_a_single_rim_is_refused_by_name(surface, route) -> None:
+    model, face = _one_rim(surface)
+    with pytest.raises(MeshError, match=rf"face {face} has a single rim that goes round its {type(surface).__name__}"):
+        generate_hybrid_mesh_result(model, target_size=0.4, **ROUTES[route])
+
+
+@pytest.mark.parametrize("count", (3, 5, 6, 8))
+@pytest.mark.parametrize("turn", (1.0, -1.0))
+def test_the_number_and_direction_of_the_rim_edges_do_not_matter(count, turn) -> None:
+    for surface in (CONE, WALL):
+        model, face = _one_rim(surface, count, turn)
+        with pytest.raises(MeshError, match="single rim"):
+            generate_hybrid_mesh_result(model, target_size=0.4)
+
+
+@pytest.mark.parametrize("surface", (CONE, WALL, OVAL), ids=("cone", "wall", "oval"))
+def test_the_mapped_function_refuses_a_single_rim(surface) -> None:
+    model, face = _one_rim(surface)
+    with pytest.raises(MeshError, match="single rim"):
+        generate_mesh(model, target_size=0.4)
+    assert not check_mappable(model, face).ok
+
+
+def test_the_mapped_function_refuses_a_dome_with_flat_edges() -> None:
+    model, face = _shell(1.6)
+    with pytest.raises(MeshError, match=rf"face {face}.*NurbsSurface.*bulges between its edges"):
+        generate_mesh(model, target_size=0.4)
+    report = check_mappable(model, face)
+    assert not report.ok and any("bulges" in message for message in report.messages)
+
+
+def test_a_face_that_bulges_between_its_sides_is_meshed_on_its_surface() -> None:
+    model, face = _diamond(math.radians(75.0), 2.0)
+    mesh = generate_hybrid_mesh_result(model, target_size=0.4).mesh
+    assert mesh.hybrid_diagnostics["strategy_by_face"] == {face: "native"}
+    points = np.array(list(mesh.nodes.values()))
+    assert np.hypot(points[:, 0], points[:, 1]) == pytest.approx(1.0, abs=1e-9)
+    with pytest.raises(MeshError, match="bulges between its edges"):
+        generate_hybrid_mesh_result(model, target_size=0.4, strategy="mapped")
+
+
+@pytest.mark.parametrize("build", (
+    _pipe_panel, lambda: _pipe_panel(sweep=math.pi), lambda: _pipe_panel(math.tan(math.radians(60.0))),
+    lambda: _pipe_panel(math.tan(math.radians(70.0)), math.pi), _cone_panel, _half_pipe,
+), ids=("pipe", "half pipe wall", "cut at 60", "half cut at 70", "cone panel", "ruled half pipe"))
+def test_ordinary_curved_panels_stay_mapped(build) -> None:
+    model, face = build()
+    assert check_mappable(model, face).ok
+    mesh = generate_hybrid_mesh_result(model, target_size=0.5).mesh
+    assert mesh.hybrid_diagnostics["strategy_by_face"] == {face: "mapped"}
+
+
+def test_a_flat_disc_and_a_flat_nurbs_patch_stay_mapped() -> None:
+    model = GeometryModel()
+    model.add_face(_rim(model, 4), surface=Plane((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)))
+    assert generate_mesh(model, target_size=0.4).quads
+    model, _ = _shell(0.0)
+    assert generate_mesh(model, target_size=0.4).quads
+
+
+def test_the_stored_ends_of_a_round_surface_do_not_count() -> None:
+    # A trim may go on past the stored height of its cylinder or cone.
+    model, face = _pipe_panel()
+    grid = mapped_face_grid(model, face) + (0.0, 0.0, 50.0)
+    assert not leaves_surface(model, face, grid)
+    assert fill_departure(model, face, grid)[0] < 1e-12
+
+
+def test_a_grid_that_is_not_a_number_is_not_admitted() -> None:
+    model, face = _pipe_panel()
+    grid = mapped_face_grid(model, face)
+    grid[3, 3] = np.nan
+    assert leaves_surface(model, face, grid)

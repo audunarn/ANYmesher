@@ -31,6 +31,7 @@ from anygeometry.model import GeometryModel
 from anygeometry.structural import AttachmentTargetKind
 
 from ._mapped_fold import grid_folds
+from ._support_departure import refuse_departure
 from .errors import MeshError
 from .mesh import Coupling, Mesh, _NATIVE_MESH_CLASS, _NATIVE_MESH_NAMESPACE
 from .refinement import Refinement, SizeField
@@ -797,6 +798,7 @@ def _build_face(
             "an L-shaped plate). Mesh it with the native strategy, or split it "
             "into four-sided patches."
         )
+    refuse_departure(geometry, face_id, blended)
     if step == 1:
         # Keep the original i-then-j numbering and the unchanged Coons values.
         # Row views avoid copying the full interior coordinate array.
