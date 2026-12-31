@@ -531,17 +531,21 @@ def test_a_surface_of_very_many_pieces_is_measured_in_lots(monkeypatch) -> None:
     assert len(lots) > 1
 
 
-def test_a_net_of_many_tall_spikes_is_measured_with_few_triangles(monkeypatch) -> None:
-    n, looked = 24, []
+@pytest.mark.parametrize("turned", (False, True))
+def test_a_net_of_many_tall_spikes_is_measured_with_few_triangles(turned, monkeypatch) -> None:
+    n, looked = 73, []
     k = (0.0, *np.linspace(0.0, 1.0, n).tolist(), 1.0)
     net = [[(i / (n - 1), j / (n - 1), 2.0 * (-1) ** (i + j) if 0 < i < n - 1 and 0 < j < n - 1 else 0.0)
             for j in range(n)] for i in range(n)]
+    if turned:                          # so that the spikes lie along none of the axes
+        first, second = np.array((1.0, -1.0, 0.0)) / math.sqrt(2.0), np.array((1.0, 1.0, -2.0)) / math.sqrt(6.0)
+        net = (np.array(net) @ np.array((first, second, np.cross(first, second)))).tolist()
     model = GeometryModel()
     face = _whole(model, NurbsSurface(1, 1, k, k, net))
     from_triangles = _support_departure._from_triangles
     monkeypatch.setattr(_support_departure, "_from_triangles",
                         lambda points, corners: looked.append(len(points)) or from_triangles(points, corners))
-    assert not check_mappable(model, face).ok
+    assert check_mappable(model, face).ok    # the spikes stand so close that each point is near one
     assert max(looked) <= 100_000       # at a time, for the memory
     assert sum(looked) <= 1_000_000     # in all, for the time
 

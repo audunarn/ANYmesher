@@ -228,18 +228,27 @@ def _from_surface(place, breaks, points: np.ndarray, accuracy: float) -> np.ndar
     grid = _facets(place, breaks, accuracy, points)
     if not grid.shape[2]:
         return np.full(len(points), np.inf)
+    middle = grid[1, 1].mean(axis=0)
+    grid, points = grid - middle, points - middle
     centre = grid[1, 1]
     ring = grid[[0, 1, 2, 2, 2, 1, 0, 0], [0, 0, 0, 1, 2, 2, 2, 1]]
-    low, high = np.minimum(centre, ring.min(axis=0)), np.maximum(centre, ring.max(axis=0))
+    # A box round each piece along its own directions, so that it is thin however the piece lies.
+    from_centre = ring - centre
+    axes = np.linalg.eigh(np.einsum("kni,knj->nij", from_centre, from_centre))[1]
+    along = np.einsum("kni,nij->knj", from_centre, axes)
+    low, high = np.minimum(along.min(axis=0), 0.0), np.maximum(along.max(axis=0), 0.0)
+    start = np.einsum("ni,nij->nj", centre, axes)
+    boxes = axes, start + low, start + high
     lot = max(1, _AT_ONCE // len(centre))       # so that many pieces do not need much memory
-    return np.concatenate([_from_facets(centre, ring, low, high, points[i:i + lot]) for i in range(0, len(points), lot)])
+    return np.concatenate([_from_facets(centre, ring, boxes, points[i:i + lot]) for i in range(0, len(points), lot)])
 
 
-def _from_facets(centre, ring, low, high, points: np.ndarray) -> np.ndarray:
+def _from_facets(centre, ring, boxes, points: np.ndarray) -> np.ndarray:
     # No piece is nearer than the box round it.
+    axes, low, high = boxes
     gap = np.zeros((len(points), len(centre)))
     for k in range(3):
-        at = points[:, k, None]
+        at = points @ axes[:, :, k].T
         gap += np.maximum(np.maximum(low[:, k] - at, at - high[:, k]), 0.0) ** 2
     gap = np.sqrt(gap)
     distance = _from_pieces(centre, ring, points, gap.argmin(axis=1))
