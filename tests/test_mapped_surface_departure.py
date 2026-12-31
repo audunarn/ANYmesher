@@ -14,11 +14,11 @@ import pytest
 from anygeometry import GeometryModel, OrientedEdge
 from anygeometry.exact_curves import EllipticArc
 from anygeometry.extrusions import EllipseDirectrix
-from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface, nurbs_circular_arc
+from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface, cylinder_to_nurbs, nurbs_circular_arc
 from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, Plane, RuledSurface
 
 from anymesher import QuadMeshingOptions, StructuredMeshingOptions, check_mappable, _support_departure
-from anymesher._support_departure import _distance, fill_departure, leaves_surface
+from anymesher._support_departure import _distance, fill_departure, has_single_rim, leaves_surface
 from anymesher._mapped_fold import mapped_face_grid
 from anymesher.errors import MeshError
 from anymesher.hybrid import generate_hybrid_mesh_result
@@ -135,7 +135,8 @@ def test_the_mapped_function_refuses_a_single_rim(surface) -> None:
         model, face = _one_rim(surface)
         with pytest.raises(MeshError, match="single rim"):
             generate_mesh(model, target_size=size)
-    assert not check_mappable(model, face).ok
+    report = check_mappable(model, face)
+    assert not report.ok and any("Divide it into panels" in message for message in report.messages)
 
 
 @pytest.mark.parametrize("surface", (CONE, WALL), ids=("cone", "wall"))
@@ -227,6 +228,20 @@ def test_an_unevenly_parameterized_edge_is_not_taken_for_a_rim() -> None:
     mesh = generate_hybrid_mesh_result(model, target_size=0.4, strategy="mapped", structural_preparation=False).mesh
     points = np.array(list(mesh.nodes.values()))
     assert face in mesh.grid_of_face and np.abs(np.hypot(points[:, 0], points[:, 1]) - 1.0).max() < 0.01
+
+
+def test_a_turn_that_is_hidden_in_a_long_climb_is_counted() -> None:
+    # Weights 50 to 1 put nearly all of the turn of the lower edge into its first eighth, while it climbs 80 radii.
+    model, sweep = GeometryModel(), math.radians(315.0)
+    wall = cylinder_to_nurbs(Cylinder((0.0, 0.0, 0.0), UP, EAST, 1.0, 100.0, 0.0, sweep))
+    line = (0.0, 0.0, 1.0, 1.0)
+    lower = CurveOnSurface(wall, NurbsCurve(1, line, ((0.0, 0.0), (1.0, 0.8)), (50.0, 1.0)))
+    upper = CurveOnSurface(wall, NurbsCurve(1, line, ((1.0, 1.0), (0.0, 0.2))))
+    points = model.add_points([tuple(curve.evaluate(end)) for curve in (lower, upper) for end in (0.0, 1.0)])
+    edges = [model.add_curve(points[0], points[1], lower), model.add_line(points[1], points[2]),
+             model.add_curve(points[2], points[3], upper), model.add_line(points[3], points[0])]
+    face = model.add_face(edges, surface=Cylinder((0.0, 0.0, 0.0), UP, EAST, 1.0, 100.0))
+    assert not has_single_rim(model, face)
 
 
 def _patch_far_from_even():
@@ -324,10 +339,26 @@ def test_a_flat_nurbs_patch_is_found_flat_whatever_its_weights(weights) -> None:
     assert _distance(surface, grid, 5e-4).max() <= 1e-3
 
 
+@pytest.mark.parametrize("weight", (100.0, 1000.0, 10000.0))
+def test_a_flat_nurbs_patch_with_one_heavy_control_is_found_flat_soon(weight) -> None:
+    at, knots = (0.0, 0.5, 1.0), (0.0,) * 3 + (1.0,) * 3
+    net = tuple(tuple((x, y, 0.0) for y in at) for x in at)
+    model = GeometryModel()
+    surface = NurbsSurface(2, 2, knots, knots, net, ((1.0, 1.0, 1.0), (1.0, weight, 1.0), (1.0, 1.0, 1.0)))
+    asked, evaluate_many = [], NurbsSurface.evaluate_many
+    face = _whole(model, surface)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(NurbsSurface, "evaluate_many", lambda self, uv: asked.append(1) or evaluate_many(self, uv))
+        assert not leaves_surface(model, face)
+    assert len(asked) < 1500        # thousands of rounds for a few points took seconds
+    assert generate_mesh(model, target_size=0.25).quads
+
+
 @pytest.mark.parametrize("oval", (
     ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 0.01, 0.0), 0.0, math.pi), (0.0, 0.0, 3.0), (0.0, 2.0)),
     ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 0.01, 0.0)), (0.0, 0.0, 3.0)),
-), ids=("two halves", "whole"))
+    ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 0.01, 0.0)), (0.0, 0.0, 1e14), v_range=(0.0, 3e-14)),
+), ids=("two halves", "whole", "a long vector"))
 def test_a_narrow_oval_with_one_rim_is_refused(oval) -> None:
     # So narrow that the filling of the rim is nowhere far from the wall.
     model = GeometryModel()
@@ -335,6 +366,27 @@ def test_a_narrow_oval_with_one_rim_is_refused(oval) -> None:
     for mesh in (generate_mesh, generate_hybrid_mesh_result):
         with pytest.raises(MeshError, match="single rim"):
             mesh(model, target_size=10.0)
+
+
+class _SlantedChart:
+    """A quarter of a pipe wall whose chart is a slanted strip."""
+
+    def evaluate(self, u, v):
+        if not (2.0 <= u <= 3.0 and u - 1e-12 <= v <= u + 1.0 + 1e-12):
+            raise ValueError("outside the chart")
+        angle = 0.5 * math.pi * (u - 2.0)
+        return np.array([2.0 * math.cos(angle), 2.0 * math.sin(angle), 8.0 * (v - u)])
+
+    def local_uv(self, point):
+        u = 2.0 + min(max(math.atan2(point[1], point[0]) / (0.5 * math.pi), 0.0), 1.0)
+        return u, u + point[2] / 8.0
+
+
+def test_a_surface_of_another_kind_is_not_asked_for_places_outside_its_chart() -> None:
+    model = GeometryModel()
+    arcs = [EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, math.pi / 2) for z in (0.0, 8.0)]
+    face = _between(model, *arcs, _SlantedChart())
+    assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
 
 
 class _Sheet:

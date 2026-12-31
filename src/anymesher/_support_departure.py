@@ -16,7 +16,7 @@ from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, 
 from ._mapped_fold import mapped_face_grid
 from .errors import MeshError
 
-__all__ = ["fill_departure", "leaves_surface", "refuse_departure", "refuse_single_rim"]
+__all__ = ["fill_departure", "has_single_rim", "leaves_surface", "refuse_departure", "refuse_single_rim"]
 
 # Largest distance from the surface, as a share of the size (the diagonal of the
 # box) of the face. Ordinary pipe panels, also with ends cut at 70 degrees or on
@@ -108,9 +108,9 @@ def _descend(evaluate, at: np.ndarray, points: np.ndarray, enough: float, low, h
     parameters ``(n, k)``, which stay between ``low`` and ``high``. The search
     goes down by Gauss-Newton steps, shortened or taken one parameter at a time
     where the whole step does not help much. It stops where a point is near
-    ``enough`` or its slope promises no gain. Each result is the distance to a
+    ``enough``, its slope promises no gain or a step gains next to nothing. Each result is the distance to a
     real place, so it is never too small. The second result tells the points
-    whose slope still promised a gain that no step gave.
+    whose slope still promised more than the steps gave.
     """
     at = at.copy()
     places, slopes = evaluate(at)
@@ -150,7 +150,7 @@ def _descend(evaluate, at: np.ndarray, points: np.ndarray, enough: float, low, h
             # Once a part of the step has helped, a shorter one is tried only as long as that helps more.
             worth &= (distance[left] < reached) | (reached >= before)
         stuck[left] &= distance[left] > enough
-        left = left[(distance[left] > enough) & (distance[left] < before * (1.0 - 1.0e-4))]
+        left = left[(distance[left] > enough) & (distance[left] < 0.98 * before)]
     return distance, stuck
 
 
@@ -263,28 +263,15 @@ def _guess(place, grid: np.ndarray) -> np.ndarray | None:
     return ((1.0 - t) * ((1.0 - s) * p00 + s * p10) + t * ((1.0 - s) * p01 + s * p11)).reshape(-1, 2)
 
 
-def _by_its_own_inverse(surface, points: np.ndarray, enough: float) -> np.ndarray:
-    """Distance from a surface that offers no more than the kernel asks of every one: ``evaluate`` and ``local_uv``."""
-    def places(uv):
-        return np.array([surface.evaluate(float(u), float(v)) for u, v in uv], dtype=float).reshape(-1, 3)
+def _by_its_own_inverse(surface, points: np.ndarray) -> np.ndarray:
+    """Distance from the place that a surface itself gives for each point.
 
-    def evaluate(uv):
-        value, slopes = places(uv), np.empty((len(uv), 2, 3))
-        for k in range(2):
-            shift = np.zeros_like(uv)
-            shift[:, k] = np.where(2.0 * uv[:, k] < low[k] + high[k], step[k], -step[k])
-            slopes[:, k] = (places(uv + shift) - value) / shift[:, k, None]
-        return value, slopes
-
-    # Only the surface knows where its chart ends, so the search stays among the parameters it gave itself.
-    start = np.array([surface.local_uv(point) for point in points], dtype=float)
-    low, high = start.min(axis=0), start.max(axis=0)
-    step = 1.0e-6 * (high - low)
-    distance = np.linalg.norm(places(start) - points, axis=1)
-    left = np.flatnonzero(distance > enough)
-    if len(left) and np.all(step > 0.0):
-        distance[left], _ = _descend(evaluate, start[left], points[left], enough, low, high)
-    return distance
+    For a surface that offers no more than the kernel asks of every one:
+    ``evaluate`` and ``local_uv``. Only it knows where its chart ends, so it is
+    not asked for any other place.
+    """
+    return np.array([np.linalg.norm(np.asarray(surface.evaluate(*surface.local_uv(point)), dtype=float) - point)
+                     for point in points])
 
 
 def _distance(surface, places: np.ndarray, enough: float = 0.0) -> np.ndarray:
@@ -337,7 +324,7 @@ def _distances(surface, places: np.ndarray, points: np.ndarray, enough: float) -
         breaks = [(np.asarray(knots) - low) / (high - low) for knots, (low, high) in (
             (surface.knots_u, surface.u_range), (surface.knots_v, surface.v_range))]
     else:
-        return _by_its_own_inverse(surface, points, enough)
+        return _by_its_own_inverse(surface, points)
     place = getattr(surface, "evaluate_many", lambda uv: evaluate(uv)[0])
     return _nearest(evaluate, place, breaks, points, enough, _guess(place, places) if places.ndim == 3 else None)
 
@@ -370,10 +357,8 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
 
 def leaves_surface(geometry, face_id: int, grid: np.ndarray | None = None) -> bool:
     """Whether a face must not be mapped because its filling does not lie on its surface."""
-    if _single_rim(geometry, geometry.faces[int(face_id)]):     # a very flat cone is near its rim too
-        return True
     distance, size = fill_departure(geometry, face_id, grid)
-    return not distance <= _LIMIT * size
+    return not distance <= _LIMIT * size or has_single_rim(geometry, face_id)   # a very flat cone is near its rim too
 
 
 def refuse_departure(geometry, face_id: int) -> None:
@@ -389,63 +374,72 @@ def refuse_departure(geometry, face_id: int) -> None:
     )
 
 
-def _turns(geometry, edge: int, forward: bool, angle) -> float | None:
+def _turns(geometry, edge: int, forward: bool, around) -> float | None:
     """Turns of an edge round a surface; ``None`` where it passes the axis or cannot be followed.
 
-    An edge need not be evenly parameterized. It is divided until its chords
-    are nearly as long as itself and none of them goes a quarter of the way round.
+    ``around(points)`` gives the angles in turns and half the way round. An edge
+    need not be evenly parameterized. It is divided until none of its chords
+    goes a quarter of the way round and what they are short of its length is
+    too little to hide a turn, also in an edge that climbs far while it turns.
     """
     length = float(geometry.edge_length(edge))
     count = 8
     while count <= 8192:
         points = np.asarray(geometry.sample_edge(edge, np.linspace(0.0, 1.0, count + 1)), dtype=float)
-        turns = angle(points)
-        if turns is None:
+        round_it = around(points)
+        if round_it is None:
             return None
+        turns, half = round_it
         steps = np.diff(turns)
         steps -= np.round(steps)
-        if (np.abs(steps).max() <= 0.25
-                and np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)) >= 0.9 * length):
+        short = length - np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1))
+        if np.abs(steps).max() <= 0.25 and short <= min(0.1 * length, half * half / (4.0 * length)):
             return float(np.sum(steps)) * (1.0 if forward else -1.0)
         count *= 4
     return None
 
 
-def _single_rim(geometry, face) -> bool:
+def has_single_rim(geometry, face_id: int) -> bool:
     """Whether the only loop of a face goes round its cylinder, cone or closed extrusion."""
+    face = geometry.faces[int(face_id)]
     surface = _support(face)
     if face.holes:
         return False
     if isinstance(surface, (Cylinder, Cone)):
-        def angle(points):
+        def around(points):
             offset = points - surface.origin
             x, y = offset @ surface.radial_direction, offset @ np.cross(surface.axis, surface.radial_direction)
             radius = np.hypot(x, y)
             # Through the tip of a cone the loop encloses the face.
-            return None if radius.min() <= 1.0e-9 * radius.max() else np.arctan2(y, x) / (2.0 * np.pi)
+            if radius.min() <= 1.0e-9 * radius.max():
+                return None
+            return np.arctan2(y, x) / (2.0 * np.pi), np.pi * radius.min()
     elif isinstance(surface, ExtrudedSurface):
-        directrix = surface.directrix
+        directrix, line = surface.directrix, np.asarray(surface.vector, dtype=float) / np.linalg.norm(surface.vector)
+        profile = np.asarray(directrix.point(np.linspace(0.0, 1.0, 65)), dtype=float)
         if isinstance(directrix, EllipseDirectrix):
             # Whatever part of the oval is stored: a loop goes round it or it does not.
-            frame = np.linalg.pinv(np.stack((directrix.u_vector, directrix.v_vector, surface.vector), axis=1))
+            axes = np.array([directrix.u_vector, directrix.v_vector], dtype=float)
+            reach = np.linalg.norm(axes, axis=1)
+            frame = np.linalg.inv(np.column_stack((axes[0] / reach[0], axes[1] / reach[1], line)))[:2]
+            half = 2.0 * np.linalg.norm(axes - (axes @ line)[:, None] * line, axis=1).max()
 
-            def angle(points):
-                x, y = (frame @ (points - directrix.center).T)[:2]
-                return np.arctan2(y, x) / (2.0 * np.pi)
-        else:
-            ends = np.asarray(directrix.point(np.array([0.0, 1.0])), dtype=float)
-            lower, upper = directrix.bounds()
-            if np.linalg.norm(ends[1] - ends[0]) > 1.0e-9 * np.linalg.norm(upper - lower):
-                return False
+            def around(points):
+                x, y = (frame @ (points - directrix.center).T) / reach[:, None]
+                return np.arctan2(y, x) / (2.0 * np.pi), half
+        elif np.linalg.norm(profile[-1] - profile[0]) <= 1.0e-9 * np.linalg.norm(np.ptp(profile, axis=0)):
             first, last = surface.u_range
+            half = 0.5 * np.sum(np.linalg.norm(np.diff(profile - (profile @ line)[:, None] * line, axis=0), axis=1))
 
-            def angle(points):
-                return first + surface.local_uv_many(points)[:, 0] * (last - first)
+            def around(points):
+                return first + surface.local_uv_many(points)[:, 0] * (last - first), half
+        else:
+            return False
     else:
         return False
     total = 0.0
     for use in face.loop:
-        turns = _turns(geometry, use.edge, use.forward, angle)
+        turns = _turns(geometry, use.edge, use.forward, around)
         if turns is None:
             return False
         total += turns
@@ -454,9 +448,8 @@ def _single_rim(geometry, face) -> bool:
 
 def refuse_single_rim(geometry, face_id: int) -> None:
     """Refuse a face whose one rim goes round its surface: the rim does not say what it encloses."""
-    face = geometry.faces[int(face_id)]
-    if _single_rim(geometry, face):
-        kind = type(_support(face)).__name__
+    if has_single_rim(geometry, face_id):
+        kind = type(_support(geometry.faces[int(face_id)])).__name__
         raise MeshError(
             f"face {face_id} has a single rim that goes round its {kind}, so its edges do not enclose it and it cannot "
             "be meshed. Divide it into panels between straight edges: a cone into panels that meet at its point, a "
