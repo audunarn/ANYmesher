@@ -101,10 +101,22 @@ def _from_curve(place, points: np.ndarray, accuracy: float) -> np.ndarray:
     return np.min(_from_segments(points[:, None], places[None, :-1], places[None, 1:]), axis=1)
 
 
+def _twist(grid: np.ndarray) -> np.ndarray:
+    """How far the four parts of each piece ``(3, 3, n, 3)`` are off the triangles they are drawn with, at most.
+
+    The middle of a twisted part lies half way between its two diagonals.
+    """
+    first, second = grid[1:, 1:] - grid[:-1, :-1], grid[:-1, 1:] - grid[1:, :-1]
+    normal = np.cross(first, second)
+    size = np.linalg.norm(normal, axis=3)
+    apart = np.abs(np.sum((grid[1:, :-1] - grid[:-1, :-1]) * normal, axis=3))
+    return 0.5 * np.divide(apart, size, out=np.zeros_like(size), where=size > 0.0).max(axis=(0, 1))
+
+
 def _facets(place, accuracy: float, points: np.ndarray) -> np.ndarray:
     """Places ``(3, 3, n, 3)`` on ``n`` pieces of the surface ``place(uv)`` over the unit square.
 
-    Each piece is halved until it is short and its middle lines are straight, so
+    Each piece is halved until it is short, straight and hardly twisted, so
     that the triangles between its nine places follow the surface. Nothing is
     assumed about the parameters, which may be very uneven. Pieces too far away
     to be nearest to any of the ``points`` are left out, so a small face cut
@@ -132,8 +144,9 @@ def _facets(place, accuracy: float, points: np.ndarray) -> np.ndarray:
         for lines in (grid, grid.swapaxes(0, 1)):
             length = np.linalg.norm(lines[1] - lines[0], axis=2) + np.linalg.norm(lines[2] - lines[1], axis=2)
             off = _from_segments(lines[1], lines[0], lines[2])
-            worst.append(np.maximum(length.max(axis=0) / max(long, 1.0e-300), off.max(axis=0) / (2.0 * accuracy)))
+            worst.append(np.maximum(length.max(axis=0) / max(long, 1.0e-300), off.max(axis=0) / accuracy))
         worst = np.stack(worst, axis=1)
+        worst = np.maximum(worst, (worst == worst.max(axis=1)[:, None]) * (_twist(grid) / accuracy)[:, None])
         split = worst.max(axis=1) > 1.0
         if sum(piece.shape[2] for piece in done) + len(low) + np.count_nonzero(split) > _MOST:
             split[:] = False
@@ -192,7 +205,7 @@ def _by_its_own_inverse(surface, points: np.ndarray) -> np.ndarray:
     for i, point in enumerate(points):
         try:
             distance[i] = np.linalg.norm(np.asarray(surface.evaluate(*surface.local_uv(point)), dtype=float) - point)
-        except (ValueError, ArithmeticError):
+        except Exception:  # noqa: BLE001 - what a surface of another kind raises is its own affair
             pass
     return distance
 

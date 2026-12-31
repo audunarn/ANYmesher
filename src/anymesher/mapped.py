@@ -31,7 +31,7 @@ from anygeometry.model import GeometryModel
 from anygeometry.structural import AttachmentTargetKind
 
 from ._mapped_fold import grid_folds
-from ._support_departure import refuse_departure
+from ._support_departure import refuse_departure, refuse_single_rim
 from .errors import MeshError
 from .mesh import Coupling, Mesh, _NATIVE_MESH_CLASS, _NATIVE_MESH_NAMESPACE
 from .refinement import Refinement, SizeField
@@ -160,6 +160,7 @@ def generate_mesh(
             raise MeshError(f"no face {face_id}")
         face = geometry.faces[face_id]
         if len(face.corners) != 4:
+            refuse_single_rim(geometry, face_id)
             raise MeshError(
                 f"face {face_id} has no four-side mapped parameterization; "
                 "partition it first (triangle_to_quads handles triangles)"

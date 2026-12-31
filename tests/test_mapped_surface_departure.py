@@ -135,6 +135,8 @@ def test_the_mapped_function_refuses_a_single_rim(surface) -> None:
         model, face = _one_rim(surface)
         with pytest.raises(MeshError, match="single rim"):
             generate_mesh(model, target_size=size)
+        with pytest.raises(MeshError, match="single rim"):
+            generate_mesh(_one_rim(surface, 3)[0], target_size=size)
     for count in (3, 4):
         report = check_mappable(*_one_rim(surface, count))
         assert not report.ok and any("Divide it into panels" in message for message in report.messages)
@@ -301,6 +303,20 @@ def test_the_distance_agrees_with_many_points_of_the_surface() -> None:
         assert near == pytest.approx(sampled, abs=0.03)
 
 
+def test_a_twisted_patch_cut_from_a_larger_one_is_found_right() -> None:
+    # Every line of equal parameter is straight; only the twist takes flat facets off the surface.
+    lift = [[(a - 1.0 / 32.0) * (b - 1.0 / 32.0) for b in (0.0, 1.0)] for a in (0.0, 1.0)]
+    net = [[(float(i), float(j), lift[i][j]) for j in (0, 1)] for i in (0, 1)]
+    surface = NurbsSurface(1, 1, (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), net)
+    model, chart = GeometryModel(), ((0.0, 0.0), (0.0625, 0.0), (0.0625, 0.0625), (0.0, 0.0625))
+    points = model.add_points([tuple(surface.evaluate(*uv)) for uv in chart])
+    edges = [model.add_curve(points[i], points[(i + 1) % 4], CurveOnSurface(
+        surface, NurbsCurve(1, (0.0, 0.0, 1.0, 1.0), (chart[i], chart[(i + 1) % 4])))) for i in range(4)]
+    face = model.add_face(edges, surface=surface)
+    distance, size = fill_departure(model, face)
+    assert distance <= 0.001 * size and generate_mesh(model, target_size=1.0 / 64.0).quads
+
+
 @pytest.mark.parametrize("size", (1.0, 0.1, 0.001))
 def test_a_small_part_of_a_large_surface_is_measured_as_closely(size) -> None:
     wall = cylinder_to_nurbs(Cylinder((0.0, 0.0, 0.0), UP, EAST, 1.0, 2.0, 0.0, 3.0))
@@ -409,7 +425,7 @@ class _SlantedChart:
     def local_uv(self, point):
         u = 2.0 + min(max(math.atan2(point[1], point[0]) / (0.5 * math.pi), 0.0), 1.0)
         if abs(math.hypot(point[0], point[1]) - 2.0) > self.reach:
-            raise ValueError("off the surface")
+            raise RuntimeError("off the surface")
         return u, u + point[2] / 8.0
 
 
