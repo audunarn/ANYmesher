@@ -6,9 +6,9 @@
   result: **a cone stored as one face, or a cylinder wall with only one of its rims, was meshed as a flat disc across that
   rim, without a message.** A face whose single rim goes round its cylinder, cone or closed extrusion is now refused by
   name in every strategy; divide it into panels. A face with four declared corners that bulges between its sides, such as
-  a round piece cut out of a pipe wall, was filled too flat. Automatic now meshes it natively, on its surface, where the
-  filling is more than 0.5 % of the size of the face off it; `strategy="mapped"` and `generate_mesh` refuse from 1 %.
-  `check_mappable` reports such faces. Meshes of flat and warped plates, of cylinder and cone panels, also with ends cut
+  a round piece cut out of a pipe wall, was filled too flat. Where the
+  filling is more than 0.5 % of the size of the face off its surface, Automatic now meshes the face natively, on the
+  surface, and `strategy="mapped"` and `generate_mesh` refuse it. `check_mappable` reports such faces. Meshes of flat and warped plates, of cylinder and cone panels, also with ends cut
   at up to 70 degrees, and of NURBS faces are unchanged.
 - `remap_mesh_ids` and `remap_source_mesh_ids` carry every record that Automatic, Native and Quad-first write in ordinary
   use. A mesh whose junctions, pipes or plates had been repaired, replaced or sized by such a step could not be given

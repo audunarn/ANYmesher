@@ -11,6 +11,7 @@ from __future__ import annotations
 import numpy as np
 from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, Plane, RuledSurface
 
+from ._mapped_fold import mapped_face_grid
 from .errors import MeshError
 
 __all__ = ["fill_departure", "leaves_surface", "refuse_departure", "refuse_single_rim"]
@@ -19,10 +20,7 @@ __all__ = ["fill_departure", "leaves_surface", "refuse_departure", "refuse_singl
 # box) of the face. Ordinary pipe panels, also with ends cut at 70 degrees or on
 # another pipe, stay below 0.0017; the piece of a pipe inside a branch of a tenth
 # of its radius has 0.009, a flat disc 0.25 or more.
-_AUTOMATIC_LIMIT = 0.005
-# A finished grid has other stations than the preview Automatic decides on. The
-# wider limit keeps a face that Automatic has admitted from being refused later.
-_GRID_LIMIT = 0.01
+_LIMIT = 0.005
 # Chords per edge that tell which way a rim goes: less than half a turn each.
 _RIM_CHORDS = 8
 _SEEDS = 24
@@ -86,7 +84,11 @@ def _distance(geometry, face_id: int, surface, points: np.ndarray) -> np.ndarray
         slope = (surface.radius_end - surface.radius_start) / surface.height
         return np.abs(radius - surface.radius_start - slope * along) / np.hypot(1.0, slope)
     if isinstance(surface, ExtrudedSurface):
-        nearest = surface.evaluate_many(surface.local_uv_many(points))
+        # The surface goes on along its lines, which may lean: only what is square to them counts.
+        miss = surface.evaluate_many(surface.local_uv_many(points)) - points
+        along = np.asarray(surface.vector, dtype=float)
+        along = along / np.linalg.norm(along)
+        return np.linalg.norm(miss - (miss @ along)[:, None] * along, axis=1)
     elif hasattr(surface, "derivatives_many"):
         nearest = _closest(surface, points)
     else:
@@ -95,15 +97,20 @@ def _distance(geometry, face_id: int, surface, points: np.ndarray) -> np.ndarray
     return np.linalg.norm(nearest - points, axis=1)
 
 
-def fill_departure(geometry, face_id: int, grid: np.ndarray) -> tuple[float, float]:
-    """``(distance, size)``: how far the inside of a filled grid is off the surface, and the size of the face.
+def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tuple[float, float]:
+    """``(distance, size)``: how far the inside of a filled face is off its surface, and the size of the face.
 
-    What the sides themselves are off (the chords of a preview) is taken away.
+    Taken on the evenly divided preview (:func:`mapped_face_grid`), so it is a
+    property of the face: target size, refinement zones and element order do
+    not change it. What the sides are off, being chords, is taken away.
     """
     surface = _evaluable(geometry.faces[int(face_id)])
-    grid = np.asarray(grid, dtype=float)
-    if min(grid.shape[:2]) < 3 or _filled_by_definition(surface):
+    if _filled_by_definition(surface):
         return 0.0, 0.0
+    if grid is None:
+        grid = mapped_face_grid(geometry, face_id)
+        if grid is None:
+            return 0.0, 0.0
     size = float(np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0)))
     if isinstance(surface, (RuledSurface, CoonsSurface)):
         grid = grid[np.ix_(*(np.unique(np.linspace(0, n - 1, min(n, _BLEND_STATIONS)).round().astype(int))
@@ -113,16 +120,16 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray) -> tuple[float, flo
     return max(float(distance[1:-1, 1:-1].max()) - sides, 0.0), size
 
 
-def leaves_surface(geometry, face_id: int, grid: np.ndarray) -> bool:
-    """Automatic's decision on the preview grid of a face: ``True`` sends it to native meshing."""
+def leaves_surface(geometry, face_id: int, grid: np.ndarray | None = None) -> bool:
+    """Whether a face must not be mapped because its filling does not lie on its surface."""
     distance, size = fill_departure(geometry, face_id, grid)
-    return not distance <= _AUTOMATIC_LIMIT * size
+    return not distance <= _LIMIT * size
 
 
-def refuse_departure(geometry, face_id: int, grid: np.ndarray) -> None:
-    """Refuse a finished mapped grid that does not lie on the surface of its face."""
-    distance, size = fill_departure(geometry, face_id, grid)
-    if distance <= _GRID_LIMIT * size:
+def refuse_departure(geometry, face_id: int) -> None:
+    """Refuse to map a face whose filling does not lie on its surface."""
+    distance, size = fill_departure(geometry, face_id)
+    if distance <= _LIMIT * size:
         return
     refuse_single_rim(geometry, face_id)
     raise MeshError(

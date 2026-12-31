@@ -169,6 +169,7 @@ def generate_mesh(
                 f"face {face_id} has trimmed holes; decompose it into mapped "
                 "patches before using the built-in quad backend"
             )
+        refuse_departure(geometry, face_id)
 
     beam_edge_ids = list(dict.fromkeys(int(e) for e in beam_edges))
     for edge_id in beam_edge_ids:
@@ -798,7 +799,6 @@ def _build_face(
             "an L-shaped plate). Mesh it with the native strategy, or split it "
             "into four-sided patches."
         )
-    refuse_departure(geometry, face_id, blended)
     if step == 1:
         # Keep the original i-then-j numbering and the unchanged Coons values.
         # Row views avoid copying the full interior coordinate array.

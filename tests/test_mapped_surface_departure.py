@@ -18,11 +18,12 @@ from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface
 from anygeometry.surfaces import Cone, Cylinder, ExtrudedSurface, Plane, RuledSurface
 
 from anymesher import StructuredMeshingOptions, check_mappable
-from anymesher._support_departure import fill_departure, leaves_surface
+from anymesher._support_departure import _distance, fill_departure, leaves_surface
 from anymesher._mapped_fold import mapped_face_grid
 from anymesher.errors import MeshError
 from anymesher.hybrid import generate_hybrid_mesh_result
 from anymesher.mapped import generate_mesh
+from anymesher.refinement import Refinement
 
 UP, EAST = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
 CONE = Cone((0.0, 0.0, 0.0), UP, EAST, 2.0, 0.0, 2.0)
@@ -159,6 +160,16 @@ def test_ordinary_curved_panels_stay_mapped(build) -> None:
     assert mesh.hybrid_diagnostics["strategy_by_face"] == {face: "mapped"}
 
 
+@pytest.mark.parametrize("build", (_pipe_panel, _cone_panel), ids=("pipe", "cone"))
+@pytest.mark.parametrize("zone", ({}, {"strategy": "mapped"}), ids=("automatic", "mapped"))
+def test_a_refinement_zone_does_not_change_the_decision(build, zone) -> None:
+    # Uneven stations take the filling of a round panel off its surface too.
+    model, face = build()
+    refinement = Refinement(size=0.05, radius=0.05, center=(2.0, 0.0, 0.0))
+    mesh = generate_hybrid_mesh_result(model, target_size=0.8, refinements=(refinement,), **zone).mesh
+    assert mesh.hybrid_diagnostics["strategy_by_face"] == {face: "mapped"}
+
+
 def test_a_flat_disc_and_a_flat_nurbs_patch_stay_mapped() -> None:
     model = GeometryModel()
     model.add_face(_rim(model, 4), surface=Plane((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)))
@@ -173,6 +184,14 @@ def test_the_stored_ends_of_a_round_surface_do_not_count() -> None:
     grid = mapped_face_grid(model, face) + (0.0, 0.0, 50.0)
     assert not leaves_surface(model, face, grid)
     assert fill_departure(model, face, grid)[0] < 1e-12
+
+
+def test_the_distance_from_a_leaning_extrusion_is_measured_square_to_its_lines() -> None:
+    # Swept at 45 degrees along x: a point 0.1 outside the end of the profile is 0.1 / sqrt(2) from the surface.
+    surface = ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)), (1.0, 0.0, 1.0))
+    points = np.array([(1.1, 0.0, 0.0), (0.0, 1.1, 0.0), (3.1, 0.0, 2.0)])
+    expected = (0.1 / math.sqrt(2.0), 0.1, 0.1 / math.sqrt(2.0))
+    assert _distance(None, 1, surface, points) == pytest.approx(expected, abs=1e-12)
 
 
 def test_a_grid_that_is_not_a_number_is_not_admitted() -> None:
