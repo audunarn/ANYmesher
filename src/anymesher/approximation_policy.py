@@ -279,6 +279,7 @@ def _resolve_public_approximation(function):
     def wrapped(geometry, **options):
         if "_connected_extrusions" in options:
             raise MeshError("connected extrusion selection requires an owner intersection plan")
+        import anygeometry as owner
         policy = options.pop('geometry_approximation_policy', None)
         supplied=options.pop('geometry_approximation_resolution',None)
         original=options.pop('geometry_approximation_source',None)
@@ -290,12 +291,15 @@ def _resolve_public_approximation(function):
                 raise MeshError('resolved approximation scalar does not match live resolution')
             if options.get('face_ids') is not None:
                 options['face_ids']=tuple(options['face_ids'])
+            # the proof beside plate-to-shell joints is for the model that is meshed, which may be a copy of the source
+            meshed=(owner.query_approximation_source_binding(geometry) if supplied.section_joint_edges else None)
             unjoined=_unjoined_faces_apart(geometry,options.get('face_ids'),supplied,options.get('cancellation_check'))
             token=_ACTIVE_LOCAL_FIELD.set((original,supplied._field) if supplied._field is not None else None)
             try: result=function(geometry,**options)
             finally: _ACTIVE_LOCAL_FIELD.reset(token)
             _record_approximation(result,supplied,unjoined,options.get('cancellation_check'))
             validate_geometry_approximation_binding(original,supplied,cancellation_check=options.get('cancellation_check'))
+            if meshed is not None: owner.validate_approximation_source_binding(geometry,meshed)
             return result
         if original is not None:raise MeshError('approximation source requires live resolution')
         scalar = options.get('geometry_approximation_error')

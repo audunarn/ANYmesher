@@ -186,12 +186,12 @@ def test_products_that_vanish_prove_nothing():
         joints.require_elements_apart(flat)
 
 
-def meshed_with(model, resolution, source, faces=None):
+def meshed_with(model, resolution, source, faces=None, during=lambda: None):
     """The report of a mesh that comes from elsewhere, for faces of ``model`` and a live resolution."""
     from anymesher import approximation_policy as policy
     result = NS(mesh=mesh(FLOOR, (1, 2, 3, 4), (2, 5, 6, 3)))
     result.mesh.hybrid_diagnostics = {}
-    policy._resolve_public_approximation(lambda geometry, **options: result)(model, face_ids=faces,
+    policy._resolve_public_approximation(lambda geometry, **options: during() or result)(model, face_ids=faces,
         geometry_approximation_error=resolution.effective_error, geometry_approximation_resolution=resolution,
         geometry_approximation_source=source)
     return result.mesh.hybrid_diagnostics['geometry_approximation']['section_joints']
@@ -213,6 +213,32 @@ def test_a_live_resolution_is_proved_for_the_faces_that_are_meshed():
     small.add_plate(small.add_points(((0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.))))
     with pytest.raises(MeshError, match='missing from the meshed model'):
         meshed_with(small, whole, far)
+
+
+def test_the_meshed_model_must_not_change_after_the_proof():
+    from anygeometry import clone_prepared_geometry
+    from anygeometry.errors import GeometryError
+    source = shell_and_plate()
+    resolution = resolve_geometry_approximation(source, tuple(sorted(source.faces)))
+    copy = clone_prepared_geometry(source)
+    assert meshed_with(copy, resolution, source)['unjoined_face_pairs'] == unjoined(source, resolution)
+    near = lambda: copy.add_plate(copy.add_points(((1.626, 2., .25), (1.626, 2.2, .25), (1.626, 2.2, .5), (1.626, 2., .5)))) and None
+    with pytest.raises(GeometryError):
+        meshed_with(copy, resolution, source, during=near)
+
+
+def test_the_distance_proof_of_one_pair_can_be_cancelled(monkeypatch):
+    from anygeometry import _whole_face_reach as reach
+    asked = []
+
+    def endless(first, second, distance, poll=lambda: None):
+        for _ in range(100):
+            poll()
+        raise AssertionError('not cancelled')
+    monkeypatch.setattr(reach, 'apart', endless)
+    far = shell_and_plate(((4., 0., 0.), (4., 1., 0.), (4., 1., 1.), (4., 0., 1.)))
+    with pytest.raises(MeshError, match='cancelled'):
+        joints.require_unjoined_faces_apart(far, tuple(sorted(far.faces)), .001, lambda message: asked.append(message) or len(asked) > 5)
 
 
 def test_a_mesh_from_two_routes_keeps_the_record_of_the_second_limit():
@@ -330,6 +356,17 @@ def test_two_is_used_also_when_the_halving_uses_up_the_allowed_work(monkeypatch)
     limits[:] = [sum(map(len, settled.values()))]
     report = {}
     assert union(ENDLESS, material._balanced_station_union, monkeypatch, report=report)[0] == settled and report['used'] == 2.
+    refused = []
+
+    def once(self, parameters, cancellation_check=None, *, refine=True):        # refused where all stations are read again
+        if not refine and not refused and sum(map(len, parameters.values())) > 6:
+            refused.append(1)
+            raise PlaneNurbsNotCertified('qualification budget exhausted')
+        return real(self, parameters, cancellation_check, refine=refine)
+    with monkeypatch.context() as patch:
+        patch.setattr(Straight, 'prepare_curvilinear_seed', once)
+        report = {}
+        assert union(ENDLESS, material._balanced_station_union, monkeypatch, report=report)[0] == settled and report['used'] == 2.
     for limit in (limits[0]-1, 5):                                              # too little for both, and for the first stations
         limits[:], report = [limit], {}
         with pytest.raises(PlaneNurbsNotCertified, match='budget exhausted'):

@@ -68,7 +68,8 @@ def require_unjoined_faces_apart(geometry, faces, error, cancellation_check=None
             if face not in bodies:
                 bodies[face] = _body(geometry, face)
         (one, off), (two, beside) = bodies[first], bodies[second]
-        if one is None or two is None or not apart(one, two, 2*(float(error)+off+beside)*(1+1e-12)):
+        if one is None or two is None or not apart(one, two, 2*(float(error)+off+beside)*(1+1e-12), lambda: check_stage(
+                cancellation_check, 'clearance of faces without a common edge')):
             raise MeshError(f'faces {first} and {second} have no common edge and are not proved farther apart than twice the '
                             f'approximation error {float(error):.6g}; a smaller geometry_approximation_error may be needed')
         pairs += 1
