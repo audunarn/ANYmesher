@@ -124,7 +124,7 @@ def test_the_number_and_direction_of_the_rim_edges_do_not_matter(count, turn) ->
             generate_hybrid_mesh_result(model, target_size=0.4)
 
 
-@pytest.mark.parametrize("surface", (CONE, WALL, OVAL), ids=("cone", "wall", "oval"))
+@pytest.mark.parametrize("surface", (CONE, SHALLOW, WALL, OVAL), ids=("cone", "shallow", "wall", "oval"))
 def test_the_mapped_function_refuses_a_single_rim(surface) -> None:
     # Also with one element across, where the grid has no inside to compare.
     for size in (0.4, 0.8, 10.0):
@@ -263,7 +263,7 @@ def test_the_distance_agrees_with_many_points_of_the_surface() -> None:
     points = np.random.default_rng(7).uniform((0.2, 0.2, -0.5), (2.8, 1.8, 1.5), (40, 3))
     for surface in surfaces:
         near, sampled = _distance(surface, points), _sampled(surface, points)
-        assert np.all(near <= sampled + 1e-3)      # the search may stop at a kink of a sampled surface
+        assert np.all(near <= 1.001 * sampled + 1e-3)      # the search ends where a step gains less than 1e-4
         assert near == pytest.approx(sampled, abs=0.03)
 
 
@@ -284,3 +284,44 @@ def test_the_distance_past_the_tip_of_a_cone_is_that_to_the_tip() -> None:
     assert _distance(opening, points) == pytest.approx((1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
     assert _distance(CONE, points * (1.0, 1.0, -1.0) + (0.0, 0.0, 2.0)) == pytest.approx(
         (1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
+
+
+def _unit_square(surface):
+    model = GeometryModel()
+    points = model.add_points([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)])
+    return model, model.add_face([model.add_line(points[i], points[(i + 1) % 4]) for i in range(4)], surface=surface)
+
+
+@pytest.mark.parametrize("crowd", (1e-2, 1e-4, 1e-6))
+def test_a_flat_blend_whose_samples_crowd_at_its_ends_is_found_flat(crowd) -> None:
+    # One hundredth of the parameters covers all but the ends of the square.
+    t = np.r_[np.linspace(0.0, crowd, 50), np.linspace(1.0 - crowd, 1.0, 51)]
+    x, y = np.stack((t, 0.0 * t, 0.0 * t), axis=1), np.stack((0.0 * t, t, 0.0 * t), axis=1)
+    surface = CoonsSurface(x, y + EAST, x + (0.0, 1.0, 0.0), y)
+    model, face = _unit_square(surface)
+    assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.25).quads
+    points = np.random.default_rng(3).uniform((0.0, 0.0, 0.1), (1.0, 1.0, 0.1), (200, 3))
+    for crowded in (surface, RuledSurface(x, x + (0.0, 1.0, 0.0))):
+        assert _distance(crowded, points) == pytest.approx(0.1, abs=1e-5)
+
+
+class _Sheet:
+    """No more than the kernel asks of a surface."""
+
+    def __init__(self, rise):
+        self.rise = rise
+
+    def evaluate(self, u, v):
+        return np.array([u, v, 16.0 * self.rise * u * (1.0 - u) * v * (1.0 - v)])
+
+    def local_uv(self, point):
+        return float(point[0]), float(point[1])
+
+
+def test_a_surface_of_another_kind_is_compared_through_what_every_surface_offers() -> None:
+    model, face = _unit_square(_Sheet(0.0))
+    assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
+    model, face = _unit_square(_Sheet(0.2))
+    assert not check_mappable(model, face).ok
+    with pytest.raises(MeshError, match="_Sheet"):
+        generate_mesh(model, target_size=0.5)

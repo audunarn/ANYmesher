@@ -9,6 +9,7 @@ fill then spans the rim like a drum skin, and a cone becomes a flat disc.
 from __future__ import annotations
 
 import numpy as np
+from anygeometry.nurbs import NurbsSurface
 from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, Plane, RuledSurface
 
 from ._mapped_fold import mapped_face_grid
@@ -23,7 +24,9 @@ __all__ = ["fill_departure", "leaves_surface", "refuse_departure", "refuse_singl
 _LIMIT = 0.005
 # The preview is drawn with finer chords where those of its sides are this far off.
 _CHORD_LIMIT = 0.5 * _LIMIT
-# Points of a surface, per direction, that the search for the nearest one starts from.
+# A place this near counts as found, whether or not there is a still nearer one.
+_ENOUGH = 0.1 * _LIMIT
+# Places of a surface, per direction, that the search for the nearest one starts from.
 _SEEDS = 25
 
 
@@ -46,6 +49,11 @@ def _polyline(points: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, np.ndarray
     return points[index] + slope * (t - index / spans)[:, None], slope
 
 
+def _samples(points: np.ndarray) -> np.ndarray:
+    """Parameters of the points of an evenly divided polyline."""
+    return np.linspace(0.0, 1.0, len(points))
+
+
 def _ruled(surface, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     v = uv[:, 1, None]
     (first, du_first), (second, du_second) = (
@@ -65,32 +73,54 @@ def _blended(surface, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return value, np.stack((du, dv), axis=1)
 
 
-def _nearest(evaluate, seeds: np.ndarray, points: np.ndarray, enough: float) -> np.ndarray:
-    """Distance from each point to the nearest place found on a curve or surface.
+def _by_length(lines, breaks) -> tuple[np.ndarray, np.ndarray]:
+    """``(s, t)``: a parameter ``s`` that runs evenly by length along some lines of a surface.
+
+    ``lines(t)`` gives the places ``(n, m, 3)`` at ``n`` parameters on ``m``
+    lines. Between the returned pairs ``s`` and ``t`` are proportional. The
+    ``breaks`` of the surface, where it may have a kink, are among them.
+    """
+    t = np.union1d(np.linspace(0.0, 1.0, 9), np.clip(breaks, 0.0, 1.0))
+    places, limit = lines(t), len(t) + 1000
+    while True:
+        chords = np.linalg.norm(np.diff(places, axis=0), axis=2)
+        total = chords.sum(axis=0)
+        share = np.max(np.divide(chords, total, out=np.zeros_like(chords), where=total > 0.0), axis=1)
+        middle = 0.5 * (t[:-1] + t[1:])
+        long = np.flatnonzero((share > 1.0 / _SEEDS) & (middle > t[:-1]) & (middle < t[1:]))
+        if not len(long) or len(t) > limit:
+            break
+        t, places = np.insert(t, long + 1, middle[long]), np.insert(places, long + 1, lines(middle[long]), axis=0)
+    along = np.concatenate(([0.0], np.cumsum(np.where(share > 1.0e-14, share, 0.0))))
+    if not along[-1] > 0.0:
+        return t, t
+    last = int(np.argmax(along == along[-1]))       # a part without length at the end leads nowhere
+    return along[:last + 1] / along[-1], t[:last + 1]
+
+
+def _descend(evaluate, at: np.ndarray, points: np.ndarray, enough: float, low, high, rounds: int = 100) -> np.ndarray:
+    """Distance from each point to the nearest place found on a curve or surface, searched from ``at``.
 
     ``evaluate(t)`` gives the places ``(n, 3)`` and slopes ``(n, k, 3)`` at the
-    parameters ``(n, k)``, which stay inside the box of the ``seeds``. From the
-    best seed the search goes down by Gauss-Newton steps, shortened or taken
-    one parameter at a time where the whole step does not help. It stops where
-    a point is near ``enough``. Each result is the distance to a real place, so
-    it is never too small.
+    parameters ``(n, k)``, which stay between ``low`` and ``high``. The search
+    goes down by Gauss-Newton steps, shortened or taken one parameter at a time
+    where the whole step does not help. It stops where a point is near
+    ``enough``. Each result is the distance to a real place, so it is never too
+    small.
     """
-    low, high = seeds.min(axis=0), seeds.max(axis=0)
-    samples = evaluate(seeds)[0]
-    centre = samples.mean(axis=0)
-    table = samples - centre
-    start = np.argmin(np.sum(table * table, axis=1) - 2.0 * (points - centre) @ table.T, axis=1)
-    at, distance = seeds[start], np.linalg.norm(samples[start] - points, axis=1)
+    at = at.copy()
+    places, slopes = evaluate(at)
+    distance = np.linalg.norm(places - points, axis=1)
     left = np.flatnonzero(distance > enough)
-    for _ in range(100):
+    places, slopes = places[left], slopes[left]
+    for _ in range(rounds):
         if not len(left):
             break
-        places, slopes = evaluate(at[left])
         pull = np.einsum("nkj,nj->nk", slopes, points[left] - places)
         square = np.einsum("nkj,nlj->nkl", slopes, slopes)
         own = np.einsum("nkk->nk", square)
         single = np.divide(pull, own, out=np.zeros_like(pull), where=own > 0.0)
-        count = seeds.shape[1]
+        count = at.shape[1]
         steps = [single * (np.arange(count) == k) for k in range(count)]
         if count == 2:
             determinant = own[:, 0] * own[:, 1] - square[:, 0, 1] ** 2
@@ -105,16 +135,109 @@ def _nearest(evaluate, seeds: np.ndarray, points: np.ndarray, enough: float) -> 
                 if not len(slow):
                     break
                 trial = np.clip(at[left[slow]] + scale * step[slow], low, high)
-                length = np.linalg.norm(evaluate(trial)[0] - points[left[slow]], axis=1)
+                found, slope = evaluate(trial)
+                length = np.linalg.norm(found - points[left[slow]], axis=1)
                 better = length < best[slow]
-                best[slow[better]], where[slow[better]] = length[better], trial[better]
+                rows = slow[better]
+                best[rows], where[rows], places[rows], slopes[rows] = (
+                    length[better], trial[better], found[better], slope[better])
         distance[left], at[left] = best, where
-        left = left[(best > enough) & (best < before * (1.0 - 1.0e-4))]
+        on = (best > enough) & (best < before * (1.0 - 1.0e-4))
+        left, places, slopes = left[on], places[on], slopes[on]
     return distance
 
 
-def _distance(surface, points: np.ndarray, enough: float = 0.0) -> np.ndarray:
-    """Distance of points ``(n, 3)`` from a surface; round ones and extrusions go on past their stored ends."""
+def _nearest(evaluate, place, breaks, points: np.ndarray, enough: float, guess: np.ndarray | None = None) -> np.ndarray:
+    """Distance from each point to a curve or surface over parameters from 0 to 1.
+
+    ``place`` gives the places of ``evaluate`` alone, which may cost less, and
+    ``breaks`` for each parameter where it may have a kink. The search starts
+    from the ``guess``, and where that does not come near ``enough`` from the
+    nearest of a table of places, spread by length all over the surface.
+    """
+    distance, count = np.full(len(points), np.inf), len(breaks)
+    if guess is not None:
+        distance = np.linalg.norm(place(guess) - points, axis=1)
+        if distance.max() <= _CHORD_LIMIT / _ENOUGH * enough:       # all of it well within the limit
+            return distance
+        left = np.flatnonzero(distance > enough)
+        if len(left):
+            distance[left] = _descend(evaluate, guess[left], points[left], enough, 0.0, 1.0, 10)
+    left = np.flatnonzero(distance > enough)
+    if not len(left):
+        return distance
+
+    def lines(along):
+        def of(t):
+            uv = np.empty((len(t), 5 if count == 2 else 1, count))
+            uv[:, :, along] = t[:, None]
+            if count == 2:
+                uv[:, :, 1 - along] = np.linspace(0.0, 1.0, 5)
+            return place(uv.reshape(-1, count)).reshape(*uv.shape[:2], 3)
+        return of
+
+    pairs = [_by_length(lines(k), breaks[k]) for k in range(count)]
+
+    def stored(at):
+        return np.stack([np.interp(at[:, k], *pair) for k, pair in enumerate(pairs)], axis=1)
+
+    def by_length(at):
+        value, slopes = evaluate(stored(at))
+        rates = np.empty(at.shape)
+        for k, (s, t) in enumerate(pairs):
+            index = np.clip(np.searchsorted(s, at[:, k], side="right") - 1, 0, len(s) - 2)
+            rates[:, k] = (t[index + 1] - t[index]) / (s[index + 1] - s[index])
+        return value, slopes * rates[:, :, None]
+
+    even = np.linspace(0.0, 1.0, _SEEDS)
+    seeds = np.stack(np.meshgrid(*(even,) * count, indexing="ij"), axis=-1).reshape(-1, count)
+    samples = place(stored(seeds))
+    centre = samples.mean(axis=0)
+    table = samples - centre
+    start = np.argmin(np.sum(table * table, axis=1) - 2.0 * (points[left] - centre) @ table.T, axis=1)
+    distance[left] = np.minimum(distance[left], _descend(by_length, seeds[start], points[left], enough, 0.0, 1.0))
+    return distance
+
+
+def _guess(place, grid: np.ndarray) -> np.ndarray | None:
+    """Parameters of a filled grid whose corners are those of the surface itself; ``None`` for any other face."""
+    chart = np.array([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+    own, corners = place(chart), grid[[0, -1, -1, 0], [0, 0, -1, -1]]
+    apart = np.linalg.norm(own[None] - corners[:, None], axis=2)
+    match = np.argmin(apart, axis=1)
+    if len(set(match.tolist())) < 4 or apart.min(axis=1).max() > _LIMIT * np.linalg.norm(np.ptp(corners, axis=0)):
+        return None
+    p00, p10, p11, p01 = chart[match]
+    s, t = (np.linspace(0.0, 1.0, n) for n in grid.shape[:2])
+    s, t = s[:, None, None], t[None, :, None]
+    return ((1.0 - t) * ((1.0 - s) * p00 + s * p10) + t * ((1.0 - s) * p01 + s * p11)).reshape(-1, 2)
+
+
+def _by_its_own_inverse(surface, points: np.ndarray, enough: float) -> np.ndarray:
+    """Distance from a surface that offers no more than the kernel asks of every one: ``evaluate`` and ``local_uv``."""
+    def places(uv):
+        return np.array([surface.evaluate(float(u), float(v)) for u, v in uv], dtype=float).reshape(-1, 3)
+
+    def evaluate(uv):
+        value, slopes = places(uv), np.empty((len(uv), 2, 3))
+        for k in range(2):
+            shift = np.zeros_like(uv)
+            shift[:, k] = np.where(uv[:, k] < 0.5, 1.0e-6, -1.0e-6)
+            slopes[:, k] = (places(uv + shift) - value) / shift[:, k, None]
+        return value, slopes
+
+    start = np.array([surface.local_uv(point) for point in points], dtype=float)
+    low, high = np.minimum(start.min(axis=0), 0.0), np.maximum(start.max(axis=0), 1.0)
+    return _descend(evaluate, start, points, enough, low, high)
+
+
+def _distance(surface, places: np.ndarray, enough: float = 0.0) -> np.ndarray:
+    """Distance of points ``(..., 3)`` from a surface; round ones and extrusions go on past their stored ends."""
+    points = places.reshape(-1, 3)
+    return _distances(surface, places, points, enough).reshape(places.shape[:-1])
+
+
+def _distances(surface, places: np.ndarray, points: np.ndarray, enough: float) -> np.ndarray:
     if isinstance(surface, (Cylinder, Cone)):
         offset = points - surface.origin
         along = offset @ surface.axis
@@ -139,15 +262,28 @@ def _distance(surface, points: np.ndarray, enough: float = 0.0) -> np.ndarray:
             return across(np.asarray(directrix.point(t[:, 0]))), across(np.asarray(directrix.derivative(t[:, 0])))[:, None]
 
         ends = (0.0, 1.0, *surface.u_range)
-        return _nearest(profile, np.linspace(min(ends), max(ends), 65)[:, None], across(points), enough)
+        low, wide = min(ends), max(ends) - min(ends)
+
+        def evaluate(t):
+            value, slope = profile(low + wide * t)
+            return value, wide * slope
+
+        return _nearest(evaluate, lambda t: evaluate(t)[0], ((),), across(points), enough)
     if isinstance(surface, RuledSurface):
         def evaluate(uv): return _ruled(surface, uv)
+        breaks = (_samples(surface.first_boundary), ())
     elif isinstance(surface, CoonsSurface):
         def evaluate(uv): return _blended(surface, uv)
-    else:
+        breaks = (np.append(_samples(surface.bottom), _samples(surface.top)),
+                  np.append(_samples(surface.left), _samples(surface.right)))
+    elif isinstance(surface, NurbsSurface):
         def evaluate(uv): return surface.evaluate_many(uv), np.stack(surface.derivatives_many(uv), axis=1)
-    t = np.linspace(0.0, 1.0, _SEEDS)
-    return _nearest(evaluate, np.stack(np.meshgrid(t, t, indexing="ij"), axis=-1).reshape(-1, 2), points, enough)
+        breaks = [(np.asarray(knots) - low) / (high - low) for knots, (low, high) in (
+            (surface.knots_u, surface.u_range), (surface.knots_v, surface.v_range))]
+    else:
+        return _by_its_own_inverse(surface, points, enough)
+    place = getattr(surface, "evaluate_many", lambda uv: evaluate(uv)[0])
+    return _nearest(evaluate, place, breaks, points, enough, _guess(place, places) if places.ndim == 3 else None)
 
 
 def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tuple[float, float]:
@@ -155,7 +291,9 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
 
     Taken on the evenly divided preview (:func:`mapped_face_grid`), so it is a
     property of the face: target size, refinement zones and element order do
-    not change it. What the sides are off, being chords, is taken away.
+    not change it. What the sides are off, being chords, is taken away. Like
+    the check for folds, it does not see a feature that lies between two of the
+    24 stations, less than a twentieth of the face wide.
     """
     surface = _support(geometry.faces[int(face_id)])
     if _filled_by_definition(surface):
@@ -167,7 +305,7 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
             if grid is None:
                 return 0.0, 0.0
         size = float(np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0)))
-        distance = _distance(surface, grid.reshape(-1, 3), 0.01 * _LIMIT * size).reshape(grid.shape[:2])
+        distance = _distance(surface, grid, _ENOUGH * size)
         sides = max(float(side.max()) for side in (distance[0], distance[-1], distance[:, 0], distance[:, -1]))
         if sides <= _CHORD_LIMIT * size or fineness >= 256:
             return max(float(distance[1:-1, 1:-1].max()) - sides, 0.0), size
@@ -176,16 +314,18 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
 
 def leaves_surface(geometry, face_id: int, grid: np.ndarray | None = None) -> bool:
     """Whether a face must not be mapped because its filling does not lie on its surface."""
+    if _single_rim(geometry, geometry.faces[int(face_id)]):     # a very flat cone is near its rim too
+        return True
     distance, size = fill_departure(geometry, face_id, grid)
     return not distance <= _LIMIT * size
 
 
 def refuse_departure(geometry, face_id: int) -> None:
     """Refuse to map a face whose filling does not lie on its surface."""
+    refuse_single_rim(geometry, face_id)
     distance, size = fill_departure(geometry, face_id)
     if distance <= _LIMIT * size:
         return
-    refuse_single_rim(geometry, face_id)
     raise MeshError(
         f"face {face_id}: a mapped mesh is filled from the four sides and would lie up to {distance:.6g} from the "
         f"face's {type(_support(geometry.faces[int(face_id)])).__name__}, on a face {size:.6g} across, because the "
