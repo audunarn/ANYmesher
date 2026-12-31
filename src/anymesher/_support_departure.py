@@ -77,9 +77,9 @@ def _nearest(evaluate, seeds: np.ndarray, points: np.ndarray, enough: float) -> 
     """
     low, high = seeds.min(axis=0), seeds.max(axis=0)
     samples = evaluate(seeds)[0]
-    start = np.concatenate([
-        np.argmin(np.sum((block[:, None, :] - samples[None, :, :]) ** 2, axis=2), axis=1)
-        for block in np.array_split(points, len(points) // 512 + 1)])
+    centre = samples.mean(axis=0)
+    table = samples - centre
+    start = np.argmin(np.sum(table * table, axis=1) - 2.0 * (points - centre) @ table.T, axis=1)
     at, distance = seeds[start], np.linalg.norm(samples[start] - points, axis=1)
     left = np.flatnonzero(distance > enough)
     for _ in range(100):
@@ -101,7 +101,7 @@ def _nearest(evaluate, seeds: np.ndarray, points: np.ndarray, enough: float) -> 
         before, best, where = distance[left], distance[left].copy(), at[left].copy()
         for scale in (1.0, 0.5, 0.125, 1.0 / 64.0, 1.0 / 4096.0):
             for step in steps:
-                slow = np.flatnonzero(best > np.maximum(0.5 * before, enough))
+                slow = np.flatnonzero(best >= before * (1.0 - 1.0e-4))
                 if not len(slow):
                     break
                 trial = np.clip(at[left[slow]] + scale * step[slow], low, high)
@@ -109,7 +109,7 @@ def _nearest(evaluate, seeds: np.ndarray, points: np.ndarray, enough: float) -> 
                 better = length < best[slow]
                 best[slow[better]], where[slow[better]] = length[better], trial[better]
         distance[left], at[left] = best, where
-        left = left[(best > enough) & (best < before * (1.0 - 1.0e-6))]
+        left = left[(best > enough) & (best < before * (1.0 - 1.0e-4))]
     return distance
 
 
