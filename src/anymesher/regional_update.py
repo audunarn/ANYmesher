@@ -2121,6 +2121,9 @@ def assemble_regional_replacement(
     tol = float(coordinate_tolerance)
     if not np.isfinite(tol) or tol < 0.0:
         raise MeshError("coordinate_tolerance must be finite and non-negative")
+    from ._section_joints import has_section_joints
+    if has_section_joints(previous) or has_section_joints(replacement):
+        raise MeshError("a mesh with a plate-to-shell joint is checked as a whole and cannot be replaced in part")
     prev_nodes, prev_elements = _validate_structure(previous, "previous mesh")
     rep_nodes, rep_elements = _validate_structure(replacement, "replacement mesh", allow_zero=True)
     prev_evidence = _validate_metadata(previous, "previous mesh", prev_nodes, prev_elements)

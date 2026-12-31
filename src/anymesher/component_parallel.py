@@ -876,6 +876,9 @@ def generate_hybrid_mesh_result_parallel(
         "merge_reasons": len(partition.merge_reasons),
         "runtime": runtime,
     }
+    gradation = next((d["boundary_station_gradation"] for d in component_diagnostics if "boundary_station_gradation" in d), None)
+    if gradation is not None:
+        base_diagnostics["boundary_station_gradation"] = gradation
     mesh.hybrid_diagnostics = base_diagnostics
     connectivity = (
         ConnectivityReport(tuple(actions), tuple(issues), tuple(states))

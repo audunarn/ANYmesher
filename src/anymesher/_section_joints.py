@@ -45,10 +45,9 @@ def require_unjoined_faces_apart(geometry, faces, error, cancellation_check=None
     ``around``: more faces that ``faces`` must keep clear of. One with an edge of ``faces`` is refused: how its elements
     meet theirs is only checked in one mesh.
     Each point of an accepted cell is within ``error`` of its own face, so their meshes cannot touch. The owner's proof
-    takes a face by its edges, which may lie off the surface by the model's surface residual; that is added."""
-    from anygeometry._whole_face_reach import apart, face_body
-    residual = float(geometry.tolerance.effective_surface_residual(_size(geometry, faces)))
-    distance = 2*(float(error)+residual)
+    takes a face by its edges, and says that its surface can lie outside by the surface residual for the size of that
+    face, or twice that; this is added for each of the two."""
+    from anygeometry._whole_face_reach import apart
     edges = {face: {int(use.edge) for loop in (geometry.faces[face].loop, *geometry.faces[face].holes) for use in loop}
              for face in faces}
     selected = set(faces)
@@ -66,19 +65,28 @@ def require_unjoined_faces_apart(geometry, faces, error, cancellation_check=None
         check_stage(cancellation_check, 'clearance of faces without a common edge')
         for face in (first, second):
             if face not in bodies:
-                bodies[face] = face_body(geometry, face, residual)[0]
-        if bodies[first] is None or bodies[second] is None or not apart(bodies[first], bodies[second], distance):
+                bodies[face] = _body(geometry, face)
+        (one, off), (two, beside) = bodies[first], bodies[second]
+        if one is None or two is None or not apart(one, two, 2*(float(error)+off+beside)*(1+1e-12)):
             raise MeshError(f'faces {first} and {second} have no common edge and are not proved farther apart than twice the '
                             f'approximation error {float(error):.6g}; a smaller geometry_approximation_error may be needed')
         pairs += 1
     return pairs
 
 
-def _size(geometry, faces):
-    ends = {end for face in faces for loop in (geometry.faces[face].loop, *geometry.faces[face].holes) for use in loop
-            for end in (geometry.edges[use.edge].start, geometry.edges[use.edge].end)}
-    points = np.asarray([geometry.vertex_position(end) for end in sorted(ends)], dtype=float)
-    return float(np.linalg.norm(points.max(axis=0)-points.min(axis=0)))
+def _body(geometry, face):
+    """The owner's body of a face, and the surface residual for its size."""
+    from anygeometry._whole_face_reach import face_body
+    residual = 0.
+    while True:
+        # the size is known from the body, and the body asks for the residual: larger ones until it covers its own size
+        body = face_body(geometry, face, residual)[0]
+        if body is None:
+            return None, residual
+        needed = float(geometry.tolerance.effective_surface_residual(float(np.linalg.norm(np.subtract(*body.box)))))
+        if needed <= residual:
+            return body, residual
+        residual = needed*(1+1e-6)
 
 
 def require_elements_apart(mesh, cancellation_check=None):
@@ -112,6 +120,13 @@ def require_elements_apart(mesh, cancellation_check=None):
             raise MeshError(f'elements {names[one[k]]} and {names[two[k]]} are not proved to meet in their common nodes only '
                             'beside a plate-to-shell joint')
     return examined
+
+
+def has_section_joints(mesh):
+    """Whether ``mesh`` was accepted by ``require_elements_apart`` as a whole."""
+    record = getattr(mesh, 'hybrid_diagnostics', None) or {}
+    approximation = record.get('geometry_approximation') if hasattr(record, 'get') else None
+    return hasattr(approximation, 'get') and approximation.get('section_joints') is not None
 
 
 def _near(low, high):
@@ -248,5 +263,6 @@ def _one_side_of_edge(edge, span, legs):
     turn = ((1, 2, 0), (2, 0, 1), (0, 1, 2))
     value = sum((e[..., i]*m[..., j]-e[..., j]*m[..., i])*d[..., k] for i, j, k in turn)
     size = sum((np.abs(e[..., i]*m[..., j])+np.abs(e[..., j]*m[..., i]))*np.abs(d[..., k]) for i, j, k in turn)
-    bound = 16*_EPS*size+1e-290
+    # products of short edges can vanish before a long leg multiplies what they have lost
+    bound = 16*_EPS*size+1e-300*np.abs(d).sum(axis=-1)+1e-290
     return ((value > bound).all(axis=2) | (value < -bound).all(axis=2)).any(axis=1)

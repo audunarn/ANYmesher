@@ -160,6 +160,61 @@ def test_faces_around_the_meshed_ones_are_kept_clear_of_too(cut):
         resolve_geometry_approximation(model, two, clearance_faces=faces)
 
 
+def test_each_face_adds_the_residual_for_its_own_size():
+    from anygeometry import TolerancePolicy
+    base = GeometryModel()
+    policy = TolerancePolicy(**{**{k: getattr(base.tolerance, k) for k in base.tolerance.__dataclass_fields__}, 'relative_length': 1e-6})
+    for gap, good in ((.2+1.5e-4, True), (.2+5e-5, False)):                     # the long face alone: 2 x 2.0e-5 m, both ways
+        model = GeometryModel(tolerance=policy)
+        small = model.add_plate(model.add_points(((0., 0., 0.), (1., 0., 0.), (1., 1., 0.), (0., 1., 0.))))
+        long = model.add_plate(model.add_points(((0., 0., gap), (40., 0., gap), (40., 1., gap), (0., 1., gap))))
+        for faces in ((small, long), (long, small)):
+            if good:
+                assert joints.require_unjoined_faces_apart(model, faces[:1], .1, around=faces) == 1
+            else:
+                with pytest.raises(MeshError, match='not proved farther apart'):
+                    joints.require_unjoined_faces_apart(model, faces[:1], .1, around=faces)
+
+
+def test_products_that_vanish_prove_nothing():
+    flat = mesh({1: (0, 0, 0), 2: (1e-162, 2e-162, 0), 3: (1e40, 2.05e40, 0), 4: (-1e40, -1.95e40, 0)}, (1, 2, 3), (1, 2, 4))
+    with pytest.raises(MeshError, match='common nodes only'):
+        joints.require_elements_apart(flat)
+
+
+def test_a_resolution_for_fewer_faces_is_refused():
+    from anymesher import generate_hybrid_mesh
+    model = shell_and_plate(((1.6265, 2., .25), (1.6265, 2.2, .25), (1.6265, 2.2, .5), (1.6265, 2., .5)))     # too near
+    fewer = resolve_geometry_approximation(model, tuple(sorted(model.faces))[:-1])
+    with pytest.raises(MeshError, match='made for fewer faces'):
+        generate_hybrid_mesh(model, target_size=1., geometry_approximation_error=fewer.effective_error,
+                             geometry_approximation_resolution=fewer, geometry_approximation_source=model)
+
+
+def test_a_source_changed_by_the_element_check_is_noticed(cut, monkeypatch):
+    from anymesher import approximation_policy as policy
+    model = shell_and_plate()
+    result = NS(mesh=mesh(FLOOR, (1, 2, 3, 4), (2, 5, 6, 3)))
+    result.mesh.hybrid_diagnostics = {}
+
+    def check(message, *_more):
+        if 'element clearance' in str(message):
+            model.add_point(9., 9., 9.)
+    from anygeometry.errors import GeometryError
+    with pytest.raises((MeshError, GeometryError)):
+        policy._resolve_public_approximation(lambda geometry, **options: result)(model, cancellation_check=check)
+
+
+def test_a_mesh_with_such_a_joint_is_not_replaced_in_part():
+    from anymesher.regional_update import RegionalQualityLimits, assemble_regional_replacement
+    from anymesher.mesh import Mesh
+    checked, plain = Mesh(), Mesh()
+    checked.hybrid_diagnostics = {'geometry_approximation': {'section_joints': {'method': 'common_error'}}}
+    for pair in ((checked, plain), (plain, checked)):
+        with pytest.raises(MeshError, match='cannot be replaced in part'):
+            assemble_regional_replacement(*pair, quality=RegionalQualityLimits(), node_ids={}, element_ids={}, affected_element_ids=())
+
+
 def test_a_mesh_that_crosses_away_from_the_joint_is_refused(cut):
     from anymesher.approximation_policy import _record_approximation
     resolution = resolve_geometry_approximation(cut, tuple(sorted(cut.faces)))

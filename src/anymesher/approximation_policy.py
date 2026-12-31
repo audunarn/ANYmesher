@@ -274,11 +274,15 @@ def _resolve_public_approximation(function):
             validate_geometry_approximation_binding(original,supplied,cancellation_check=options.get('cancellation_check'))
             if options.get('geometry_approximation_error') != supplied.effective_error:
                 raise MeshError('resolved approximation scalar does not match live resolution')
+            if supplied.section_joint_edges:
+                from .hybrid import _face_ids
+                if not set(_face_ids(geometry,options.get('face_ids')))<=set(supplied.face_ids):
+                    raise MeshError('live approximation resolution was made for fewer faces')
             token=_ACTIVE_LOCAL_FIELD.set((original,supplied._field) if supplied._field is not None else None)
             try: result=function(geometry,**options)
             finally: _ACTIVE_LOCAL_FIELD.reset(token)
-            validate_geometry_approximation_binding(original,supplied,cancellation_check=options.get('cancellation_check'))
             _record_approximation(result,supplied,options.get('cancellation_check'))
+            validate_geometry_approximation_binding(original,supplied,cancellation_check=options.get('cancellation_check'))
             return result
         if original is not None:raise MeshError('approximation source requires live resolution')
         scalar = options.get('geometry_approximation_error')
@@ -316,8 +320,8 @@ def _resolve_public_approximation(function):
         token=_ACTIVE_LOCAL_FIELD.set((geometry,resolution._field) if resolution._field is not None else None)
         try: result = function(geometry, **options)
         finally: _ACTIVE_LOCAL_FIELD.reset(token)
-        validate_geometry_approximation_binding(geometry, resolution, cancellation_check=callback)
         if resolution.mode == 'automatic':
             _record_approximation(result, resolution, callback)
+        validate_geometry_approximation_binding(geometry, resolution, cancellation_check=callback)
         return result
     return wrapped
