@@ -230,36 +230,27 @@ def _from_surface(place, breaks, points: np.ndarray, accuracy: float) -> np.ndar
         return np.full(len(points), np.inf)
     centre = grid[1, 1]
     ring = grid[[0, 1, 2, 2, 2, 1, 0, 0], [0, 0, 0, 1, 2, 2, 2, 1]]
-    reach = np.linalg.norm(ring - centre, axis=2).max(axis=0)
-    lot = max(1, _AT_ONCE // len(reach))
-    if len(points) > lot:       # so that many pieces do not need much memory
-        return np.concatenate([_from_facets(centre, ring, reach, points[i:i + lot], accuracy)
-                               for i in range(0, len(points), lot)])
-    return _from_facets(centre, ring, reach, points, accuracy)
-
-
-def _from_facets(centre, ring, reach, points: np.ndarray, accuracy: float) -> np.ndarray:
-    middle = centre.mean(axis=0)
-    p, c = points - middle, centre - middle
-    apart = np.sqrt(np.maximum(np.sum(p * p, axis=1)[:, None] + np.sum(c * c, axis=1) - 2.0 * p @ c.T, 0.0))
-    # First the piece whose middle is nearest, then those that can be nearer than that:
-    # by the ball round the piece, and by the box round it, which is much smaller for a steep one.
-    distance = _from_pieces(centre, ring, points, apart.argmin(axis=1))
-    row, piece = np.nonzero(apart - reach <= distance[:, None] + accuracy)
     low, high = np.minimum(centre, ring.min(axis=0)), np.maximum(centre, ring.max(axis=0))
-    found, lot, few = [], _AT_ONCE // 20, _AT_ONCE // 200
+    lot = max(1, _AT_ONCE // len(centre))       # so that many pieces do not need much memory
+    return np.concatenate([_from_facets(centre, ring, low, high, points[i:i + lot]) for i in range(0, len(points), lot)])
+
+
+def _from_facets(centre, ring, low, high, points: np.ndarray) -> np.ndarray:
+    # No piece is nearer than the box round it.
+    gap = np.zeros((len(points), len(centre)))
+    for k in range(3):
+        at = points[:, k, None]
+        gap += np.maximum(np.maximum(low[:, k] - at, at - high[:, k]), 0.0) ** 2
+    gap = np.sqrt(gap)
+    distance = _from_pieces(centre, ring, points, gap.argmin(axis=1))
+    row, piece = np.nonzero(gap < distance[:, None])
+    gap = gap[row, piece]
+    order = np.argsort(gap, kind="stable")      # the nearest boxes first leave the fewest others to look at
+    gap, row, piece = gap[order], row[order], piece[order]
+    lot = _AT_ONCE // 200
     for i in range(0, len(row), lot):
-        own, other = row[i:i + lot], piece[i:i + lot]
-        gap = np.linalg.norm(np.maximum(np.maximum(low[other] - points[own], points[own] - high[other]), 0.0), axis=1)
-        near = gap < distance[own]
-        found.append((gap[near], own[near], other[near]))
-    if found:
-        gap, row, piece = (np.concatenate(part) for part in zip(*found))
-        order = np.argsort(gap, kind="stable")      # the nearest boxes first leave the fewest others to look at
-        gap, row, piece = gap[order], row[order], piece[order]
-        for i in range(0, len(row), few):
-            near = i + np.flatnonzero(gap[i:i + few] < distance[row[i:i + few]])
-            np.minimum.at(distance, row[near], _from_pieces(centre, ring, points[row[near]], piece[near]))
+        near = i + np.flatnonzero(gap[i:i + lot] < distance[row[i:i + lot]])
+        np.minimum.at(distance, row[near], _from_pieces(centre, ring, points[row[near]], piece[near]))
     return distance
 
 
