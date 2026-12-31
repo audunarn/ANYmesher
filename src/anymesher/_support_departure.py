@@ -27,6 +27,7 @@ _LIMIT = 0.005
 _CHORD_LIMIT = 0.5 * _LIMIT
 # The facets that stand for a surface follow it this closely.
 _ACCURACY = 0.1 * _LIMIT
+_KNOWN = (Cylinder, Cone, ExtrudedSurface, RuledSurface, CoonsSurface, NurbsSurface)
 # More facets, or chords of a profile, are not made.
 _MOST = 20000
 
@@ -49,20 +50,27 @@ def _polyline(points: np.ndarray, t: np.ndarray) -> np.ndarray:
     return points[index] + (points[index + 1] - points[index]) * (t * spans - index)[:, None]
 
 
-def _spans(t: np.ndarray, travel: np.ndarray, degree: int, accuracy: float) -> np.ndarray:
+def _spans(t: np.ndarray, start: np.ndarray, end: np.ndarray, degree: int, accuracy: float, most: int) -> np.ndarray:
     """Parameters that divide a direction of a surface so that no bulge hides between the places sampled.
 
     Between two ``t`` the surface is a polynomial of ``degree``, or a quotient
     of two. One that is flat at more places than its degree is flat all over,
     so each span gets as many parts as that takes with three places in each.
-    Spans in which the surface has hardly travelled are taken together.
+    ``start`` and ``end`` hold how far the points that draw a span have come.
+    Spans that together are hardly a step are taken as one, so that crowded ones
+    cost little; a longer span is never put together with others, unless there
+    would be more than ``most`` parts.
     """
-    kept = [0]
-    for i in range(1, len(t) - 1):
-        if travel[i] - travel[kept[-1]] > 5.0 * accuracy:
-            kept.append(i)
+    parts, shortest = max(1, degree - 1), 5.0 * accuracy
+    while True:
+        kept = [0]
+        for i in range(1, len(start)):
+            if end[i] - start[kept[-1]] > shortest:
+                kept.append(i)
+        if len(kept) * parts <= most or len(kept) == 1:
+            break
+        shortest *= 2.0
     t = np.append(t[kept], t[-1])
-    parts = max(1, degree - 1)
     return np.unique(np.concatenate([t[:-1] + (t[1:] - t[:-1]) * k / parts for k in range(parts)] + [t[-1:]]))
 
 
@@ -72,22 +80,24 @@ def _travel(*lines: np.ndarray) -> np.ndarray:
     return np.concatenate(([0.0], np.cumsum(steps)))
 
 
-def _samples(accuracy: float, *sides: np.ndarray) -> np.ndarray:
-    """Divisions at the points of evenly divided polylines, at every so many where there are very many."""
+def _samples(accuracy: float, most: int, *sides: np.ndarray) -> np.ndarray:
+    """Divisions at the points of evenly divided polylines."""
     found = []
     for points in sides:
-        rows = np.append(np.arange(len(points) - 1)[::len(points) // 129 + 1], len(points) - 1)
-        found.append(_spans(rows / (len(points) - 1), _travel(points)[rows], 1, accuracy))
+        travel = _travel(points)
+        found.append(_spans(np.linspace(0.0, 1.0, len(points)), travel[:-1], travel[1:], 1, accuracy, most))
     return np.concatenate(found)
 
 
 def _knot_spans(knots, degree: int, limits, controls: np.ndarray, accuracy: float) -> np.ndarray:
     """Divisions at the knots of one direction of a NURBS surface, the first one of ``controls``."""
-    knots, (low, high) = np.asarray(knots, dtype=float), limits
-    middle = np.array([knots[i + 1:i + degree + 1].mean() for i in range(len(controls))])
-    travel = _travel(*np.swapaxes(controls, 0, 1))
+    knots, (first, last) = np.asarray(knots, dtype=float), limits
+    low, high = min(limits), max(limits)        # a chart may run against its knots
     t = np.unique(np.concatenate(([low], knots[(knots > low) & (knots < high)], [high])))
-    return (_spans(t, np.interp(t, middle, travel), degree, accuracy) - low) / (high - low)
+    # A span lies within the hull of the controls that draw it.
+    travel = _travel(*np.swapaxes(controls, 0, 1))
+    own = np.clip(np.searchsorted(knots, t[:-1], side="right") - 1, degree, len(controls) - 1)
+    return (_spans(t, travel[own - degree], travel[own], degree, accuracy, _MOST // 50) - first) / (last - first)
 
 
 def _ruled(surface, uv: np.ndarray) -> np.ndarray:
@@ -176,6 +186,11 @@ def _facets(place, breaks, accuracy: float, points: np.ndarray) -> np.ndarray:
         at = np.stack((low, 0.5 * (low + high), high))
         uv = np.stack([np.stack((at[i, :, 0], at[j, :, 1]), axis=1) for i in range(3) for j in range(3)])
         grid = place(uv.reshape(-1, 2)).reshape(3, 3, -1, 3)
+        whole = np.all(np.isfinite(grid), axis=(0, 1, 3))
+        if not np.all(whole):       # a surface of another kind had no place for some of it
+            low, high, grid = low[whole], high[whole], grid[:, :, whole]
+        if not len(low):
+            break
         if long is None:
             long = np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0)) / 12.0
         away = np.linalg.norm(grid - heart, axis=3)
@@ -202,12 +217,14 @@ def _facets(place, breaks, accuracy: float, points: np.ndarray) -> np.ndarray:
         upper, lower = low.copy(), high.copy()
         upper[rows, along], lower[rows, along] = middle[rows, along], middle[rows, along]
         low, high = np.concatenate((low, upper)), np.concatenate((lower, high))
-    return np.concatenate(done, axis=2)
+    return np.concatenate(done, axis=2) if done else np.empty((3, 3, 0, 3))
 
 
 def _from_surface(place, breaks, points: np.ndarray, accuracy: float) -> np.ndarray:
     """Distance of points from the surface ``place(uv)`` over the unit square, drawn with facets."""
     grid = _facets(place, breaks, accuracy, points)
+    if not grid.shape[2]:
+        return np.full(len(points), np.inf)
     centre = grid[1, 1]
     ring = grid[[0, 1, 2, 2, 2, 1, 0, 0], [0, 0, 0, 1, 2, 2, 2, 1]]
     reach = np.linalg.norm(ring - centre, axis=2).max(axis=0)
@@ -245,6 +262,8 @@ def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
 
     found = at(*even)
     distance = np.linalg.norm(found - grid, axis=2)
+    if not np.all(np.isfinite(distance)):
+        return None
     if distance.max() <= 0.5 * _LIMIT * np.linalg.norm(np.ptp(corners, axis=0)):
         return distance
     # The sides are divided evenly by length, the parameters of the surface may not be.
@@ -256,51 +275,59 @@ def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
     return np.minimum(distance, np.linalg.norm(at(*stations) - grid, axis=2))
 
 
-def _by_its_own_inverse(surface, places: np.ndarray, accuracy: float) -> np.ndarray:
-    """Distance of points ``(..., 3)`` from the places that a surface itself gives for them.
+def _ask(method, *values):
+    """What a method of a surface of another kind gives; not a number where it fails, whatever it raises."""
+    try:
+        found = np.asarray(method(*values), dtype=float)
+    except Exception:  # noqa: BLE001 - what it raises is its own affair
+        return np.nan
+    return found if np.all(np.isfinite(found)) else np.nan
 
-    For a surface that offers no more than the kernel asks of every one:
-    ``evaluate`` and ``local_uv``. A point for which it has no place, because it
-    lies off the surface or for any other reason, is not compared. Each inverse
-    may be a search, so in a grid it is asked for every fourth station; between
-    those the parameters are interpolated, and asked for only where that leads
-    to a place too far away.
+
+def _place_between_sides(geometry, face, surface):
+    """``place(st)`` over the unit square, for a surface that offers only ``evaluate`` and ``local_uv``.
+
+    The kernel has every such surface place the points of the edges of its face,
+    and no others: elsewhere its inverse may fail, and only the surface knows
+    where its chart ends. So the parameters inside are blended from those of
+    the four sides, as the places of a mapped mesh are.
     """
-    def ask(method, *values):
-        try:
-            found = np.asarray(method(*values), dtype=float)
-        except Exception:  # noqa: BLE001 - what a surface of another kind raises is its own affair
-            return np.nan
-        return found if np.all(np.isfinite(found)) else np.nan
+    sides = []
+    for k, side in enumerate(face.sides()):
+        points = []
+        for use in side:
+            own = np.asarray(geometry.sample_edge(use.edge, np.linspace(0.0, 1.0, 33)), dtype=float)
+            points.append(own if use.forward else own[::-1])
+        points = np.concatenate(points)
+        if k > 1:
+            points = points[::-1]
+        along = _travel(points)
+        sides.append((along / along[-1], np.array([_ask(surface.local_uv, point) * np.ones(2) for point in points])))
+    every = np.concatenate([uv for _, uv in sides])
+    low, high = every.min(axis=0), every.max(axis=0)
+    p00, p10, p01, p11 = sides[0][1][0], sides[0][1][-1], sides[2][1][0], sides[2][1][-1]
 
-    def distance_at(uv, points):
-        value = np.full((len(points), 3), np.nan)
-        for i in np.flatnonzero(np.all(np.isfinite(uv), axis=1)):
-            value[i] = ask(surface.evaluate, float(uv[i, 0]), float(uv[i, 1]))
-        return np.linalg.norm(value - points, axis=1)
+    def place(st):
+        s, t = (1.0e-9 + (1.0 - 2.0e-9) * st).T         # just inside, for a chart that is strict about its ends
+        a, b, c, d = (np.stack([np.interp(at, along, uv[:, k]) for k in (0, 1)], axis=1)
+                      for at, (along, uv) in zip((s, t, s, t), sides))
+        s, t = s[:, None], t[:, None]
+        uv = (1.0 - t) * a + t * c + (1.0 - s) * d + s * b - (
+            (1.0 - s) * (1.0 - t) * p00 + s * (1.0 - t) * p10 + (1.0 - s) * t * p01 + s * t * p11)
+        return np.array([_ask(surface.evaluate, u, v) * np.ones(3) for u, v in np.clip(uv, low, high).tolist()])
 
-    points = places.reshape(-1, 3)
-    uv, distance = np.full((len(points), 2), np.nan), np.full(len(points), np.nan)
-    if places.ndim == 3:
-        rows, columns = (np.unique(np.append(np.arange(0, n, 4), n - 1)) for n in places.shape[:2])
-        few = np.array([[ask(surface.local_uv, places[i, j]) * np.ones(2) for j in columns] for i in rows])
-        across = np.stack([[np.interp(np.arange(places.shape[1]), columns, line) for line in few[:, :, k]] for k in (0, 1)])
-        uv = np.stack([np.stack([np.interp(np.arange(places.shape[0]), rows, line) for line in one.T], axis=1)
-                       for one in across], axis=-1).reshape(-1, 2)
-        distance = distance_at(uv, points)
-    far = np.flatnonzero(~(distance <= 5.0 * accuracy))
-    if len(far):
-        uv = np.array([ask(surface.local_uv, points[i]) * np.ones(2) for i in far])
-        distance[far] = np.fmin(distance[far], distance_at(uv, points[far]))
-    return np.where(np.isfinite(distance), distance, 0.0)
+    return place
 
 
-def _distance(surface, places: np.ndarray, accuracy: float) -> np.ndarray:
-    """Distance of points ``(..., 3)`` from a surface; round ones and extrusions go on past their stored ends."""
-    return _distances(surface, places, places.reshape(-1, 3), accuracy).reshape(places.shape[:-1])
+def _distance(surface, places: np.ndarray, accuracy: float, place=None) -> np.ndarray:
+    """Distance of points ``(..., 3)`` from a surface; round ones and extrusions go on past their stored ends.
+
+    ``place`` gives the places of a surface of another kind.
+    """
+    return _distances(surface, places, places.reshape(-1, 3), accuracy, place).reshape(places.shape[:-1])
 
 
-def _distances(surface, places: np.ndarray, points: np.ndarray, accuracy: float) -> np.ndarray:
+def _distances(surface, places: np.ndarray, points: np.ndarray, accuracy: float, place) -> np.ndarray:
     if isinstance(surface, (Cylinder, Cone)):
         offset = points - surface.origin
         along = offset @ surface.axis
@@ -324,23 +351,42 @@ def _distances(surface, places: np.ndarray, points: np.ndarray, accuracy: float)
         low, wide = min(ends), max(ends) - min(ends)
         return _from_curve(lambda t: across(np.asarray(surface.directrix.point(low + wide * t))), across(points), accuracy)
     if isinstance(surface, RuledSurface):
-        def place(uv): return _ruled(surface, uv)
         first, second = surface.first_boundary, surface.second_boundary
-        breaks = (_samples(accuracy, first, second), ())
+        net = np.concatenate((first, second))
+        def place(uv): return _ruled(surface, uv)
+        def breaks(): return _samples(accuracy, _MOST // 10, first, second), ()
     elif isinstance(surface, CoonsSurface):
+        net = np.concatenate((surface.bottom, surface.top, surface.left, surface.right))
         def place(uv): return _blended(surface, uv)
-        breaks = _samples(accuracy, surface.bottom, surface.top), _samples(accuracy, surface.left, surface.right)
+        def breaks():
+            return (_samples(accuracy, _MOST // 100, surface.bottom, surface.top),
+                    _samples(accuracy, _MOST // 100, surface.left, surface.right))
     elif isinstance(surface, NurbsSurface):
-        place = surface.evaluate_many
-        net = np.asarray(surface.controls, dtype=float)
-        breaks = (_knot_spans(surface.knots_u, surface.degree_u, surface.u_range, net, accuracy),
-                  _knot_spans(surface.knots_v, surface.degree_v, surface.v_range, np.swapaxes(net, 0, 1), accuracy))
+        rows = np.asarray(surface.controls, dtype=float)
+        net, place = rows.reshape(-1, 3), surface.evaluate_many
+        def breaks():
+            return (_knot_spans(surface.knots_u, surface.degree_u, surface.u_range, rows, accuracy),
+                    _knot_spans(surface.knots_v, surface.degree_v, surface.v_range, np.swapaxes(rows, 0, 1), accuracy))
     else:
-        return _by_its_own_inverse(surface, places, accuracy).reshape(-1)
+        # Nothing is known of its shape, so no piece spans more than a station of the preview.
+        net = None
+        def breaks(): return (np.linspace(0.0, 1.0, 25),) * 2
+    if net is not None:
+        # Drawn from points in a plane it lies in that plane, however uneven its parameters are.
+        middle = net.mean(axis=0)
+        normal = np.linalg.eigh((net - middle).T @ (net - middle))[1][:, 0]
+        if np.abs((net - middle) @ normal).max() <= 0.1 * accuracy:
+            return np.abs((points - middle) @ normal)
     guess = _by_guess(place, places) if places.ndim == 3 else None
     if guess is not None and guess.max() <= _LIMIT / _ACCURACY * accuracy:
         return guess
-    return _from_surface(place, breaks, points, accuracy)
+    distance = _from_surface(place, breaks(), points, accuracy)
+    if net is None:
+        # Its chart may jump, so that nothing can be blended. A place it has for a point itself counts too.
+        for i in np.flatnonzero(~(distance <= 5.0 * accuracy)):
+            uv = _ask(surface.local_uv, points[i]) * np.ones(2)
+            distance[i] = np.fmin(distance[i], np.linalg.norm(_ask(surface.evaluate, *uv.tolist()) - points[i]))
+    return distance
 
 
 def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tuple[float, float]:
@@ -355,6 +401,9 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
     surface = _support(geometry.faces[int(face_id)])
     if _filled_by_definition(surface):
         return 0.0, 0.0
+    place = None
+    if not isinstance(surface, _KNOWN) and len(geometry.faces[int(face_id)].corners) == 4:
+        place = _place_between_sides(geometry, geometry.faces[int(face_id)], surface)
     fineness = 1
     while True:
         if grid is None or fineness > 1:
@@ -362,9 +411,9 @@ def fill_departure(geometry, face_id: int, grid: np.ndarray | None = None) -> tu
             if grid is None:
                 return 0.0, 0.0
         size = float(np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0)))
-        distance = _distance(surface, grid, _ACCURACY * size)
+        distance = _distance(surface, grid, _ACCURACY * size, place)
         sides = max(float(side.max()) for side in (distance[0], distance[-1], distance[:, 0], distance[:, -1]))
-        if sides <= _CHORD_LIMIT * size or distance.max() <= _LIMIT * size or fineness >= 256:
+        if not np.isfinite(sides) or sides <= _CHORD_LIMIT * size or distance.max() <= _LIMIT * size or fineness >= 256:
             return max(float(distance[1:-1, 1:-1].max()) - sides, 0.0), size
         fineness *= 4
 
@@ -381,6 +430,12 @@ def refuse_departure(geometry, face_id: int) -> None:
     distance, size = fill_departure(geometry, face_id)
     if distance <= _LIMIT * size:
         return
+    if not np.isfinite(distance):
+        raise MeshError(
+            f"face {face_id}: a mapped mesh is filled from the four sides, and the face's "
+            f"{type(_support(geometry.faces[int(face_id)])).__name__} gives no places to compare it with. "
+            "Mesh it with the native strategy."
+        )
     raise MeshError(
         f"face {face_id}: a mapped mesh is filled from the four sides and would lie up to {distance:.6g} from the "
         f"face's {type(_support(geometry.faces[int(face_id)])).__name__}, on a face {size:.6g} across, because the "

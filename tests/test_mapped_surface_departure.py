@@ -7,6 +7,7 @@ published as a flat disc across that rim, without a message.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -303,11 +304,12 @@ def test_the_distance_agrees_with_many_points_of_the_surface() -> None:
         assert near == pytest.approx(sampled, abs=0.03)
 
 
-def test_a_narrow_bulge_between_the_knots_is_seen() -> None:
+@pytest.mark.parametrize("u_range", ((0.0, 1.0), (1.0, 0.0)), ids=("along", "against"))
+def test_a_narrow_bulge_between_the_knots_is_seen(u_range) -> None:
     k = (0.0, 0.0, 0.0, 0.126, 0.142, 0.1705, 0.1865, 1.0, 1.0, 1.0)
     net = [[(0.5 * (k[i + 1] + k[i + 2]), float(j), 0.6 if (i, j) == (3, 1) else 0.0) for j in range(3)] for i in range(7)]
     model = GeometryModel()
-    face = _whole(model, NurbsSurface(2, 2, k, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0), net))
+    face = _whole(model, replace(NurbsSurface(2, 2, k, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0), net), u_range=u_range))
     assert not check_mappable(model, face).ok
     with pytest.raises(MeshError, match="bulges between its edges"):
         generate_mesh(model, target_size=1.0 / 32.0)
@@ -322,6 +324,26 @@ def test_a_wave_inside_one_knot_span_is_seen() -> None:
     model = GeometryModel()
     face = _whole(model, NurbsSurface(6, 2, k, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0), net))
     assert not check_mappable(model, face).ok
+
+
+def test_a_bulge_after_a_long_span_in_which_the_surface_hardly_travels_is_seen() -> None:
+    # Half of the parameters lie on the first thousandth of the patch, a fiftieth of them on a bulge 0.1 wide.
+    k = (0.0,) * 7 + (0.56,) * 6 + (0.58,) * 6 + (1.0,) * 7
+    xs = [*np.linspace(0.0, 0.001, 7), *np.linspace(0.001, 0.1, 7)[1:], *np.linspace(0.1, 1.0, 7)[1:]]
+    net = [[(float(x), float(j), 0.4 if 8 <= i <= 10 and j == 1 else 0.0) for j in range(3)] for i, x in enumerate(xs)]
+    model = GeometryModel()
+    face = _whole(model, NurbsSurface(6, 2, k, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0), net))
+    assert not check_mappable(model, face).ok
+
+
+def test_a_flat_patch_of_uneven_controls_needs_no_facets(monkeypatch) -> None:
+    k = (0.0,) * 3 + tuple(np.linspace(0.0, 1.0, 10).tolist()) + (1.0,) * 3
+    at = [sum(k[i + 1:i + 4]) / 3.0 for i in range(12)]
+    net = [[(x + 0.13 * math.sin(math.pi * x) * math.sin(2.0 * math.pi * y), y, 0.0) for y in at] for x in at]
+    model = GeometryModel()
+    face = _whole(model, NurbsSurface(3, 3, k, k, net))
+    monkeypatch.setattr(_support_departure, "_facets", None)
+    assert check_mappable(model, face).ok
 
 
 def test_a_flat_patch_with_very_many_crowded_knots_is_checked_with_few_facets(monkeypatch) -> None:
@@ -495,6 +517,30 @@ def test_a_narrow_bulge_of_a_surface_of_another_kind_is_seen() -> None:
     assert not check_mappable(model, face).ok
 
 
+class _SkewedPipe:
+    """A quarter of a pipe whose lines of equal parameter lean, with an inverse for its own points alone."""
+
+    def evaluate(self, u, v):
+        angle = 0.5 * math.pi * u ** (1.0 + 4.0 * v * (1.0 - v))
+        return np.array([2.0 * math.cos(angle), 2.0 * math.sin(angle), 15.0 * v])
+
+    def local_uv(self, point):
+        if abs(math.hypot(point[0], point[1]) - 2.0) > 1e-10:
+            raise ValueError("off the surface")
+        v = min(max(point[2] / 15.0, 0.0), 1.0)
+        angle = min(max(math.atan2(point[1], point[0]), 0.0), 0.5 * math.pi)
+        return (angle / (0.5 * math.pi)) ** (1.0 / (1.0 + 4.0 * v * (1.0 - v))), v
+
+
+def test_a_panel_of_another_kind_with_leaning_parameters_stays_mapped() -> None:
+    model = GeometryModel()
+    face = _between(model, *[EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, 0.5 * math.pi)
+                             for z in (0.0, 15.0)], _SkewedPipe())
+    assert check_mappable(model, face).ok
+    nodes = np.array([node for node in generate_mesh(model, target_size=0.5).nodes.values()])
+    assert np.abs(np.hypot(nodes[:, 0], nodes[:, 1]) - 2.0).max() < 1e-12
+
+
 class _Sheet:
     """No more than the kernel asks of a surface."""
 
@@ -511,11 +557,38 @@ class _Sheet:
         return float(point[0]) + self.start, float(point[1]) + self.start
 
 
+class _StrictSheet(_Sheet):
+    """Its inverse places its own points alone."""
+
+    def local_uv(self, point):
+        uv = super().local_uv(point)
+        if abs(self.evaluate(*uv)[2] - point[2]) > 1e-10:
+            raise ValueError("off the surface")
+        return uv
+
+
 @pytest.mark.parametrize("start", (0.0, 2.0))
 def test_a_surface_of_another_kind_is_compared_through_what_every_surface_offers(start) -> None:
     model, face = _unit_square(_Sheet(0.0, start))
     assert check_mappable(model, face).ok and generate_mesh(model, target_size=0.5).quads
-    model, face = _unit_square(_Sheet(0.2, start))
-    assert not check_mappable(model, face).ok
-    with pytest.raises(MeshError, match="_Sheet"):
+    for kind in (_Sheet, _StrictSheet):
+        model, face = _unit_square(kind(0.2, start))
+        assert not check_mappable(model, face).ok
+        with pytest.raises(MeshError, match="Sheet"):
+            generate_mesh(model, target_size=0.5)
+
+
+def test_a_surface_that_gives_no_place_at_all_is_not_filled() -> None:
+    class Silent(_Sheet):
+        asked = False
+
+        def evaluate(self, u, v):
+            if self.asked:
+                raise RuntimeError("no place")
+            return super().evaluate(u, v)
+
+    surface = Silent(0.0)
+    model, face = _unit_square(surface)
+    surface.asked = True
+    with pytest.raises(MeshError, match="no places to compare it with"):
         generate_mesh(model, target_size=0.5)
