@@ -336,10 +336,12 @@ def test_a_bulge_after_a_long_span_in_which_the_surface_hardly_travels_is_seen()
     assert not check_mappable(model, face).ok
 
 
-def test_a_flat_patch_of_uneven_controls_needs_no_facets(monkeypatch) -> None:
+@pytest.mark.parametrize("warp", (0.0, 0.25))
+def test_a_flat_or_warped_patch_of_uneven_controls_needs_no_facets(warp, monkeypatch) -> None:
     k = (0.0,) * 3 + tuple(np.linspace(0.0, 1.0, 10).tolist()) + (1.0,) * 3
     at = [sum(k[i + 1:i + 4]) / 3.0 for i in range(12)]
-    net = [[(x + 0.13 * math.sin(math.pi * x) * math.sin(2.0 * math.pi * y), y, 0.0) for y in at] for x in at]
+    uneven = [[x + 0.13 * math.sin(math.pi * x) * math.sin(2.0 * math.pi * y) for y in at] for x in at]
+    net = [[(x, y, warp * x * y) for x, y in zip(line, at)] for line in uneven]
     model = GeometryModel()
     face = _whole(model, NurbsSurface(3, 3, k, k, net))
     monkeypatch.setattr(_support_departure, "_facets", None)
@@ -517,11 +519,37 @@ def test_a_narrow_bulge_of_a_surface_of_another_kind_is_seen() -> None:
     assert not check_mappable(model, face).ok
 
 
+def test_a_surface_of_very_many_pieces_is_measured_in_lots(monkeypatch) -> None:
+    t = np.linspace(0.0, 1.0, 9)
+    surface = RuledSurface(np.stack((t, 0.0 * t, 0.1 * np.sin(6.0 * t)), axis=1), np.stack((t, 0.0 * t + 1.0, 0.0 * t), axis=1))
+    points = np.stack((t, t, 0.05 * t), axis=1)
+    whole = _support_departure._distance(surface, points, 1e-3)
+    lots, from_facets = [], _support_departure._from_facets
+    monkeypatch.setattr(_support_departure, "_AT_ONCE", 500)
+    monkeypatch.setattr(_support_departure, "_from_facets", lambda *args: lots.append(args) or from_facets(*args))
+    assert np.array_equal(_support_departure._distance(surface, points, 1e-3), whole)
+    assert len(lots) > 1
+
+
+def test_a_rim_whose_length_cannot_be_found_is_refused_by_name() -> None:
+    model, step = GeometryModel(), 2.0 * math.pi / 3.0
+    arcs = [EllipticArc((0.0, 0.0, 2000.0), (2.0, 0.0, 2000.0), (0.0, 2.0, 0.0), i * step - 0.23, step) for i in range(3)]
+    points = model.add_points([tuple(arc.evaluate(0.0)) for arc in arcs])
+    edges = [model.add_curve(points[i], points[(i + 1) % 3], arcs[i]) for i in range(3)]
+    face = model.add_face(edges, surface=Cylinder((0.0, 0.0, 0.0), UP, EAST, 2.0, 4000.0))
+    assert not check_mappable(model, face).ok
+    with pytest.raises(MeshError):
+        generate_mesh(model, target_size=1000.0)
+
+
 class _SkewedPipe:
     """A quarter of a pipe whose lines of equal parameter lean, with an inverse for its own points alone."""
 
+    def __init__(self, lean):
+        self.lean = lean
+
     def evaluate(self, u, v):
-        angle = 0.5 * math.pi * u ** (1.0 + 4.0 * v * (1.0 - v))
+        angle = 0.5 * math.pi * u ** (1.0 + self.lean * v * (1.0 - v))
         return np.array([2.0 * math.cos(angle), 2.0 * math.sin(angle), 15.0 * v])
 
     def local_uv(self, point):
@@ -529,13 +557,14 @@ class _SkewedPipe:
             raise ValueError("off the surface")
         v = min(max(point[2] / 15.0, 0.0), 1.0)
         angle = min(max(math.atan2(point[1], point[0]), 0.0), 0.5 * math.pi)
-        return (angle / (0.5 * math.pi)) ** (1.0 / (1.0 + 4.0 * v * (1.0 - v))), v
+        return (angle / (0.5 * math.pi)) ** (1.0 / (1.0 + self.lean * v * (1.0 - v))), v
 
 
-def test_a_panel_of_another_kind_with_leaning_parameters_stays_mapped() -> None:
+@pytest.mark.parametrize("lean", (4.0, 4e8))
+def test_a_panel_of_another_kind_with_leaning_parameters_stays_mapped(lean) -> None:
     model = GeometryModel()
     face = _between(model, *[EllipticArc((0.0, 0.0, z), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), 0.0, 0.5 * math.pi)
-                             for z in (0.0, 15.0)], _SkewedPipe())
+                             for z in (0.0, 15.0)], _SkewedPipe(lean))
     assert check_mappable(model, face).ok
     nodes = np.array([node for node in generate_mesh(model, target_size=0.5).nodes.values()])
     assert np.abs(np.hypot(nodes[:, 0], nodes[:, 1]) - 2.0).max() < 1e-12

@@ -9,6 +9,7 @@ fill then spans the rim like a drum skin, and a cone becomes a flat disc.
 from __future__ import annotations
 
 import numpy as np
+from anygeometry.errors import GeometryError
 from anygeometry.extrusions import EllipseDirectrix
 from anygeometry.nurbs import NurbsSurface
 from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, Plane, RuledSurface
@@ -30,6 +31,8 @@ _ACCURACY = 0.1 * _LIMIT
 _KNOWN = (Cylinder, Cone, ExtrudedSurface, RuledSurface, CoonsSurface, NurbsSurface)
 # More facets, or chords of a profile, are not made.
 _MOST = 20000
+# Distances of points from the middles of facets that are worked out together.
+_AT_ONCE = 4_000_000
 
 
 def _support(face):
@@ -228,6 +231,14 @@ def _from_surface(place, breaks, points: np.ndarray, accuracy: float) -> np.ndar
     centre = grid[1, 1]
     ring = grid[[0, 1, 2, 2, 2, 1, 0, 0], [0, 0, 0, 1, 2, 2, 2, 1]]
     reach = np.linalg.norm(ring - centre, axis=2).max(axis=0)
+    lot = max(1, _AT_ONCE // len(reach))
+    if len(points) > lot:       # so that many pieces do not need much memory
+        return np.concatenate([_from_facets(centre, ring, reach, points[i:i + lot], accuracy)
+                               for i in range(0, len(points), lot)])
+    return _from_facets(centre, ring, reach, points, accuracy)
+
+
+def _from_facets(centre, ring, reach, points: np.ndarray, accuracy: float) -> np.ndarray:
     middle = centre.mean(axis=0)
     p, c = points - middle, centre - middle
     apart = np.sqrt(np.maximum(np.sum(p * p, axis=1)[:, None] + np.sum(c * c, axis=1) - 2.0 * p @ c.T, 0.0))
@@ -240,11 +251,13 @@ def _from_surface(place, breaks, points: np.ndarray, accuracy: float) -> np.ndar
     return distance
 
 
-def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
-    """Distance of a filled grid from the places of a whole patch that belong to it by their order.
+def _by_guess(place, grid: np.ndarray, enough: float) -> np.ndarray | None:
+    """Distance of a filled grid from places of a whole patch, first those that belong to it by their order.
 
-    Never too small, and for an ordinary patch near enough to need no closer
-    look. ``None`` where the corners of the grid are not those of the surface.
+    Never too small, because each is the distance from a place that is on the
+    surface. For an ordinary patch no more than ``enough``, so that it needs no
+    facets; a few steps towards nearer places are made where it is more.
+    ``None`` where the corners of the grid are not those of the surface.
     """
     chart = np.array([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
     own, corners = place(chart), grid[[0, -1, -1, 0], [0, 0, -1, -1]]
@@ -258,9 +271,9 @@ def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
     def at(s, t):
         s, t = s[:, None, None], t[None, :, None]
         uv = (1.0 - t) * ((1.0 - s) * p00 + s * p10) + t * ((1.0 - s) * p01 + s * p11)
-        return place(uv.reshape(-1, 2)).reshape(grid.shape)
+        return uv, place(uv.reshape(-1, 2)).reshape(grid.shape)
 
-    found = at(*even)
+    _, found = at(*even)
     distance = np.linalg.norm(found - grid, axis=2)
     if not np.all(np.isfinite(distance)):
         return None
@@ -272,7 +285,36 @@ def _by_guess(place, grid: np.ndarray) -> np.ndarray | None:
         length = np.linalg.norm(np.diff(found, axis=k), axis=2).sum(axis=1 - k)
         along = np.concatenate(([0.0], np.cumsum(length)))
         stations.append(np.interp(line * along[-1], along, line) if along[-1] > 0.0 else line)
-    return np.minimum(distance, np.linalg.norm(at(*stations) - grid, axis=2))
+    uv, found = at(*stations)
+    again = np.linalg.norm(found - grid, axis=2)
+    if again.max() > enough:
+        far = again > 0.5 * enough
+        again[far] = _step_nearer(place, uv[far], found[far], grid[far], again[far], enough)
+    return np.fmin(distance, again)
+
+
+def _step_nearer(place, uv: np.ndarray, found: np.ndarray, points: np.ndarray, distance: np.ndarray,
+                 enough: float) -> np.ndarray:
+    """Distance of points ``(n, 3)`` from places a few steps of least squares nearer than ``found``.
+
+    It may miss the nearest place, so it can show that a point is near, never
+    that it is far.
+    """
+    for _ in range(4):
+        aside = np.where(uv < 0.5, 1.0e-6, -1.0e-6)
+        along = [(place(uv + aside * axis) - found) / (aside @ axis)[:, None] for axis in np.eye(2)]
+        gap = points - found
+        a, b, c = (np.sum(p * q, axis=1) for p, q in ((along[0],) * 2, along, (along[1],) * 2))
+        f, g = (np.sum(line * gap, axis=1) for line in along)
+        size = a * c - b * b
+        with np.errstate(all="ignore"):
+            step = np.stack((c * f - b * g, a * g - b * f), axis=1) / size[:, None]
+        uv = np.clip(uv + np.where(np.isfinite(step), step, 0.0), 0.0, 1.0)
+        found = place(uv)
+        distance = np.fmin(distance, np.linalg.norm(found - points, axis=1))
+        if distance.max() <= enough:
+            break
+    return distance
 
 
 def _ask(method, *values):
@@ -308,9 +350,16 @@ def _place_between_sides(geometry, face, surface):
     p00, p10, p01, p11 = sides[0][1][0], sides[0][1][-1], sides[2][1][0], sides[2][1][-1]
 
     def place(st):
-        s, t = (1.0e-9 + (1.0 - 2.0e-9) * st).T         # just inside, for a chart that is strict about its ends
-        a, b, c, d = (np.stack([np.interp(at, along, uv[:, k]) for k in (0, 1)], axis=1)
-                      for at, (along, uv) in zip((s, t, s, t), sides))
+        found = at(st)
+        lost = np.any(np.isnan(found), axis=1)
+        if np.any(lost):                                # a chart that is strict about its ends: just inside them
+            found[lost] = at(1.0e-9 + (1.0 - 2.0e-9) * st[lost])
+        return found
+
+    def at(st):
+        s, t = st.T
+        a, b, c, d = (np.stack([np.interp(where, along, uv[:, k]) for k in (0, 1)], axis=1)
+                      for where, (along, uv) in zip((s, t, s, t), sides))
         s, t = s[:, None], t[:, None]
         uv = (1.0 - t) * a + t * c + (1.0 - s) * d + s * b - (
             (1.0 - s) * (1.0 - t) * p00 + s * (1.0 - t) * p10 + (1.0 - s) * t * p01 + s * t * p11)
@@ -377,8 +426,9 @@ def _distances(surface, places: np.ndarray, points: np.ndarray, accuracy: float,
         normal = np.linalg.eigh((net - middle).T @ (net - middle))[1][:, 0]
         if np.abs((net - middle) @ normal).max() <= 0.1 * accuracy:
             return np.abs((points - middle) @ normal)
-    guess = _by_guess(place, places) if places.ndim == 3 else None
-    if guess is not None and guess.max() <= _LIMIT / _ACCURACY * accuracy:
+    enough = _LIMIT / _ACCURACY * accuracy
+    guess = _by_guess(place, places, enough) if places.ndim == 3 else None
+    if guess is not None and guess.max() <= enough:
         return guess
     distance = _from_surface(place, breaks(), points, accuracy)
     if net is None:
@@ -451,7 +501,10 @@ def _turns(geometry, edge: int, forward: bool, around) -> float | None:
     go far round, and all over until what they are short of its length is too
     little to hide a turn, also in an edge that climbs far while it turns.
     """
-    length = float(geometry.edge_length(edge))
+    try:
+        length = float(geometry.edge_length(edge))
+    except GeometryError:
+        return None
     t = np.linspace(0.0, 1.0, 9)
     points = np.asarray(geometry.sample_edge(edge, t), dtype=float)
     while len(t) <= _MOST:
