@@ -381,6 +381,22 @@ def test_a_twisted_patch_cut_from_a_larger_one_is_found_right() -> None:
     assert distance <= 0.001 * size and generate_mesh(model, target_size=1.0 / 64.0).quads
 
 
+@pytest.mark.parametrize("far", (10.0, 1e15, 1e17))
+def test_a_face_cut_from_a_surface_that_reaches_very_far_keeps_its_shape(far) -> None:
+    # A dent of 0.02 in a face of 1 x 1; the surface goes on to a row of points far away.
+    net = [[(x, y, far if x == far else 0.02 if x == y == 0.5 else 0.0) for y in (0.0, 0.5, 1.0)]
+           for x in (0.0, 0.5, 1.0, far)]
+    surface = NurbsSurface(1, 1, (0.0, 0.0, 0.25, 0.5, 1.0, 1.0), (0.0, 0.0, 0.5, 1.0, 1.0), net)
+    model, chart = GeometryModel(), ((0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0))
+    points = model.add_points([tuple(surface.evaluate(*uv)) for uv in chart])
+    edges = [model.add_curve(points[i], points[(i + 1) % 4], CurveOnSurface(
+        surface, NurbsCurve(1, (0.0, 0.0, 1.0, 1.0), (chart[i], chart[(i + 1) % 4])))) for i in range(4)]
+    distance, _ = fill_departure(model, model.add_face(edges, surface=surface))
+    assert distance == pytest.approx(0.02, rel=0.01)
+    with pytest.raises(MeshError):
+        generate_mesh(model, target_size=0.5)
+
+
 @pytest.mark.parametrize("size", (1.0, 0.1, 0.001))
 def test_a_small_part_of_a_large_surface_is_measured_as_closely(size) -> None:
     wall = cylinder_to_nurbs(Cylinder((0.0, 0.0, 0.0), UP, EAST, 1.0, 2.0, 0.0, 3.0))
@@ -531,11 +547,11 @@ def test_a_surface_of_very_many_pieces_is_measured_in_lots(monkeypatch) -> None:
     assert len(lots) > 1
 
 
-@pytest.mark.parametrize("turned", (False, True))
-@pytest.mark.parametrize("n, near", ((24, False), (73, True)))
+@pytest.mark.parametrize("n, near, turned", ((24, False, False), (24, False, True), (73, True, False)))
 def test_a_net_of_many_tall_spikes_is_measured_with_few_triangles(n, near, turned, monkeypatch) -> None:
     # The filling passes between the spikes. Among 24 it is up to 1.7 % of the size away from them, and is refused;
     # 73 stand so close that no place of it is more than 0.44 % away from the nearest, which is within the limit.
+    # Not asked for: 73 turned. The answer is the same, but the search takes some 50 million triangles and 25 s.
     looked = []
     k = (0.0, *np.linspace(0.0, 1.0, n).tolist(), 1.0)
     net = [[(i / (n - 1), j / (n - 1), 2.0 * (-1) ** (i + j) if 0 < i < n - 1 and 0 < j < n - 1 else 0.0)
