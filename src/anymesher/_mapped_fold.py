@@ -82,13 +82,15 @@ def _resample(polyline: np.ndarray, stations: int) -> np.ndarray:
     ])
 
 
-def mapped_face_grid(geometry: GeometryModel, face_id: int, stations: int = _CHECK_STATIONS) -> np.ndarray | None:
+def mapped_face_grid(
+    geometry: GeometryModel, face_id: int, stations: int = _CHECK_STATIONS, *, fineness: int = 1,
+) -> np.ndarray | None:
     """The transfinite map of a four-sided face, before seeding is known.
 
     Samples the declared sides by arc length (the mapped route's station
     distribution under a uniform size field) and blends them.  A face without
     exactly four declared corners, or with holes, is not a mapped candidate
-    and has none.
+    and has none.  ``fineness`` multiplies the chords the sides are drawn with.
     """
     from .mapped import coons_grid
 
@@ -99,7 +101,7 @@ def mapped_face_grid(geometry: GeometryModel, face_id: int, stations: int = _CHE
     perimeter = sum(float(geometry.edge_length(use.edge)) for side in sides for use in side)
     if not perimeter > 0.0:
         return None
-    density = 16.0 * 4.0 / perimeter
+    density = 16.0 * 4.0 * fineness / perimeter
     polylines = [_side_polyline(geometry, side, density) for side in sides]
     side_a = _resample(polylines[0], stations)
     side_b = _resample(polylines[1], stations)

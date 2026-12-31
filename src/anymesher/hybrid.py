@@ -5760,6 +5760,10 @@ def _quad_first_execute_faces(
         face = geometry.faces.get(face_id)
         if face is None:
             raise QuadPublicUnsupported(f"unknown quad-first face {face_id}")
+        try:
+            refuse_single_rim(geometry, face_id)
+        except MeshError as exc:
+            raise QuadPublicUnsupported(str(exc)) from exc
     cylinder_face_ids = tuple(
         face_id for face_id in quad_face_ids
         if isinstance(geometry.faces[face_id].surface, Cylinder)

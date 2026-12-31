@@ -14,10 +14,10 @@ import pytest
 from anygeometry import GeometryModel, OrientedEdge
 from anygeometry.exact_curves import EllipticArc
 from anygeometry.extrusions import EllipseDirectrix
-from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface
-from anygeometry.surfaces import Cone, Cylinder, ExtrudedSurface, Plane, RuledSurface
+from anygeometry.nurbs import CurveOnSurface, NurbsCurve, NurbsSurface, nurbs_circular_arc
+from anygeometry.surfaces import Cone, CoonsSurface, Cylinder, ExtrudedSurface, Plane, RuledSurface
 
-from anymesher import StructuredMeshingOptions, check_mappable
+from anymesher import QuadMeshingOptions, StructuredMeshingOptions, check_mappable, _support_departure
 from anymesher._support_departure import _distance, fill_departure, leaves_surface
 from anymesher._mapped_fold import mapped_face_grid
 from anymesher.errors import MeshError
@@ -103,6 +103,7 @@ ROUTES = {
     "automatic": {}, "mapped": {"strategy": "mapped"}, "native": {"strategy": "native"},
     "quadratic": {"order": "quadratic"}, "triangles": {"recombine": False},
     "structured": {"structured_options": StructuredMeshingOptions()},
+    "quad first": {"quad_options": QuadMeshingOptions()}, "smart mapped": {"strategy": "smart_mapped"},
 }
 
 
@@ -125,10 +126,25 @@ def test_the_number_and_direction_of_the_rim_edges_do_not_matter(count, turn) ->
 
 @pytest.mark.parametrize("surface", (CONE, WALL, OVAL), ids=("cone", "wall", "oval"))
 def test_the_mapped_function_refuses_a_single_rim(surface) -> None:
-    model, face = _one_rim(surface)
-    with pytest.raises(MeshError, match="single rim"):
-        generate_mesh(model, target_size=0.4)
+    # Also with one element across, where the grid has no inside to compare.
+    for size in (0.4, 0.8, 10.0):
+        model, face = _one_rim(surface)
+        with pytest.raises(MeshError, match="single rim"):
+            generate_mesh(model, target_size=size)
     assert not check_mappable(model, face).ok
+
+
+@pytest.mark.parametrize("surface", (CONE, WALL), ids=("cone", "wall"))
+def test_a_chart_of_its_own_does_not_hide_the_stored_surface(surface) -> None:
+    model, face = _one_rim(surface)
+    model.set_face_parameterization(face, CoonsSurface())
+    for mesh in (generate_mesh, generate_hybrid_mesh_result):
+        with pytest.raises(MeshError, match="single rim"):
+            mesh(model, target_size=0.8)
+    # The filling of an ordinary panel lies on its surface, whatever chart is laid over it.
+    model, face = _pipe_panel()
+    model.set_face_parameterization(face, CoonsSurface())
+    assert generate_mesh(model, target_size=1.0).quads
 
 
 def test_the_mapped_function_refuses_a_dome_with_flat_edges() -> None:
@@ -186,16 +202,85 @@ def test_the_stored_ends_of_a_round_surface_do_not_count() -> None:
     assert fill_departure(model, face, grid)[0] < 1e-12
 
 
+def test_a_filling_that_is_not_a_number_is_not_admitted(monkeypatch) -> None:
+    model, face = _pipe_panel()
+    grid = mapped_face_grid(model, face)
+    grid[3, 3] = np.nan
+    monkeypatch.setattr(_support_departure, "mapped_face_grid", lambda *args, **options: grid)
+    assert leaves_surface(model, face)
+
+
+def test_an_unevenly_parameterized_edge_is_not_taken_for_a_rim() -> None:
+    # The last eighth of the lower edge goes 240 degrees round the pipe.
+    model, sweep = GeometryModel(), math.radians(315.0)
+    even = nurbs_circular_arc((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0), 1.0, 0.0, sweep)
+    inner = sorted(set(even.knots[3:-3]))
+    knots = even.knots[:3] + tuple(k for k, _ in zip((0.92, 0.94, 0.96), inner) for _ in range(2)) + even.knots[-3:]
+    assert len(knots) == len(even.knots)
+    lower = NurbsCurve(even.degree, knots, even.controls, even.weights)
+    upper = EllipticArc((0.0, 0.0, 4.0), EAST, (0.0, 1.0, 0.0), 0.0, sweep)
+    face = _between(model, lower, upper, Cylinder((0.0, 0.0, 0.0), UP, EAST, 1.0, 4.0))
+    mesh = generate_hybrid_mesh_result(model, target_size=0.4, strategy="mapped", structural_preparation=False).mesh
+    points = np.array(list(mesh.nodes.values()))
+    assert face in mesh.grid_of_face and np.abs(np.hypot(points[:, 0], points[:, 1]) - 1.0).max() < 0.01
+
+
+def _patch_far_from_even():
+    """A flat skew patch whose weights crowd nearly all of the chart at one side."""
+    model = GeometryModel()
+    net = (((0.0, 0.0, 0.0), (0.55, 1.0, 0.0)), ((0.45, 0.0, 0.0), (1.0, 1.0, 0.0)))
+    surface = NurbsSurface(1, 1, (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.0), net, ((1.0, 1.0), (1000.0, 1000.0)))
+    points = model.add_points([net[0][0], net[1][0], net[1][1], net[0][1]])
+    edges = [model.add_line(points[i], points[(i + 1) % 4]) for i in range(4)]
+    return model, edges, surface
+
+
+def test_a_flat_patch_with_very_uneven_weights_is_found_flat() -> None:
+    model, edges, surface = _patch_far_from_even()
+    face = model.add_face(edges, surface=Plane((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)))
+    model.set_face_parameterization(face, surface)
+    assert generate_mesh(model, target_size=0.5).quads
+    s, t = np.meshgrid(np.linspace(0.0, 1.0, 11), np.linspace(0.0, 1.0, 11))
+    points = np.stack((0.45 * s + 0.55 * t, t, 0.0 * s), axis=-1).reshape(-1, 3)
+    assert _distance(surface, points).max() < 1e-6
+
+
+def _sampled(surface, points, count=1201):
+    """Distance to the nearest of very many points of a surface."""
+    t = np.linspace(0.0, 1.0, count)
+    places = np.array([surface.evaluate(u, v) for u in t[::8] for v in t[::8]])
+    return np.array([np.linalg.norm(places - point, axis=1).min() for point in points])
+
+
+def test_the_distance_agrees_with_many_points_of_the_surface() -> None:
+    t = np.linspace(0.0, 1.0, 41)
+    arch = np.stack((3.0 * t, 0.0 * t, np.sin(math.pi * t)), axis=1)
+    low = np.stack((3.0 * t, 0.0 * t + 2.0, 0.3 * np.sin(math.pi * t)), axis=1)
+    side = np.stack((0.0 * t, 2.0 * t, 0.2 * np.sin(math.pi * t)), axis=1)
+    dome = _shell(1.6)[0]
+    surfaces = (RuledSurface(arch, low), CoonsSurface(arch, side + (3.0, 0.0, 0.0), low, side),
+                next(iter(dome.faces.values())).surface)
+    points = np.random.default_rng(7).uniform((0.2, 0.2, -0.5), (2.8, 1.8, 1.5), (40, 3))
+    for surface in surfaces:
+        near, sampled = _distance(surface, points), _sampled(surface, points)
+        assert np.all(near <= sampled + 1e-3)      # the search may stop at a kink of a sampled surface
+        assert near == pytest.approx(sampled, abs=0.03)
+
+
 def test_the_distance_from_a_leaning_extrusion_is_measured_square_to_its_lines() -> None:
     # Swept at 45 degrees along x: a point 0.1 outside the end of the profile is 0.1 / sqrt(2) from the surface.
     surface = ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)), (1.0, 0.0, 1.0))
     points = np.array([(1.1, 0.0, 0.0), (0.0, 1.1, 0.0), (3.1, 0.0, 2.0)])
-    expected = (0.1 / math.sqrt(2.0), 0.1, 0.1 / math.sqrt(2.0))
-    assert _distance(None, 1, surface, points) == pytest.approx(expected, abs=1e-12)
+    assert _distance(surface, points)[0] == pytest.approx(0.1 / math.sqrt(2.0), abs=1e-9)
+    assert np.all(_distance(surface, points)[1:] <= (0.1 + 1e-9, 0.1 / math.sqrt(2.0) + 1e-9))
+    # Almost flat along x, the lines pass close to every point inside the profile.
+    surface = ExtrudedSurface(EllipseDirectrix((0.0, 0.0, 0.0), EAST, (0.0, 1.0, 0.0)), (1000.0, 0.0, 1.0))
+    assert _distance(surface, np.array([(0.9, 0.0, 0.0)]))[0] < 2e-4
 
 
-def test_a_grid_that_is_not_a_number_is_not_admitted() -> None:
-    model, face = _pipe_panel()
-    grid = mapped_face_grid(model, face)
-    grid[3, 3] = np.nan
-    assert leaves_surface(model, face, grid)
+def test_the_distance_past_the_tip_of_a_cone_is_that_to_the_tip() -> None:
+    opening = Cone((0.0, 0.0, 0.0), UP, EAST, 0.0, 2.0, 2.0)
+    points = np.array([(0.0, 0.0, -1.0), (0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (2.0, 0.0, 1.0)])
+    assert _distance(opening, points) == pytest.approx((1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
+    assert _distance(CONE, points * (1.0, 1.0, -1.0) + (0.0, 0.0, 2.0)) == pytest.approx(
+        (1.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)), abs=1e-12)
