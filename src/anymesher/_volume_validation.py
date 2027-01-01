@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import defaultdict
+from fractions import Fraction
 from collections.abc import Mapping
 from types import MappingProxyType
 from itertools import combinations
@@ -53,6 +54,9 @@ class _Source:
 def validate_source(snapshot, delta):
     """Capture and independently check the owner snapshot without mutation."""
     delta = _positive(delta, 'boundary_tolerance')
+    if all(hasattr(snapshot, name) for name in ('plates', 'surfaces', 'receives')) or hasattr(snapshot, 'face_owners'):
+        raise UnsupportedVolumeGeometry('a solid-region snapshot is needed; a joined body of plates and its mesh are for '
+                                        'mesh_plate_joint and validate_plate_joint_mesh')
     try:
         if isinstance(snapshot.schema_version, bool) or snapshot.schema_version != 1 or snapshot.units != 'm':
             raise UnsupportedVolumeGeometry('only solid snapshot v1 in metres is supported')
@@ -343,7 +347,6 @@ def _check_pair_fallback(p, q, common, planes_p, planes_q):
 
 
 def _exact_contact(p, q, common):
-    from fractions import Fraction
     def rows(a):
         return [tuple(Fraction(float(v)) for v in row) for row in a]
     def sub(a, b): return tuple(x - y for x, y in zip(a, b))
@@ -523,8 +526,8 @@ def _certify_layers(y, t, cancel=None):
          columns they are (a0 b0 c0 c1), (a0 b0 b1 c1) and (a0 a1 b1 c1), where 0 is the lower and 1 the upper end. These three fill the
          prism over the triangle a b c once;
       3. prisms of one layer that share two columns divide the side between them over the same diagonal;
-      4. two different triangles of one layer, or of two neighbouring layers, have nothing in common but shared corners and a shared side,
-         with room for roundoff: a corner that comes close to the side of another triangle is not accepted.
+      4. two different triangles of one layer, or of two neighbouring layers, have nothing in common but shared corners or one shared side.
+    All of this is decided exactly, without a tolerance.
     Prisms of one layer then meet in whole sides, edges or columns, and prisms of neighbouring layers in whole triangles, edges or
     corners. Anything else returns False and the generic search runs.
     """
@@ -592,17 +595,16 @@ def _certify_layers(y, t, cancel=None):
 
 
 def _flat_misfits(points, triangles, cancel):
-    """Pairs of triangles not shown to have only shared corners, or one shared side, in common.
+    """Pairs of triangles that have more in common than shared corners or one shared side. Decided exactly.
 
-    Shown means: along a side of one of them, no corner of the other is inside, and its corners on the line of that side are
-    shared ones, or lie beyond the end of the side; a corner nearer than the band ``near`` counts as on the line and not as beyond the end."""
-    p, nodes = points[triangles], triangles.copy()
-    turn = (p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1]) - (p[:, 1, 1] - p[:, 0, 1]) * (p[:, 2, 0] - p[:, 0, 0])
+    Two triangles fit if one has a side with the other one not inside of it (they then meet on the line of that side at most), and what the side
+    and the other triangle have in common on that line is nothing, one corner of both, or a whole side of both."""
+    nodes = triangles.copy()
+    turn = _turns(*points[nodes].transpose(1, 0, 2))
     nodes[turn < 0] = nodes[turn < 0][:, [0, 2, 1]]
     p = points[nodes]
-    near = 64 * np.finfo(float).eps * max(1.0, float(np.abs(points).max()), float(np.ptp(points, axis=0).max()))
-    low, high = p.min(axis=1) - near, p.max(axis=1) + near
-    found = []
+    low, high = p.min(axis=1), p.max(axis=1)
+    found = [(i, i) for i in np.flatnonzero(turn == 0).tolist()]
     for start in range(0, len(p), 256):
         _check_cancel(cancel)
         a = slice(start, start + 256)
@@ -611,22 +613,39 @@ def _flat_misfits(points, triangles, cancel):
         i, j = i[i < j], j[i < j]
         fits = np.zeros(len(i), dtype=bool)
         for one, two in ((i, j), (j, i)):
-            shared = (nodes[two][:, :, None] == nodes[one][:, None, :]).any(axis=2)
             for k in range(3):
-                origin, side = p[one, k], p[one, (k + 1) % 3] - p[one, k]
-                length = np.linalg.norm(side, axis=1)[:, None]
-                away = p[two] - origin[:, None]
-                off = (side[:, None, 0] * away[:, :, 1] - side[:, None, 1] * away[:, :, 0]) / length     # inside is positive
-                along = np.einsum('ij,ikj->ik', side, away) / length
-                on, before, after = np.abs(off) <= near, along < -near, along > length + near
-                strange = on & ~shared                    # corners on the line that are not common
-                # With a shared corner at one end of the side, a strange one must lie beyond that very end.
-                at_start = (on & shared & (nodes[two] == nodes[one, k][:, None])).any(axis=1)
-                at_end = (on & shared & (nodes[two] == nodes[one, (k + 1) % 3][:, None])).any(axis=1)
-                clear = ((~strange | before).all(axis=1) & ~at_end) | ((~strange | after).all(axis=1) & ~at_start) | ~strange.any(axis=1)
-                fits |= np.all(off <= near, axis=1) & clear
+                m = (k + 1) % 3
+                a, b = p[one, k], p[one, m]
+                ends = (nodes[two] == nodes[one, k][:, None]) | (nodes[two] == nodes[one, m][:, None])
+                side = np.zeros(ends.shape, dtype=np.int64)          # of the corners: 1 inside, 0 on the line, -1 outside
+                for n in range(3):
+                    rows = np.flatnonzero(~ends[:, n])
+                    side[rows, n] = _turns(a[rows], b[rows], p[two[rows], n])
+                # Places on the line, along a coordinate that changes on it.
+                axis = (a[:, 0] == b[:, 0]).astype(np.int64)
+                rows = np.arange(len(one))
+                ends = np.sort(np.stack([a[rows, axis], b[rows, axis]]), axis=0)
+                place = np.take_along_axis(p[two], axis[:, None, None], axis=2)[:, :, 0]
+                first = np.where(side == 0, place, np.inf).min(axis=1)
+                last = np.where(side == 0, place, -np.inf).max(axis=1)
+                fits |= np.all(side <= 0, axis=1) & ((last <= ends[0]) | (first >= ends[1]) | ((first == ends[0]) & (last == ends[1])))
         found += list(zip(i[~fits].tolist(), j[~fits].tolist()))
     return found
+
+
+def _turns(a, b, c):
+    """The sign of the turn a, b, c for rows of points in a plane, exact for the numbers as given."""
+    with np.errstate(over='ignore', invalid='ignore', under='ignore'):
+        left, right = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]), (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+        turn = left - right
+        sure = np.abs(turn) > 4 * np.finfo(float).eps * (np.abs(left) + np.abs(right)) + 1e-290
+    flat = ((b[:, 0] == a[:, 0]) | (c[:, 1] == a[:, 1])) & ((b[:, 1] == a[:, 1]) | (c[:, 0] == a[:, 0]))
+    out = np.where(sure & np.isfinite(turn), np.sign(turn), 0).astype(np.int64)
+    for i in np.flatnonzero(~(sure & np.isfinite(turn)) & ~flat):
+        (ax, ay), (bx, by), (cx, cy) = (map(Fraction, v[i].tolist()) for v in (a, b, c))
+        exact = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        out[i] = (exact > 0) - (exact < 0)
+    return out
 
 
 def _generic_overlap_check(y, t, p, cancel):
@@ -699,7 +718,7 @@ def validate_cells(x, t, *, cancel=None, layers=False):
     # All incidence, manifold, orientation and Jacobian checks above have
     # passed. The certificate only replaces the pairwise overlap search; any
     # doubt returns False and the protected generic search below runs unchanged.
-    if not _certify_cartesian_kuhn(y, t, cancel) and not (layers and _certify_layers(y, t, cancel)):
+    if not _certify_cartesian_kuhn(y, t, cancel) and not (layers and _certify_layers(np.asarray(x, dtype=float), t, cancel)):
         _generic_overlap_check(y, t, p, cancel)
     exterior.sort(key=lambda face: tuple(sorted(face)))
     return np.asarray(exterior, dtype=np.int64).reshape(-1, 3)

@@ -1,11 +1,14 @@
 """Repeatable solid mesh for joints of flat plates (anymesher.plate_joint), slice 1: the square T."""
 from collections import Counter
+from dataclasses import replace
+import hashlib
 import itertools
 import json
 import os
 import subprocess
 import sys
 from types import SimpleNamespace
+import uuid
 
 import numpy as np
 import pytest
@@ -13,9 +16,12 @@ import pytest
 joined = pytest.importorskip("anygeometry.joined_plates", reason="needs an ANYgeometry with join_plates")
 from anygeometry.joined_plates import JoinBox, ThickPlate, join_plates
 
-from anymesher import InvalidVolumeMesh, JointSurface, PlateJointRefused, VolumeMesh, VolumeMeshingCancelled, mesh_plate_joint, \
-    validate_plate_joint_mesh
+from anygeometry.identity import EntityHandle
+
+from anymesher import InvalidVolumeMesh, JointSurface, PlateJointRefused, UnsupportedVolumeGeometry, VolumeMesh, VolumeMeshingCancelled, \
+    generate_structured_box_mesh, mesh_plate_joint, validate_plate_joint_mesh, validate_volume_mesh
 from anymesher import _volume_validation as checks
+from anymesher import plate_joint as joint_code
 
 H = 0.1
 CUBE = JoinBox((0, 0, 0), (H, H, H))
@@ -228,6 +234,37 @@ def test_a_moved_and_turned_joint_has_the_same_mesh(number, shift):
         assert (new.plate, new.kind, new.side) == (owner.plate, kind, side)
 
 
+@pytest.mark.parametrize("number", range(24))
+def test_a_symmetric_joint_has_the_same_mesh_up_to_its_symmetry(number):
+    # Review round 2. A T with its station in the middle is the same after half a turn about the web: box sides can be matched in two ways.
+    turn, half = ROTATIONS[number], np.diag([-1, -1, 1])
+    wanted = mesh_plate_joint(join_plates(t_joint(), SLIM), toe_divisions=1, stations=(0.0,))
+    box = JoinBox((0, 0, 0), tuple(np.abs(turn @ np.array(SLIM.half_sizes))))
+    mesh = mesh_plate_joint(join_plates([ThickPlate(p.key, p.group, p.outline @ turn.T, p.thickness) for p in t_joint()], box), toe_divisions=1, stations=(0.0,))
+    np.testing.assert_array_equal(mesh.cells, wanted.cells)
+    np.testing.assert_array_equal(mesh.boundary_facets, wanted.boundary_facets)
+    off = [np.abs(mesh.coordinates - wanted.coordinates @ symmetry.T @ turn.T).max() for symmetry in (np.eye(3), half)]
+    assert min(off) <= 1e-12 * 0.2
+    assert [(o.plate, o.kind in ("top", "bottom")) for o in mesh.face_owners.values()] == [
+        (o.plate, o.kind in ("top", "bottom")) for o in wanted.face_owners.values()]
+
+
+def test_many_stations_close_together_are_found_a_place():
+    # Review round 2: only a few layers fit round these four.
+    body = join_plates(t_joint(0.010, 0.014), JoinBox((0, 0, 0), (0.04,) * 3))
+    mesh = mesh_plate_joint(body, toe_divisions=1, stations=(-0.0165, -0.0142, -0.01005, -0.0002))
+    points = mesh.provenance["reading_points"]
+    assert len(points) == 32 and all(r["inside"] and r["clearance"] >= 0.1 for r in points)
+
+
+def test_a_mesh_a_little_too_large_is_refused_far_from_the_origin():
+    body = join_plates([ThickPlate(p.key, p.group, p.outline + [10, 0, 0], p.thickness) for p in t_joint()], JoinBox((10, 0, 0), (0.05,) * 3))
+    mesh = mesh_plate_joint(body, toe_divisions=1)
+    wider = mesh.coordinates + np.sign(mesh.coordinates[:, :1] - 10) * [1e-13, 0, 0]
+    with pytest.raises(InvalidVolumeMesh):
+        joint_code._cover(body, wider, mesh.boundary_facets)
+
+
 def test_stations_fall_in_the_same_layers_wherever_the_joint_is():
     # Review round 1: rounding of moved coordinates chose another list of layers.
     random = np.random.default_rng(5)
@@ -370,7 +407,97 @@ def test_owners_are_of_one_kind_and_one_body():
             VolumeMesh(**{**fields, "face_owners": {**mesh.face_owners, first: bad}})
 
 
+def box_mesh():
+    """A box as the mesher for solid regions makes it, and its region."""
+    x = np.array([(a, b, c) for c in (0, 0.13) for a, b in ((0, 0), (0.3, 0), (0.3, 0.2), (0, 0.2))], dtype=float)
+    model = "71b52353-5ac5-4743-95b4-fc32c2347baf"
+    faces = tuple(EntityHandle(model, "face", i + 1) for i in range(6))
+    region = SimpleNamespace(
+        schema_version=1, model_id=model, revision=7, region_id="solid-1", units="m", geometry_class="convex_normal_prism", coordinates=x,
+        face_loops=((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)), face_refs=faces,
+        face_groups={"start": faces[:1], "end": faces[1:2]}, volume=0.3 * 0.2 * 0.13, bounds=np.array([x.min(axis=0), x.max(axis=0)]),
+        source_signature="a" * 64, provenance={})
+    return generate_structured_box_mesh(region, target_edge_length=0.05, layers=2, boundary_tolerance=1e-9), region
+
+
+def test_a_mesh_of_a_solid_region_is_the_same_as_before():
+    mesh, _region = box_mesh()
+    digest = hashlib.sha256()
+    for name in ("coordinates", "cells", "node_ids", "cell_ids", "boundary_facets", "boundary_ids"):
+        array = getattr(mesh, name)
+        digest.update(f"{name} {array.dtype.str} {array.shape}".encode() + array.tobytes())
+    digest.update(repr([(int(k), v.model_id, v.kind, v.id) for k, v in sorted(mesh.face_owners.items())]).encode())
+    digest.update(repr([(k, v.tolist()) for k, v in sorted(mesh.boundary_groups.items())]).encode())
+    # From ANYmesher 993cd4a5, before joint surfaces were owners.
+    assert digest.hexdigest() == "d4550ea237eb77f13d772627f1a1f6060c5052fd513f3cb777a2d6a9dbc22a03"
+
+
+def test_joint_surfaces_and_face_handles_are_not_mixed():
+    joint, (box, _region) = mesh_plate_joint(join_plates(t_joint(), SLIM), toe_divisions=1), box_mesh()
+    handle, surface = next(iter(box.face_owners.values())), next(iter(joint.face_owners.values()))
+    for mesh, other in ((joint, handle), (box, surface)):
+        fields, first = vars(changed(mesh)), next(iter(mesh.face_owners))
+        with pytest.raises(InvalidVolumeMesh, match="^boundary owners must be source face EntityHandles$"):
+            VolumeMesh(**{**fields, "face_owners": {**mesh.face_owners, first: other}})
+
+
+def test_all_other_owners_are_refused_as_before():
+    box, _region = box_mesh()
+    fields, owners = vars(changed(box)), dict(box.face_owners)
+    first = next(iter(owners))
+    good = owners[first]
+    kind = "^boundary owners must be source face EntityHandles$"
+    for bad in (None, "top", 1, ("model", 1), EntityHandle(good.model_id, "edge", good.id), SimpleNamespace(**dict(model_id=good.model_id, kind="face", id=good.id))):
+        for given in ({**owners, first: bad}, dict.fromkeys(owners, bad)):
+            with pytest.raises(InvalidVolumeMesh, match=kind):
+                VolumeMesh(**{**fields, "face_owners": given})
+    with pytest.raises(InvalidVolumeMesh, match="^face owners must belong to one source model$"):
+        VolumeMesh(**{**fields, "face_owners": {**owners, first: EntityHandle(str(uuid.uuid4()), "face", good.id)}})
+    for given in (None, {}, {k: v for k, v in owners.items() if k != first}):
+        with pytest.raises(InvalidVolumeMesh, match="^exactly one source face owner is required per boundary external ID$"):
+            VolumeMesh(**{**fields, "face_owners": given})
+
+
+def test_each_check_refuses_the_mesh_of_the_other_kind():
+    body = join_plates(t_joint(), SLIM)
+    joint, (box, region) = mesh_plate_joint(body, toe_divisions=1), box_mesh()
+    validate_volume_mesh(box, region, boundary_tolerance=1e-9)
+    with pytest.raises(InvalidVolumeMesh, match="validate_plate_joint_mesh"):
+        validate_volume_mesh(joint, region, boundary_tolerance=1e-9)
+    for source in (body, joint, box):
+        with pytest.raises(UnsupportedVolumeGeometry, match="validate_plate_joint_mesh"):
+            checks.validate_source(source, 1e-9)
+    with pytest.raises(InvalidVolumeMesh, match="another body"):
+        validate_plate_joint_mesh(box, body)
+
+
+def test_the_numbers_of_all_surfaces_are_checked():
+    body = join_plates(t_joint(), SLIM)
+    mesh = mesh_plate_joint(body, toe_divisions=1)
+    fields = vars(changed(mesh))
+    numbers = sorted({owner.number for owner in mesh.face_owners.values()})
+    assert numbers == list(range(len(body.surfaces)))
+    for one, two in zip(numbers, [*numbers[1:], numbers[0]]):
+        swap = {one: two, two: one}
+        owners = {key: replace(owner, number=swap.get(owner.number, owner.number)) for key, owner in mesh.face_owners.items()}
+        with pytest.raises(InvalidVolumeMesh, match="are not the surfaces under them"):
+            validate_plate_joint_mesh(VolumeMesh(**{**fields, "face_owners": owners}), body)
+
+
 # -- the proof that cells in layers do not overlap
+def test_a_joint_mesh_with_overlapping_cells_is_refused():
+    # One body whose second arm comes back over the first.
+    points = [(0, 0), (3, 0), (3, 1), (0, 1), (4, 0), (4, 3), (3, 3), (1, 0.5), (1, 2.5)]
+    x, cells = layers(points, [(0, 1, 2), (0, 2, 3), (1, 4, 2), (4, 5, 2), (2, 5, 6), (2, 6, 7), (6, 8, 7)])
+    assert not checks._certify_layers(x, cells)
+    owners = {i: JointSurface("s", 0, "web", "top", None) for i in range(4 * len(cells))}
+    for given in ({}, {"layers": True}):
+        with pytest.raises(InvalidVolumeMesh, match="overlap|nonconforming|intersection"):
+            checks.validate_cells(x, cells, **given)
+    with pytest.raises(InvalidVolumeMesh, match="overlap|nonconforming|intersection"):
+        VolumeMesh(x, cells, face_owners=owners)
+
+
 def small():
     body = join_plates(t_joint(), SLIM)
     mesh = mesh_plate_joint(body, toe_divisions=1)
@@ -426,6 +553,21 @@ def test_arms_that_touch_or_overlap_without_common_corners_are_refused(gap):
     assert not checks._certify_layers(x, cells)
     with pytest.raises(InvalidVolumeMesh):
         checks.validate_cells(x, cells, layers=True)
+
+
+@pytest.mark.parametrize("lift, fits", [(4, False), (5, False), (6, True)])
+def test_contact_within_rounding_is_decided_exactly(lift, fits):
+    # Review round 2: a corner on the line of a side (5) or past it by 1e-13 (4) passed.
+    e = 1.5 * 2.0**-44
+    points = [(0, 0), (2, 0), (2, -2), (4, -0.5), (5, -2), (5, lift * e), (-1, -e), (-1, 1), (5, 1), (6, -2), (6, 1)]
+    triangles = [(0, 1, 2), (1, 3, 2), (2, 3, 4), (3, 5, 4), (6, 5, 8), (6, 8, 7), (4, 9, 5), (9, 10, 5), (5, 10, 8)]
+    x, cells = layers(points, triangles)
+    x = np.array([(z, *p) for z in (0, 2) for p in points]) / 32
+    assert checks._certify_layers(x, cells) is fits
+    if not fits:
+        owners = dict.fromkeys(range(1, 41), JointSurface("demo", 0, "p", "top", None))
+        with pytest.raises(InvalidVolumeMesh):
+            VolumeMesh(x, cells, face_owners=owners)
 
 
 def test_layers_and_prisms_that_do_not_fit_are_refused():

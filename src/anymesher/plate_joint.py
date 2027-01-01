@@ -140,7 +140,8 @@ def _prisms(body, points):
 
 def _frame(body, axis, stations):
     """The turn that puts the joint in its own position: rows are the joint's axes, whole numbers, right-handed, ``axis`` first.
-    It is chosen by the body (and the stations, if the body is the same seen from both ends) alone, so a joint that is moved or turned in quarter turns is meshed the same."""
+    It is chosen by the body (and the stations, if the body is the same seen from both ends) alone, so a joint that is moved or turned in quarter
+    turns is meshed the same. If the joint with its stations is symmetric, two positions are equally good, and the mesh is the same up to that symmetry."""
     center, half = np.array(body.box.center), np.array(body.box.half_sizes)
     sides = {side: i for i, side in enumerate(("xm", "xp", "ym", "yp", "zm", "zp"))}
     best = None
@@ -342,6 +343,11 @@ def _round_stations(a, b, stations, least, most, clearance):
 
     if gap(b - a) is None:
         return None
+    return _few_layers(a, b, stations, least, most, clearance, gap) or _fine_layers(a, b, stations, least, most, clearance, gap)
+
+
+def _few_layers(a, b, stations, least, most, clearance, gap):
+    """A quick search with few sizes, which finds nearly always something."""
     count = max(1, math.ceil(math.log(most / least) / math.log(1.1) - 1e-9)) if most > least else 1
     sizes = [most * (least / most) ** (k / count) for k in range(count + 1)]
     good = [(size, share, near) for size in sizes for share, near in zip(STATION_PLACES, clearance(size, STATION_PLACES)) if near >= LEAST_CLEARANCE]
@@ -370,8 +376,54 @@ def _round_stations(a, b, stations, least, most, clearance):
                 known = ways.setdefault(last, {})
                 key = round(high / GRID)
                 known[key] = min(known.get(key, way), way)
-    found = [(layers + gap(b - chain[-1]), clear, chain if chain[-1] == b else chain + (b,)) for layers, clear, chain in ways.get(len(stations), {}).values()]
+    return _best(ways.get(len(stations), {}), b, gap)
+
+
+def _best(ways, b, gap):
+    found = [(layers + gap(b - chain[-1]), clear, chain if chain[-1] == b else chain + (b,)) for layers, clear, chain in ways.values()]
     return min(found)[2] if found else None
+
+
+def _fine_layers(a, b, stations, least, most, clearance, gap):
+    """The same with many more sizes and places, for stations so close that only a few layers fit round them."""
+    if not stations:
+        return None
+    count = math.ceil(math.log(most / least) / math.log(1.02)) if most > least else 1
+    sizes = [most * (least / most) ** (k / count) for k in range(count + 1)]
+    shares = np.arange(20, 181) / 200
+    good = [shares[clearance(size, shares) >= LEAST_CLEARANCE] for size in sizes]
+
+    def fills(length):
+        """What :func:`gap` says, for an array: the number of layers, or -1."""
+        layers = np.ceil(length / most - 1e-9)
+        return np.where(np.abs(length) <= SAME, 0, np.where((length > 0) & (length >= least * (1 - 1e-9) * np.maximum(layers, 1)), layers, -1)).astype(int)
+
+    ways = {0: {0: (0, -1.0, (a,))}}
+    for first, station in enumerate(stations):
+        for layers, clear, chain in sorted(ways.pop(first, {}).values()):
+            at = chain[-1]
+            for size, free in zip(sizes, good):
+                low = np.concatenate([station - free * size, [at, b - size]])
+                before, after = fills(low - at), fills(b - low - size)
+                keep = (before >= 0) & (after >= 0) & (low < station) & (station < low + size)
+                low, before, after = low[keep], before[keep], after[keep]
+                if not len(low):
+                    continue
+                near, last = np.ones(len(low)), np.full(len(low), first)
+                for s in stations[first:]:
+                    inside = s < low + size + SAME
+                    if not inside.any():
+                        break
+                    near[inside] = np.minimum(near[inside], clearance(size, (s - low[inside]) / size))
+                    last += inside
+                for k in np.flatnonzero(near >= LEAST_CLEARANCE).tolist():
+                    start, high = at if before[k] == 0 else float(low[k]), b if after[k] == 0 else float(low[k]) + size
+                    way = layers + int(before[k]) + 1, max(clear, -round(float(near[k]), 6)), chain + ((start, high) if before[k] else (high,))
+                    known = ways.setdefault(int(last[k]), {})
+                    # The best way to each of 60 parts of the length is followed: where a way ends decides what fits after it.
+                    key = int(60 * (high - a) / (b - a))
+                    known[key] = min(known.get(key, way), way)
+    return _best(ways.get(len(stations), {}), b, gap)
 
 
 def _clearance(toes, lines, picture, divisions, filled):
@@ -694,7 +746,7 @@ def _cover(body, x, exterior):
     fill the body once: no gaps, no overlap, and nothing outside it.
     """
     size = float(np.linalg.norm(np.ptp(x, axis=0)))
-    near = 64 * np.finfo(float).eps * max(size, float(np.abs(x).max()))   # rounding of the coordinates
+    near = 4 * np.finfo(float).eps * max(size, float(np.abs(x).max()))    # rounding of the coordinates
     p = x[exterior]
     turned = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
     area = np.linalg.norm(turned, axis=1)

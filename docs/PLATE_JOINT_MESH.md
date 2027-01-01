@@ -24,6 +24,8 @@ mesh = mesh_plate_joint(body, stations=(0.0, 0.03))      # metres, as global coo
    order, and the diagonal on a side goes from the lower node of the earlier column to the upper node of the later one, so neighbours agree.
 
 The mesh is made in the joint's own axes, so moving the joint, or turning it in quarter turns, gives the same elements.
+If the joint with its stations is symmetric (a T with one station in the middle), its mesh is not, and a turn can give the mesh that is the same after
+that symmetry. Station places are rounded to 1e-9 m: a station on such a limit can move layers by 1e-9 m when the joint is moved.
 
 ## Choices
 
@@ -42,7 +44,7 @@ is listed as `inside=False`.
 
 A `VolumeMesh`, as from the other volume meshers. Cell groups: `plate:<name>`. Boundary groups: `plate:<name>`, `top:<name>`, `bottom:<name>`,
 `edge:<name>`, and `cut:<name>:<side>` with the box side `xm`, `xp`, `ym`, `yp`, `zm` or `zp`. A joined body is not stored in a model, so `face_owners` holds
-`JointSurface` records (signature of the body, number of the surface, plate, kind, box side) in place of face handles.
+`JointSurface` records (signature of the body, number of the surface, plate, kind, box side) in place of face handles. `validate_volume_mesh` refuses such a mesh.
 
 Before the mesh is given out it is checked that all volumes are positive, that no two elements overlap, that the outer triangles cover every surface of the
 body exactly once, and that the volume is the one of the body. `validate_plate_joint_mesh(mesh, body)` repeats the check against a body, with names and fingerprints.
@@ -56,7 +58,7 @@ body exactly once, and that the volume is the one of the body. `validate_plate_j
 | `BOX_NOT_ALIGNED` | the box is not along the plates |
 | `UNSUPPORTED_JOINT_ANGLE` | plates at another angle than 90 degrees |
 | `SECTION_NOT_CONSTANT` | the section changes along the joint, as with a narrowing plate |
-| `THIN_GAP` | two lines, levels or stations are too close for elements with good angles; both are named |
+| `THIN_GAP` | two lines, levels or stations are too close for elements with good angles; both are named. For many stations close together the search can miss layers that only just fit |
 | `QUALITY_NOT_REACHED` | an angle or the distance of a reading point misses its limit, or `largest_size` is below the size at the toe |
 | `TOO_MANY_ELEMENTS` | more unknowns than allowed |
 | `NOT_ONE_BODY` | the plates do not form one body |
