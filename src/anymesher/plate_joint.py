@@ -746,7 +746,7 @@ def _cover(body, x, exterior):
     fill the body once: no gaps, no overlap, and nothing outside it.
     """
     size = float(np.linalg.norm(np.ptp(x, axis=0)))
-    near = 4 * np.finfo(float).eps * max(size, float(np.abs(x).max()))    # rounding of the coordinates
+    near = 4 * np.finfo(float).eps * np.maximum(size, np.abs(x).max(axis=0))   # rounding of the coordinates, along each axis
     p = x[exterior]
     turned = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
     area = np.linalg.norm(turned, axis=1)
@@ -755,24 +755,25 @@ def _cover(body, x, exterior):
     for number, surface in enumerate(body.surfaces):
         out = np.array(surface.normal)
         start = body.points[surface.loops[0][0]]
-        rows = np.flatnonzero((normal @ out > 1 - 1e-9) & (np.abs((p - start) @ out).max(axis=1) <= near))
+        rows = np.flatnonzero((normal @ out > 1 - 1e-9) & (np.abs((p - start) @ out).max(axis=1) <= np.abs(out) @ near))
         rows = rows[_inside(body.points, surface.loops, out, middle[rows])]
         if np.any(of[rows] >= 0):
             raise InvalidVolumeMesh("an outer triangle lies on two surfaces of the body")
         of[rows] = number
-        _along_loops(body, surface, x, exterior[rows], near)
+        beside = float(near[np.abs(out) < 1 - 1e-9].max())            # in the plane of the surface
+        _along_loops(body, surface, x, exterior[rows], beside)
         covered = float(area[rows].sum()) / 2
         round_it = sum(np.linalg.norm(body.points[a] - body.points[b]) for loop in surface.loops for a, b in zip(loop, [*loop[1:], loop[0]]))
-        if abs(covered - sum(surface.area) / 2) > 1e-12 * surface.area[1] + near * round_it:
+        if abs(covered - sum(surface.area) / 2) > 1e-12 * surface.area[1] + beside * round_it:
             raise InvalidVolumeMesh(f"the area of a surface of plate {surface.plate} is not covered")
     if np.any(of < 0):
         raise InvalidVolumeMesh("an outer triangle lies on no surface of the body")
     volume = float(np.einsum("ij,ij->i", p[:, 0] - x[0], turned).sum()) / 6
     exact = sum(body.volume) / 2
-    if abs(volume - exact) > 1e-12 * exact + near * float(area.sum()) / 2:
+    if abs(volume - exact) > 1e-12 * exact + float(np.abs(turned).sum(axis=0) @ near) / 2:
         raise InvalidVolumeMesh("the volume of the mesh is not that of the body")
     owners = [JointSurface(body.signature, int(n), body.surfaces[n].plate, body.surfaces[n].kind, body.surfaces[n].side) for n in of]
-    return owners, dict(volume=volume, volume_bounds=list(body.volume), surfaces=len(body.surfaces), distance_allowed=near)
+    return owners, dict(volume=volume, volume_bounds=list(body.volume), surfaces=len(body.surfaces), distance_allowed=float(near.max()))
 
 
 def _inside(points, loops, normal, places):

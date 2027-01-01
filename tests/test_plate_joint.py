@@ -263,6 +263,12 @@ def test_a_mesh_a_little_too_large_is_refused_far_from_the_origin():
     wider = mesh.coordinates + np.sign(mesh.coordinates[:, :1] - 10) * [1e-13, 0, 0]
     with pytest.raises(InvalidVolumeMesh):
         joint_code._cover(body, wider, mesh.boundary_facets)
+    # Review round 3: far away along one axis only, the others are as exact as before.
+    far = [ThickPlate(p.key, p.group, p.outline + [0, 0, 1e4], p.thickness) for p in t_joint()]
+    body = join_plates(far, JoinBox((0, 0, 1e4), (0.05,) * 3))
+    mesh = mesh_plate_joint(body, toe_divisions=1)
+    with pytest.raises(InvalidVolumeMesh):
+        joint_code._cover(body, mesh.coordinates + np.sign(mesh.coordinates[:, :1]) * [1e-12, 0, 0], mesh.boundary_facets)
 
 
 def test_stations_fall_in_the_same_layers_wherever_the_joint_is():
@@ -469,6 +475,11 @@ def test_each_check_refuses_the_mesh_of_the_other_kind():
             checks.validate_source(source, 1e-9)
     with pytest.raises(InvalidVolumeMesh, match="another body"):
         validate_plate_joint_mesh(box, body)
+    # Review round 3: a region with a field of that name is still a region, and owners may be given as pairs.
+    region.face_owners = {}
+    validate_volume_mesh(box, region, boundary_tolerance=1e-9)
+    with pytest.raises(InvalidVolumeMesh, match="validate_plate_joint_mesh"):
+        validate_volume_mesh(changed(joint, face_owners=list(joint.face_owners.items())), region, boundary_tolerance=1e-9)
 
 
 def test_the_numbers_of_all_surfaces_are_checked():

@@ -54,9 +54,6 @@ class _Source:
 def validate_source(snapshot, delta):
     """Capture and independently check the owner snapshot without mutation."""
     delta = _positive(delta, 'boundary_tolerance')
-    if all(hasattr(snapshot, name) for name in ('plates', 'surfaces', 'receives')) or hasattr(snapshot, 'face_owners'):
-        raise UnsupportedVolumeGeometry('a solid-region snapshot is needed; a joined body of plates and its mesh are for '
-                                        'mesh_plate_joint and validate_plate_joint_mesh')
     try:
         if isinstance(snapshot.schema_version, bool) or snapshot.schema_version != 1 or snapshot.units != 'm':
             raise UnsupportedVolumeGeometry('only solid snapshot v1 in metres is supported')
@@ -75,6 +72,9 @@ def validate_source(snapshot, delta):
     except (AttributeError, TypeError, OverflowError, ValueError) as exc:
         if isinstance(exc, (InvalidVolumeMesh, UnsupportedVolumeGeometry)):
             raise
+        if all(hasattr(snapshot, name) for name in ('plates', 'surfaces', 'receives')) or hasattr(snapshot, 'face_owners'):
+            raise UnsupportedVolumeGeometry('a solid-region snapshot is needed; a joined body of plates and its mesh are for '
+                                            'mesh_plate_joint and validate_plate_joint_mesh') from exc
         raise InvalidVolumeMesh('malformed solid-region snapshot') from exc
     try:
         uuid.UUID(model_id)

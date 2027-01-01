@@ -205,8 +205,6 @@ def validate_volume_mesh(mesh, snapshot, *, boundary_tolerance):
     """Re-admit a complete mesh against its convex source; return a frozen report."""
     from ._volume_validation import validate_source, validate_geometry
     source = validate_source(snapshot, boundary_tolerance)
-    if _of_joint(getattr(mesh, 'face_owners', None)):
-        raise InvalidVolumeMesh('the mesh is of a joined body of plates, not of a solid region: use validate_plate_joint_mesh')
     try:
         names = ('coordinates', 'cells', 'node_ids', 'cell_ids', 'boundary_facets',
                  'boundary_ids', 'node_groups', 'cell_groups', 'boundary_groups',
@@ -217,6 +215,8 @@ def validate_volume_mesh(mesh, snapshot, *, boundary_tolerance):
     except AttributeError as exc:
         raise InvalidVolumeMesh('object does not implement the VolumeMesh protocol') from exc
     mesh = checked
+    if _of_joint(mesh.face_owners):
+        raise InvalidVolumeMesh('the mesh is of a joined body of plates, not of a solid region: use validate_plate_joint_mesh')
     expected_source = dict(source_model_id=source.model_id, source_revision=source.revision,
                            source_region_id=source.region_id, source_signature=source.signature)
     if any(mesh.provenance.get(key) != value for key, value in expected_source.items()):
