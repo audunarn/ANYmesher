@@ -513,6 +513,92 @@ def _certify_cartesian_kuhn(y, t, cancel=None):
     return len(np.unique(keys)) == len(t)
 
 
+def _certify_layers(y, t, cancel=None):
+    """Prove that cells are prisms of a flat picture in layers along one axis, three cells in each, without overlap.
+
+    True only if, for one axis, in the coordinates exactly as supplied:
+      1. every cell lies between two neighbouring levels of that axis, and its four nodes stand on three columns (equal
+         other coordinates), so one column has both its ends in the cell;
+      2. the cells on the same three columns between the same levels are exactly three, and for an order a, b, c of the
+         columns they are (a0 b0 c0 c1), (a0 b0 b1 c1) and (a0 a1 b1 c1), where 0 is the lower and 1 the upper end. These three fill the
+         prism over the triangle a b c once;
+      3. no two different triangles of one layer overlap in the picture.
+    Prisms of different layers meet only in a level, those of one layer only over what their triangles share. Anything else
+    returns False and the generic search runs.
+    """
+    for axis in range(3):
+        levels, level = np.unique(y[:, axis], return_inverse=True)
+        at = level.reshape(-1)[t]
+        low = at.min(axis=1)
+        if len(levels) < 2 or np.any(at.max(axis=1) != low + 1):
+            continue
+        points, column = np.unique(y[:, [k for k in range(3) if k != axis]], axis=0, return_inverse=True)
+        columns = column.reshape(-1)[t]
+        order = np.argsort(columns, axis=1, kind='stable')
+        columns = np.take_along_axis(columns, order, axis=1)
+        upper = np.take_along_axis(at, order, axis=1) - low[:, None]
+        same = columns[:, 1:] == columns[:, :-1]
+        if np.any(same.sum(axis=1) != 1):
+            continue
+        rows = np.arange(len(t))
+        first = same.argmax(axis=1)                  # the column with both ends is at places first and first + 1
+        if np.any(upper[rows, first] == upper[rows, first + 1]):
+            continue
+        keep = np.ones(columns.shape, dtype=bool)
+        keep[rows, first + 1] = False
+        three = columns[keep].reshape(-1, 3)
+        state = upper[keep].reshape(-1, 3)
+        state[rows, first] = 2                       # 0 lower end only, 1 upper end only, 2 both
+        prism = np.column_stack([low, three])
+        sort = np.lexsort((*prism.T[::-1],))
+        prism, state = prism[sort], state[sort]
+        if len(t) % 3 or np.any(prism[::3] != prism[1::3]) or np.any(prism[::3] != prism[2::3]):
+            continue
+        if len(prism) > 3 and np.any(np.all(prism[3::3] == prism[:-3:3], axis=1)):
+            continue
+        state = state.reshape(-1, 3, 3)
+        # Counting upper ends: a has (0 0 2), b (0 2 1), c (2 1 1) over the three cells in that order.
+        ups = (state == 1).sum(axis=2)
+        cells = np.argsort(ups, axis=1, kind='stable')
+        state = np.take_along_axis(state, cells[:, :, None], axis=1)
+        wanted = np.sort(np.array([0 * 9 + 0 * 3 + 2, 0 * 9 + 2 * 3 + 1, 2 * 9 + 1 * 3 + 1]))
+        if np.any(np.sort(state[:, 0] * 9 + state[:, 1] * 3 + state[:, 2], axis=1) != wanted):
+            continue
+        _check_cancel(cancel)
+        flat, kind = np.unique(prism[::3, 1:], axis=0, return_inverse=True)
+        kind = kind.reshape(-1)
+        layers = [set(kind[prism[::3, 0] == k].tolist()) for k in range(len(levels) - 1)]
+        pairs = _flat_overlaps(points, flat, cancel)
+        if not any(a in layer and b in layer for a, b in pairs for layer in layers):
+            return True
+    return False
+
+
+def _flat_overlaps(points, triangles, cancel):
+    """Pairs of triangles that no line along a side of one of them separates (up to the roundoff of the generic search)."""
+    p = points[triangles]
+    turn = np.cross(np.pad(p[:, 1] - p[:, 0], ((0, 0), (0, 1))), np.pad(p[:, 2] - p[:, 0], ((0, 0), (0, 1))))[:, 2]
+    p[turn < 0] = p[turn < 0][:, [0, 2, 1]]
+    low, high = p.min(axis=1), p.max(axis=1)
+    found = []
+    for start in range(0, len(p), 256):
+        _check_cancel(cancel)
+        a = slice(start, start + 256)
+        near = np.all((low[a, None] < high[None]) & (high[a, None] > low[None]), axis=2)
+        i, j = np.nonzero(near)
+        i += start
+        i, j = i[i < j], j[i < j]
+        apart = np.zeros(len(i), dtype=bool)
+        for one, two in ((i, j), (j, i)):
+            for k in range(3):
+                a0, side = p[one, k], p[one, (k + 1) % 3] - p[one, k]
+                length = np.linalg.norm(side, axis=1)
+                off = (side[:, None, 0] * (p[two, :, 1] - a0[:, None, 1]) - side[:, None, 1] * (p[two, :, 0] - a0[:, None, 0]))
+                apart |= np.all(off <= _EPS * length[:, None], axis=1)
+        found += list(zip(i[~apart].tolist(), j[~apart].tolist()))
+    return found
+
+
 def _generic_overlap_check(y, t, p, cancel):
     planes = [_tet_planes(cell) for cell in p]
     low, high = p.min(axis=1), p.max(axis=1)
@@ -581,7 +667,7 @@ def validate_cells(x, t, *, cancel=None):
     # All incidence, manifold, orientation and Jacobian checks above have
     # passed. The certificate only replaces the pairwise overlap search; any
     # doubt returns False and the protected generic search below runs unchanged.
-    if not _certify_cartesian_kuhn(y, t, cancel):
+    if not _certify_cartesian_kuhn(y, t, cancel) and not _certify_layers(y, t, cancel):
         _generic_overlap_check(y, t, p, cancel)
     exterior.sort(key=lambda face: tuple(sorted(face)))
     return np.asarray(exterior, dtype=np.int64).reshape(-1, 3)

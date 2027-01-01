@@ -1,5 +1,7 @@
 # Convex-prism volume mesh development API
 
+Joints of flat plates have their own entry: see `PLATE_JOINT_MESH.md`.
+
 `VolumeMesh` is a separate immutable tet4 sibling of the existing shell `Mesh`.
 This is Workflow 2 development work, not volume-provider qualification or release
 approval. The canonical geometry handoff is ANYgeometry's

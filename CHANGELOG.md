@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New: `mesh_plate_joint` makes a repeatable solid mesh of a joint of flat plates, from the body that
+  `anygeometry.joined_plates.join_plates` gives. It covers plates at right angles, such as a square T, and refuses other joints by name.
+  `validate_plate_joint_mesh` checks such a mesh against its body. `VolumeMesh.face_owners` also accepts `JointSurface`
+  records of one joined body; face handles work as before. See `docs/PLATE_JOINT_MESH.md`.
 - Quad-first could stop with `UnboundLocalError` when it repaired a plate element whose four corners all lie on edges or other
   fixed points. If a corner of another element had been moved before, such an element was instead left out of the element
   list of its face, and the finished mesh was refused with "final boundary changed". The element is now divided into two
