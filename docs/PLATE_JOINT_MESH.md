@@ -82,4 +82,11 @@ With the flange held at its sides, the web carries 12 MPa at 0.5 t, close beside
 There the error is 97, 11 and 12 MPa: **do not use such a low stress close to a highly stressed corner from a coarse mesh.**
 There is no weld shape in the model.
 
+**Limits for the stress error at 0.5 t, changed by the owner on 2 January 2027** (decision 354):
+
+| Elements through the plate | Limit in the plan, both plates | Flange: limit now | Flange: measured | Web: limit now | Web: measured |
+|---|---|---|---|---|---|
+| 1 | 5 % | 5 % | 4.2 % | 10 % | 9.3 % |
+| 3 | 2 % | 2 % | 1.1 % | 2.5 % | 2.3 % |
+
 Time: 72 765 unknowns in 1.1 s, and 93 555 in 1.3 s, with all checks (median of five, one thread, AMD64 Family 25 Model 97, Python 3.14.2, NumPy 2.4.6).
