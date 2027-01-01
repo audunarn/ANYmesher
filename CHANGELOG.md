@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Quad-first could stop with `UnboundLocalError` when it repaired a plate element whose four corners all lie on edges or other
+  fixed points. If a corner of another element had been moved before, such an element was instead left out of the element
+  list of its face, and the finished mesh was refused with "final boundary changed". The element is now divided into two
+  triangles or reported, like any other. Other meshes are unchanged.
 - A mapped mesh is compared with the surface of its face. It is filled from the four sides alone, and nothing checked the
   result: **a cone stored as one face, or a cylinder wall with only one of its rims, was meshed as a flat disc across that
   rim, without a message.** A face whose single rim goes round its cylinder, cone or closed extrusion is now refused by
