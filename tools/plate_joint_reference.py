@@ -47,8 +47,9 @@ def _lines(fixed, corners, level):
 
 
 def solve(plates, level):
-    """Stresses at the reading points. ``plates``: flange thickness, web thickness, whether the web goes on below (cross)."""
-    tf, tw, cross = plates
+    """Stresses at the reading points. ``plates``: flange thickness, web thickness, whether the web goes on below (cross), and
+    what is held: the two sides of the flange, or its underside."""
+    tf, tw, cross, holds = plates
     y = _lines([-HALF, -tw / 2, tw / 2, HALF], {-HALF, -tw / 2, tw / 2, HALF}, level)
     z = _lines([-HALF, -tf / 2, tf / 2, HALF] if cross else [-tf / 2, tf / 2, HALF], {-tf / 2, tf / 2}, level)
     my, mz = (y[1:] + y[:-1]) / 2, (z[1:] + z[:-1]) / 2
@@ -93,8 +94,8 @@ def solve(plates, level):
         for e in np.flatnonzero(j == row):
             at = np.flatnonzero(b == (DEGREE if side == 1 else 0))
             force[2 * numbers[e, at] + 1] += side * LOAD * hy[e] / 2 * over[a[at]]
-    column = used // wide
-    held = np.flatnonzero((column == 0) | (column == (len(y) - 1) * DEGREE))   # the flange is held at both sides of the box
+    column, height = used // wide, used % wide
+    held = np.flatnonzero(height == 0 if holds == "underside" else (column == 0) | (column == (len(y) - 1) * DEGREE))
     free = np.setdiff1d(np.arange(size), np.concatenate([2 * held, 2 * held + 1]))
     moved = np.zeros(size)
     moved[free] = splu(matrix[free][:, free], permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
@@ -112,13 +113,14 @@ def solve(plates, level):
                 work=float(force @ moved), unknowns=size)
 
 
-def main(cases=(("t", (0.010, 0.008, False)), ("cross", (0.010, 0.008, True)))):
+def main(cases=(("t", (0.010, 0.008, False, "sides")), ("t_on_a_base", (0.010, 0.008, False, "underside")),
+               ("cross", (0.010, 0.008, True, "sides")))):
     out = dict(made_by="tools/plate_joint_reference.py", elastic_modulus=E, poisson_ratio=NU, traction=LOAD, box_half=HALF, depth=DEPTH,
-               read_at=READ_AT, loads="plane strain; the web is pulled at the box side(s), the flange held at both box sides", cases={})
+               read_at=READ_AT, loads="plane strain; the web is pulled at the box side(s), the flange held as named", cases={})
     for name, plates in cases:
         steps = [solve(plates, level) for level in range(4)]
         change = [max(abs(p - q) / max(abs(q), LOAD) for key in ("flange", "web") for p, q in zip(one[key], two[key])) for one, two in zip(steps, steps[1:])]
-        out["cases"][name] = dict(flange_thickness=plates[0], web_thickness=plates[1], **steps[-1], changes=change)
+        out["cases"][name] = dict(flange_thickness=plates[0], web_thickness=plates[1], held=plates[3], **steps[-1], changes=change)
     return out
 
 

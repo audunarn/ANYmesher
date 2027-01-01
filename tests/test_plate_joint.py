@@ -63,7 +63,7 @@ def whole():
 
 def test_every_named_surface_has_the_area_by_hand(whole):
     body, mesh = whole
-    by_hand = {"flange:bottom": 0.0400, "flange:top": 0.0384, "web:top": 0.0190, "web:bottom": 0.0190,
+    by_hand = {"bottom:flange": 0.0400, "top:flange": 0.0384, "top:web": 0.0190, "bottom:web": 0.0190,
                "cut:flange:xm": 0.0020, "cut:flange:xp": 0.0020, "cut:web:xm": 0.00076, "cut:web:xp": 0.00076,
                "cut:flange:ym": 0.0020, "cut:flange:yp": 0.0020, "cut:web:zp": 0.0016}
     assert set(mesh.boundary_groups) == {*by_hand, "plate:flange", "plate:web"}
@@ -228,6 +228,31 @@ def test_a_moved_and_turned_joint_has_the_same_mesh(number, shift):
         assert (new.plate, new.kind, new.side) == (owner.plate, kind, side)
 
 
+def test_stations_fall_in_the_same_layers_wherever_the_joint_is():
+    # Review round 1: rounding of moved coordinates chose another list of layers.
+    random = np.random.default_rng(5)
+    box = (0.05, 0.05, 0.05)
+    for stations in ((0.014,), (0.0,), (-0.031, 0.022), (0.0125, -0.0125)):
+        wanted = mesh_plate_joint(join_plates(t_joint(), JoinBox((0, 0, 0), box)), toe_divisions=1, stations=stations)
+        for shift in ([1.1, 2.2, 3.3], *random.uniform(-50, 50, size=(4, 3))):
+            plates = [ThickPlate(p.key, p.group, p.outline + shift, p.thickness) for p in t_joint()]
+            mesh = mesh_plate_joint(join_plates(plates, JoinBox(tuple(shift), box)), toe_divisions=1, stations=[s + shift[0] for s in stations])
+            np.testing.assert_array_equal(mesh.cells, wanted.cells)
+            assert np.abs(mesh.coordinates - shift - wanted.coordinates).max() <= 1e-12 * 0.1
+
+
+def test_plates_may_have_any_name():
+    for names in (("plate", "top"), ("cut", "cut:top:xm"), ("top:a", "a")):
+        plates = [ThickPlate(name, p.group, p.outline, p.thickness) for name, p in zip(names, t_joint())]
+        mesh = mesh_plate_joint(join_plates(plates, SLIM), toe_divisions=1)
+        for name in names:
+            own = {key for key, owner in mesh.face_owners.items() if owner.plate == name}
+            assert set(mesh.boundary_groups[f"plate:{name}"].tolist()) == own
+            for kind in ("top", "bottom"):
+                group = {key for key in own if mesh.face_owners[key].kind == kind}
+                assert set(mesh.boundary_groups[f"{kind}:{name}"].tolist()) == group
+
+
 def test_the_size_is_counted_in_corners_and_edges(whole):
     _, mesh = whole
     edges = {tuple(sorted(e)) for cell in mesh.cells.tolist() for e in itertools.combinations(cell, 2)}
@@ -268,12 +293,17 @@ def test_lines_and_stations_too_close_are_refused():
     # The flange ends 1 mm beside the web.
     assert refused([ThickPlate("flange", "f", np.clip(flange.outline, [-1, -1, -1], [1, 0.005, 1]), 0.010), web]) == "THIN_GAP"
     assert refused(t_joint(), stations=(0.0199,)) == "THIN_GAP"
+    # Review round 1: one station in a box where only some shares of a layer are clear of the borders.
+    short = [ThickPlate("flange", "f", np.clip(flange.outline, [-1, -0.022, -1], [1, 0.022, 1]), 0.010), web]
+    mesh = mesh_plate_joint(join_plates(short, JoinBox((0, 0, 0), (0.05,) * 3)), toe_divisions=1, stations=(0,))
+    assert all(r["clearance"] >= 0.1 for r in mesh.provenance["reading_points"] if r["inside"])
     near = mesh_plate_joint(join_plates(t_joint(), SLIM), stations=(0.0, 0.0001))                 # two stations in one layer
     assert all(r["clearance"] >= 0.1 for r in near.provenance["reading_points"])
 
 
 def test_bad_arguments():
     body = join_plates(t_joint(), SLIM)
+    assert refused(t_joint(), toe_divisions=1, largest_size=0.002) == "QUALITY_NOT_REACHED"       # finer than the toe
     for options in (dict(toe_divisions=2), dict(toe_divisions=True), dict(toe_divisions=3.0), dict(toe_divisions=-1), dict(largest_size=0),
                     dict(largest_size=np.nan), dict(stations=(np.inf,)), dict(stations=("a",)), dict(max_unknowns=120_001), dict(max_unknowns=0)):
         with pytest.raises((InvalidVolumeMesh, ValueError)):
@@ -309,31 +339,33 @@ def test_a_mesh_is_checked_against_its_body():
     one, two = (next(k for k, o in owners.items() if (o.plate, o.kind) == ("flange", kind)) for kind in ("top", "bottom"))
     owners[one], owners[two] = owners[two], owners[one]
     groups = {k: np.array(v) for k, v in mesh.boundary_groups.items()}
-    lost = {**groups, "flange:top": groups["flange:top"][1:]}
+    lost = {**groups, "top:flange": groups["top:flange"][1:]}
     cells = {k: np.array(v) for k, v in mesh.cell_groups.items()}
     swapped = {"plate:flange": np.append(cells["plate:flange"][1:], cells["plate:web"][0]),
                "plate:web": np.append(cells["plate:web"][1:], cells["plate:flange"][0])}
     shifted = mesh.coordinates.copy()
     inner = np.setdiff1d(np.arange(len(shifted)), mesh.boundary_facets)[0]
     shifted[inner] += 1e-7
+    wider = mesh.coordinates + np.sign(mesh.coordinates) * [5e-12, 0, 0]
     dent = mesh.coordinates.copy()
     dent[mesh.boundary_facets[0, 0]] += 1e-9
     for fields in (dict(face_owners=owners), dict(boundary_groups=lost), dict(cell_groups=swapped), dict(coordinates=shifted),
-                   dict(coordinates=dent), dict(provenance={})):
+                   dict(coordinates=dent), dict(coordinates=wider), dict(provenance={})):
         with pytest.raises(InvalidVolumeMesh):
             validate_plate_joint_mesh(changed(mesh, **fields), body)
     validate_plate_joint_mesh(changed(mesh), body)
 
 
 def test_owners_are_of_one_kind_and_one_body():
-    mesh = mesh_plate_joint(join_plates(t_joint(), SLIM))
+    mesh = mesh_plate_joint(join_plates(t_joint(), SLIM), toe_divisions=1)
     fields = vars(changed(mesh))
     VolumeMesh(**fields)
     first = next(iter(mesh.face_owners))
     good = mesh.face_owners[first]
     for bad in (None, ("flange", "top"), JointSurface("other", good.number, good.plate, good.kind, good.side),
                 JointSurface(good.signature, good.number, "web2", good.kind, good.side), JointSurface(good.signature, -1, good.plate, good.kind, good.side),
-                JointSurface(good.signature, good.number, good.plate, "side", None)):
+                JointSurface(good.signature, good.number, good.plate, "side", None),
+                JointSurface([], good.number, good.plate, good.kind, good.side), JointSurface(good.signature, good.number, good.plate, [], good.side)):
         with pytest.raises(InvalidVolumeMesh):
             VolumeMesh(**{**fields, "face_owners": {**mesh.face_owners, first: bad}})
 
@@ -369,6 +401,64 @@ def test_the_proof_for_layers_refuses_what_it_cannot_show():
     assert not checks._certify_layers(np.vstack([x, other]), np.vstack([cells, cells + len(x)]))
     # The same copy beside the first is fine.
     assert checks._certify_layers(np.vstack([x, x + [0, 1, 0]]), np.vstack([cells, cells + len(x)]))
+
+
+def layers(points, triangles, z=(0.0, 2.0), turned=()):
+    """Prisms over flat triangles between levels; the corners of each triangle in rising order, or reversed if it is in ``turned``."""
+    x = np.array([(level, *p) for level in z for p in points]) * 0.025
+    n, cells = len(points), []
+    for k in range(len(z) - 1):
+        for number, triangle in enumerate(triangles[k] if isinstance(triangles[0], list) else triangles):
+            a, b, c = sorted(triangle, reverse=(k, number) in turned)
+            cells += [[v + k * n for v in cell] for cell in ((a, b, c, c + n), (a, b, b + n, c + n), (a, a + n, b + n, c + n))]
+    cells = np.array(cells)
+    back = np.linalg.det(x[cells[:, 1:]] - x[cells[:, :1]]) < 0
+    cells[back, 2:] = cells[back, 2:][:, ::-1]
+    used, cells = np.unique(cells, return_inverse=True)
+    return x[used], cells.reshape(-1, 4)
+
+
+@pytest.mark.parametrize("gap", [0.0, -1e-14, -1e-9, -0.1])
+def test_arms_that_touch_or_overlap_without_common_corners_are_refused(gap):
+    # Review round 1: a second arm lies on the first one with no corner in common there.
+    points = [(0, 0), (3, 0), (3, 1), (0, 1), (4, 0), (4, 3), (3, 3), (1, 1 + gap), (1, 2.5)]
+    x, cells = layers(points, [(0, 1, 2), (0, 2, 3), (1, 4, 2), (4, 5, 2), (2, 5, 6), (2, 6, 7), (6, 8, 7)])
+    assert not checks._certify_layers(x, cells)
+    with pytest.raises(InvalidVolumeMesh):
+        checks.validate_cells(x, cells, layers=True)
+
+
+def test_layers_and_prisms_that_do_not_fit_are_refused():
+    square = [(0, 0), (1, 0), (1, 1), (0, 1)]
+    fits = [(0, 1, 2), (0, 2, 3)]
+    good = layers(square, [fits, fits], (0.0, 1.0, 2.0))
+    assert checks._certify_layers(*good) and len(checks.validate_cells(*good, layers=True)) == 20
+    x, cells = layers(square, [fits, [(0, 1, 3), (1, 2, 3)]], (0.0, 1.0, 2.0))      # the other diagonal in the next layer
+    assert not checks._certify_layers(x, cells)
+    with pytest.raises(InvalidVolumeMesh):
+        checks.validate_cells(x, cells, layers=True)
+    x, cells = layers(square, fits, turned={(0, 1)})                              # another diagonal in the side between two prisms
+    assert not checks._certify_layers(x, cells)
+    with pytest.raises(InvalidVolumeMesh):
+        checks.validate_cells(x, cells, layers=True)
+    # Two arms with a narrow slit between them, and two bodies at one corner only, are decided by the picture alone.
+    assert checks._certify_layers(*layers([*square, (0, 1.001), (1, 1.001), (1, 2)], [*fits, (4, 5, 6)]))
+    assert checks._certify_layers(*layers([*square, (2, 1), (2, 2)], [*fits, (2, 4, 5)]))
+
+
+def test_whatever_the_proof_for_layers_accepts_passes_the_search_over_pairs():
+    random, accepted = np.random.default_rng(11), 0
+    for _ in range(1500):
+        points = [tuple(map(float, p)) for p in random.integers(0, 4, size=(6, 2))]
+        triangles = [[tuple(random.choice(6, 3, replace=False).tolist()) for _ in range(random.integers(1, 3))] for _ in range(2)]
+        flat = np.array(points)
+        if any(abs(np.linalg.det([flat[b] - flat[a], flat[c] - flat[a]])) < 1e-9 for layer in triangles for a, b, c in layer):
+            continue
+        x, cells = layers(points, triangles, (0.0, 1.0, 2.0), turned={(k, n) for k in range(2) for n in range(2) if random.random() < 0.3})
+        if checks._certify_layers(x, cells):
+            accepted += 1
+            checks._generic_overlap_check(x, cells, x[cells], None)
+    assert accepted > 20
 
 
 def test_the_proof_for_layers_knows_every_division_of_one_prism():

@@ -145,7 +145,7 @@ class VolumeMesh:
             raise InvalidVolumeMesh("only SI metre, geometry_order=1 tet4 meshes are supported")
         x = _array(coordinates, float)
         t = _integers(cells, 'cells')
-        exterior = validate_cells(x, t, cancel=_cancel)
+        exterior = validate_cells(x, t, cancel=_cancel, layers=_of_joint(face_owners))
         if boundary_facets is not None:
             f = _integers(boundary_facets, 'boundary_facets', exterior.shape)
             if {tuple(sorted(row)) for row in f} != {tuple(sorted(row)) for row in exterior}:
@@ -183,14 +183,20 @@ class VolumeMesh:
             object.__setattr__(self, name, value)
 
 
+def _of_joint(owners):
+    """Whether the owners are surfaces of a joined body: such a mesh is in layers."""
+    return isinstance(owners, Mapping) and len(owners) > 0 and all(type(h) is JointSurface for h in owners.values())
+
+
 def _check_joint_surfaces(owners):
     """Owners of one joined body: one signature, and one plate, kind and side for each surface number."""
-    surfaces = set(owners)
-    for h in surfaces:
+    owners = list(owners)
+    for h in owners:
         if (not isinstance(h.signature, str) or not h.signature or type(h.number) is not int or h.number < 0
-                or not isinstance(h.plate, str) or not h.plate or h.kind not in ('top', 'bottom', 'edge', 'cut')
-                or (h.side is not None) != (h.kind == 'cut') or h.side not in (None, 'xm', 'xp', 'ym', 'yp', 'zm', 'zp')):
+                or not isinstance(h.plate, str) or not h.plate or type(h.kind) is not str or h.kind not in ('top', 'bottom', 'edge', 'cut')
+                or (h.side is not None) != (h.kind == 'cut') or type(h.side) not in (str, type(None)) or h.side not in (None, 'xm', 'xp', 'ym', 'yp', 'zm', 'zp')):
             raise InvalidVolumeMesh('a joint surface is malformed')
+    surfaces = set(owners)
     if len({h.signature for h in surfaces}) != 1 or len({h.number for h in surfaces}) != len(surfaces):
         raise InvalidVolumeMesh('joint surfaces must belong to one joined body')
 

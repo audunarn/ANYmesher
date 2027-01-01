@@ -35,7 +35,8 @@ READ_AT = (0.5, 1.5)               # thicknesses from the toe: the reading point
 READ_DEPTH = 1.0e-5                # m below the surface
 LEAST_CLEARANCE = 0.1              # of the element size: from a reading point to the nearest border between elements
 SAME = 1.0e-9                      # m: levels and lines this close are one
-STATION_PLACES = (0.25, 0.75, 0.2, 0.3, 0.7)  # where in its layer a station lies, in order of preference
+STATION_PLACES = tuple(k / 40 for k in range(4, 37))   # where in its layer a station is tried
+GRID = 1.0e-9                      # m: sizes and layers are chosen on values rounded to this, so a moved joint gets the same ones
 
 
 class PlateJointRefused(VolumeMeshError):
@@ -281,6 +282,9 @@ def _sizes(lines, across, toes, divisions, largest):
         thin[t] = t / count[t]
     least = min(thin.values()) if thin else largest
     top = min(largest, LONGEST_TO_SHORTEST * least)
+    if thin and largest < max(thin.values()) * (1 - 1e-9):
+        _refuse("QUALITY_NOT_REACHED", f"elements of at most {largest:g} m do not fit beside elements of {max(thin.values()):g} m at the toe; "
+                "use more divisions at the toe or a larger size", largest=largest, toe=max(thin.values()))
     out = []
     for k, line in enumerate(lines):
         sizes = []
@@ -310,25 +314,25 @@ def _check_gap(name, a, b, size, least):
 def _layers(levels, stations, least, most, clearance):
     """Levels of all layers, none thinner than ``least`` or thicker than ``most``, and every station well inside its layer.
 
-    ``clearance(thickness, share)`` says how far (in element sizes) the reading points are from a border between elements when
-    the station is that share of the layer above its lower level. Stations close together may share a layer."""
-    out = [levels[0]]
+    ``clearance(thickness, shares)`` says how far (in element sizes) the reading points are from a border between elements when
+    the station is at those shares of the layer above its lower level. Stations close together may share a layer. One list of levels for
+    every interval between ``levels``."""
+    out = []
     for a, b in zip(levels, levels[1:]):
         inside = [s for s in stations if a + SAME < s < b - SAME]
         fixed = _round_stations(a, b, inside, least, most, clearance)
         if fixed is None:
-            _refuse("THIN_GAP", f"the stations between levels {a:g} and {b:g} m lie too close to each other or to a level for layers of "
-                    f"{least:.3g} to {most:.3g} m with the reading points well inside an element", first=a, second=b, stations=inside)
+            what = "the stations between levels" if inside else "the levels at"
+            _refuse("THIN_GAP", f"{what} {a:g} and {b:g} m lie too close to each other or to a level: no layers of {least:.3g} to {most:.3g} m "
+                    "were found with every reading point well inside an element", first=a, second=b, stations=inside)
+        out.append([a])
         for p, q in zip(fixed, fixed[1:]):
-            out += _places(p, q, _rows(q - p, None, None, most))[1:]
+            out[-1] += _places(p, q, _rows(q - p, None, None, most))[1:]
     return out
 
 
 def _round_stations(a, b, stations, least, most, clearance):
-    """Levels from ``a`` to ``b`` with a layer round every station and as few layers as possible, or None."""
-    count = max(1, math.ceil(math.log(most / least) / math.log(1.15) - 1e-9)) if most > least else 1
-    sizes = [most * (least / most) ** (k / count) for k in range(count + 1)]
-
+    """Levels from ``a`` to ``b`` with a layer round every station and as few layers as possible, or None if none were found."""
     def gap(length):
         """Layers that fill a length, or None."""
         if abs(length) <= SAME:
@@ -336,28 +340,37 @@ def _round_stations(a, b, stations, least, most, clearance):
         layers = math.ceil(length / most - 1e-9)
         return layers if length > 0 and length / layers >= least * (1 - 1e-9) else None
 
-    # Ways to come past the first stations: number of stations passed -> [(layers, -least clearance, levels)].
-    ways = {0: [(0, -1.0, (a,))]}
-    for first in range(len(stations)):
-        for layers, clear, chain in sorted(ways.pop(first, ()))[:40]:   # the best ones only; a way not seen is refused, never wrong
-            station = stations[first]
-            lows = [(chain[-1], size) for size in sizes] + [(station - share * size, size) for size in sizes for share in STATION_PLACES]
-            lows += [(b - size, size) for size in sizes] + [(chain[-1], b - chain[-1])]
-            for low, size in lows:
-                before, after = gap(low - chain[-1]), gap(b - low - size)
+    if gap(b - a) is None:
+        return None
+    count = max(1, math.ceil(math.log(most / least) / math.log(1.1) - 1e-9)) if most > least else 1
+    sizes = [most * (least / most) ** (k / count) for k in range(count + 1)]
+    good = [(size, share, near) for size in sizes for share, near in zip(STATION_PLACES, clearance(size, STATION_PLACES)) if near >= LEAST_CLEARANCE]
+
+    # Ways to come past the first stations: number of stations passed -> {last level: (layers, -least clearance, levels)}.
+    # Only the best ones are followed; a way that is not seen is refused, never wrong.
+    ways = {0: {a: (0, -1.0, (a,))}}
+    for first, station in enumerate(stations):
+        for layers, clear, chain in sorted(ways.pop(first, {}).values())[:60]:
+            at = chain[-1]
+            tries = [(station - share * size, size, near) for size, share, near in good]
+            tries += [(at, size, None) for size in sizes] + [(b - size, size, None) for size in sizes] + [(at, b - at, None)]
+            for low, size, near in tries:
+                before, after = gap(low - at), gap(b - low - size)
                 if before is None or after is None or not least * (1 - 1e-9) <= size <= most * (1 + 1e-9) or not low < station < low + size:
                     continue
-                last, near = first, 1.0
+                last = first
                 while last < len(stations) and stations[last] < low + size + SAME:
-                    near = min(near, clearance(size, (stations[last] - low) / size))
                     last += 1
+                if near is None or last > first + 1:
+                    near = min(clearance(size, [(s - low) / size for s in stations[first:last]]))
                 if near < LEAST_CLEARANCE:
                     continue
-                low = chain[-1] if before == 0 else low
-                high = b if after == 0 else low + size
-                more = (low, high) if before else (high,)
-                ways.setdefault(last, []).append((layers + before + 1, max(clear, -near), chain + more))
-    found = [(layers + gap(b - chain[-1]), clear, chain if chain[-1] == b else chain + (b,)) for layers, clear, chain in ways.get(len(stations), ())]
+                low, high = at if before == 0 else low, b if after == 0 else low + size
+                way = layers + before + 1, max(clear, -round(near, 6)), chain + ((low, high) if before else (high,))
+                known = ways.setdefault(last, {})
+                key = round(high / GRID)
+                known[key] = min(known.get(key, way), way)
+    found = [(layers + gap(b - chain[-1]), clear, chain if chain[-1] == b else chain + (b,)) for layers, clear, chain in ways.get(len(stations), {}).values()]
     return min(found)[2] if found else None
 
 
@@ -378,17 +391,39 @@ def _clearance(toes, lines, picture, divisions, filled):
                 brick.append(picture[k][n:n + 2])
             else:
                 readings.append((point, brick, axis, other, t / divisions[t]))
-    one, known = np.full((1, 1, 1), "", dtype=object), {}
+    # The six elements of each such brick, one unit thick, and which of their sides is the free surface.
+    bricks, one = {}, np.full((1, 1, 1), "", dtype=object)
+    for point, brick, axis, other, unit in readings:
+        place = [round(v / GRID) for v in (brick[0][1] - brick[0][0], brick[1][1] - brick[1][0], point[1] - brick[0][0], point[2] - brick[1][0], unit)]
+        if (*place, axis) not in bricks:                              # the same on both sides of a web
+            x, cells, _ = _tetrahedra([0.0, 1.0], brick, one)
+            corners = x[cells]
+            outer = [[np.ptp(c[[m for m in range(4) if m != k], other]) <= 1e-12 and abs(c[k - 1, other] - point[other]) <= 2 * READ_DEPTH
+                      for k in range(4)] for c in corners]
+            bricks[*place, axis] = corners - [0, *point[1:]], np.array(outer), unit
+    if not bricks:
+        return lambda size, shares: np.ones(len(shares))
+    corners, outer, units = (np.array(v) for v in zip(*bricks.values()))   # (brick, element, corner, xyz), (brick, element, side), (brick)
+    planes, known = {}, {}
 
-    def clearance(size, share):
-        key = round(size / SAME), round(share, 9)
+    def clearance(size, shares):
+        """The least distance over all reading points, for each share of a layer of this thickness."""
+        if size not in planes:
+            p = corners * [size, 1.0, 1.0]
+            sides = []
+            for k in range(4):                                        # opposite corner k, turned inward
+                a, b, c = (p[:, :, m] for m in range(4) if m != k)
+                normal = np.cross(b - a, c - a)
+                normal = normal / np.linalg.norm(normal, axis=-1, keepdims=True) * np.sign(np.einsum("bei,bei->be", p[:, :, k] - a, normal))[..., None]
+                sides.append((normal[..., 0] * size, np.einsum("bei,bei->be", normal, a)))
+            planes[size] = [np.stack(v, axis=2)[..., None] for v in zip(*sides)]
+        key = size, tuple(shares)
         if key not in known:
-            near = 1.0
-            for point, brick, axis, other, unit in readings:
-                x, cells, _ = _tetrahedra([0.0, size], brick, one)
-                found = _distance_to_borders(x[cells], np.array([share * size, *point[1:]]), axis, other)
-                near = min(near, 0.0 if found is None else found / unit)
-            known[key] = near
+            slope, start = planes[size]
+            off = slope * np.asarray(shares, dtype=float) - start      # (brick, element, side, share): the distance inside each side
+            held = (off >= -1e-15).all(axis=2)
+            near = np.where(outer[..., None], np.inf, off).min(axis=2)
+            known[key] = (np.where(held, near, 0.0).max(axis=1) / units[:, None]).min(axis=0)
         return known[key]
     return clearance
 
@@ -402,7 +437,8 @@ def mesh_plate_joint(body, *, toe_divisions=3, largest_size=None, stations=(), m
     (``provenance["toe_sizes"]``). ``largest_size`` (m) limits the elements far from the toe; the angles limit them
     too. ``stations`` are places along the weld, as global coordinates, where stress will be read; a layer is put round each one.
 
-    Cell groups are ``plate:<name>``; boundary groups ``plate:<name>``, ``<name>:<kind>`` and ``cut:<name>:<side>``.
+    Cell groups are ``plate:<name>``; boundary groups ``plate:<name>``, ``top:<name>``,
+    ``bottom:<name>``, ``edge:<name>`` and ``cut:<name>:<side>``.
     """
     body = _joined(body)
     if isinstance(toe_divisions, (bool, np.bool_)) or not isinstance(toe_divisions, Integral) or toe_divisions < 1 or toe_divisions % 2 == 0:
@@ -433,32 +469,35 @@ def mesh_plate_joint(body, *, toe_divisions=3, largest_size=None, stations=(), m
         owner[block] = prism.plate
     filled = owner != None  # noqa: E711
 
+    # Every choice is made on values from the centre of the box, rounded to a nanometre: a moved joint gets the same mesh.
+    middle = frame @ np.array(body.box.center)
+    def rounded(values, k):  # noqa: E301
+        return [round((v - middle[k]) / GRID) * GRID for v in values]
+    near_lines, near_levels = [rounded(lines[0], 1), rounded(lines[1], 2)], rounded(levels, 0)
     across = _thickness_lines(prisms, lines, plates, thickness)
     toes = []
     for layer in range(shape[0]):
         for toe in _toes(filled[layer], owner[layer], lines, plates, thickness):
             if toe not in toes:
                 toes.append(toe)
-    if 0 in plates.values():
-        thin = min(t for name, t in thickness.items() if plates[name] == 0)
-        largest = min(largest, thin)                                  # a plate square to the joint lies between two levels
-    sizes, divisions, top = _sizes(lines, across, toes, int(toe_divisions), largest)
+    sizes, divisions, top = _sizes(near_lines, across, toes, int(toe_divisions), largest)
     if math.isinf(top):
-        top = max(b - a for a, b in zip(levels, levels[1:]))
-    picture = []
-    for k in (0, 1):
-        places = [lines[k][0]]
-        for a, b, row in zip(lines[k], lines[k][1:], sizes[k]):
-            places += _places(a, b, row)[1:]
-        picture.append(places)
+        top = max(b - a for a, b in zip(near_levels, near_levels[1:]))
+    picture, near_picture = ([[line[0]] + [v for a, b, row in zip(line, line[1:], sizes[k]) for v in _places(a, b, row)[1:]]
+                              for k, line in enumerate(of)] for of in (lines, near_lines))
     flat = [s for k in (0, 1) for row in sizes[k] for s in row]
     for k in (0, 1):
         for a, b, row in zip(lines[k], lines[k][1:], sizes[k]):
             _check_gap("the lines at", a, b, min(row), max(flat) / 3.72)
     layer_size = min(top, LONGEST_TO_SHORTEST * min(flat))
+    if 0 in plates.values():                                          # a plate square to the joint lies between two levels
+        layer_size = min(layer_size, min(t for name, t in thickness.items() if plates[name] == 0))
     way = int(frame[0, axis])
-    layered = _layers(levels, sorted({float(way * s) for s in given}), max(flat) / LONGEST_TO_SHORTEST, layer_size,
-                      _clearance(toes, lines, picture, divisions, filled))
+    found = _layers(near_levels, rounded(sorted({float(way * s) for s in given}), 0), max(flat) / LONGEST_TO_SHORTEST, layer_size,
+                    _clearance(toes, near_lines, near_picture, divisions, filled))
+    layered = levels[:1]
+    for a, b, near in zip(levels, levels[1:], found):
+        layered += [a + (v - near[0]) for v in near[1:-1]] + [b]
     for a, b in zip(layered, layered[1:]):
         _check_gap("the levels at", a, b, b - a, max(flat) / 3.72)
 
@@ -613,7 +652,7 @@ def _distance_to_borders(p, point, axis, other):
 # -- from arrays to an admitted mesh
 def _publish(body, x, cells, cell_plate, cancel, metadata):
     from ._volume_validation import validate_cells
-    exterior = validate_cells(x, cells, cancel=cancel)
+    exterior = validate_cells(x, cells, cancel=cancel, layers=True)
     owners, report = _cover(body, x, exterior)
     ids, rows = np.arange(1, len(exterior) + 1), np.arange(1, len(cells) + 1)
     metadata.update(source_kind="joined_plates", source_signature=body.signature, validation=report,
@@ -631,7 +670,7 @@ def _named(owners, ids):
     groups = defaultdict(list)
     for key, owner in zip(ids, owners):
         groups[f"plate:{owner.plate}"].append(key)
-        groups[f"cut:{owner.plate}:{owner.side}" if owner.kind == "cut" else f"{owner.plate}:{owner.kind}"].append(key)
+        groups[f"cut:{owner.plate}:{owner.side}" if owner.kind == "cut" else f"{owner.kind}:{owner.plate}"].append(key)
     return {name: np.array(groups[name]) for name in sorted(groups)}
 
 
@@ -655,7 +694,7 @@ def _cover(body, x, exterior):
     fill the body once: no gaps, no overlap, and nothing outside it.
     """
     size = float(np.linalg.norm(np.ptp(x, axis=0)))
-    near = 1e-12 * max(size, float(np.abs(x).max()))
+    near = 64 * np.finfo(float).eps * max(size, float(np.abs(x).max()))   # rounding of the coordinates
     p = x[exterior]
     turned = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
     area = np.linalg.norm(turned, axis=1)
@@ -671,13 +710,14 @@ def _cover(body, x, exterior):
         of[rows] = number
         _along_loops(body, surface, x, exterior[rows], near)
         covered = float(area[rows].sum()) / 2
-        if abs(covered - sum(surface.area) / 2) > 1e-9 * surface.area[1]:
+        round_it = sum(np.linalg.norm(body.points[a] - body.points[b]) for loop in surface.loops for a, b in zip(loop, [*loop[1:], loop[0]]))
+        if abs(covered - sum(surface.area) / 2) > 1e-12 * surface.area[1] + near * round_it:
             raise InvalidVolumeMesh(f"the area of a surface of plate {surface.plate} is not covered")
     if np.any(of < 0):
         raise InvalidVolumeMesh("an outer triangle lies on no surface of the body")
     volume = float(np.einsum("ij,ij->i", p[:, 0] - x[0], turned).sum()) / 6
     exact = sum(body.volume) / 2
-    if abs(volume - exact) > 1e-9 * exact:
+    if abs(volume - exact) > 1e-12 * exact + near * float(area.sum()) / 2:
         raise InvalidVolumeMesh("the volume of the mesh is not that of the body")
     owners = [JointSurface(body.signature, int(n), body.surfaces[n].plate, body.surfaces[n].kind, body.surfaces[n].side) for n in of]
     return owners, dict(volume=volume, volume_bounds=list(body.volume), surfaces=len(body.surfaces), distance_allowed=near)

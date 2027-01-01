@@ -40,8 +40,8 @@ is listed as `inside=False`.
 
 ## Result
 
-A `VolumeMesh`, as from the other volume meshers. Cell groups: `plate:<name>`. Boundary groups: `plate:<name>`, `<name>:top`, `<name>:bottom`,
-`<name>:edge`, and `cut:<name>:<side>` with the box side `xm`, `xp`, `ym`, `yp`, `zm` or `zp`. A joined body is not stored in a model, so `face_owners` holds
+A `VolumeMesh`, as from the other volume meshers. Cell groups: `plate:<name>`. Boundary groups: `plate:<name>`, `top:<name>`, `bottom:<name>`,
+`edge:<name>`, and `cut:<name>:<side>` with the box side `xm`, `xp`, `ym`, `yp`, `zm` or `zp`. A joined body is not stored in a model, so `face_owners` holds
 `JointSurface` records (signature of the body, number of the surface, plate, kind, box side) in place of face handles.
 
 Before the mesh is given out it is checked that all volumes are positive, that no two elements overlap, that the outer triangles cover every surface of the
@@ -57,7 +57,7 @@ body exactly once, and that the volume is the one of the body. `validate_plate_j
 | `UNSUPPORTED_JOINT_ANGLE` | plates at another angle than 90 degrees |
 | `SECTION_NOT_CONSTANT` | the section changes along the joint, as with a narrowing plate |
 | `THIN_GAP` | two lines, levels or stations are too close for elements with good angles; both are named |
-| `QUALITY_NOT_REACHED` | an angle or the distance of a reading point misses its limit |
+| `QUALITY_NOT_REACHED` | an angle or the distance of a reading point misses its limit, or `largest_size` is below the size at the toe |
 | `TOO_MANY_ELEMENTS` | more unknowns than allowed |
 | `NOT_ONE_BODY` | the plates do not form one body |
 | `GEOMETRY_TOO_OLD` | ANYgeometry has no `joined_plates` |
@@ -66,17 +66,18 @@ Curved plates, holes and plates that are not flat are refused by `join_plates`.
 
 ## Measured
 
-Square T, flange 10 mm, web 8 mm, 200 mm across, held at both sides of the flange and pulled with 100 MPa at the top of the web, plane strain, ANYsolid
+Square T, flange 10 mm, web 8 mm, 200 mm across, pulled with 100 MPa at the top of the web, plane strain, ANYsolid
 with quadratic displacement. The reference is an independent two-dimensional calculation (`tools/plate_joint_reference.py`, own error below 0.05 %).
+The table gives the larger error of the two sides of the web.
 
-| Elements through the plate | Flange at 0.5 t (989.1 MPa) | Flange at 1.5 t (755.3 MPa) |
-|---|---|---|
-| 1 | +4.6 % | +0.4 % |
-| 3 | +1.3 % | +0.1 % |
-| 5 | -0.4 % | +0.1 % |
+| Elements through the plate | Flange held at its sides: flange at 0.5 t (989.1 MPa) | at 1.5 t (755.3 MPa) | Flange held at its underside: web at 0.5 t (97.2 MPa) | at 1.5 t (100.0 MPa) |
+|---|---|---|---|---|
+| 1 | 4.2 % | 1.3 % | 9.3 % | 0.3 % |
+| 3 | 1.1 % | 0.2 % | 2.3 % | 0.03 % |
+| 5 | 0.4 % | 0.1 % | 0.6 % | 0.01 % |
 
-These are the larger errors of the two sides of the web. The web itself carries 12 MPa at 0.5 t, close beside the sharp corner of a joint with 989 MPa in the flange.
-There the error is 140, 29 and 12 MPa: **do not use such a low stress close to a highly stressed corner from a coarse mesh.**
+With the flange held at its sides, the web carries 12 MPa at 0.5 t, close beside the sharp corner of a joint with 989 MPa in the flange.
+There the error is 97, 11 and 12 MPa: **do not use such a low stress close to a highly stressed corner from a coarse mesh.**
 There is no weld shape in the model.
 
 Time: 72 765 unknowns in 1.1 s, and 93 555 in 1.3 s, with all checks (median of five, one thread, AMD64 Family 25 Model 97, Python 3.14.2, NumPy 2.4.6).
