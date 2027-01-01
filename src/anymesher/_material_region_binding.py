@@ -2082,12 +2082,49 @@ def _station_balance_splits(geometry, owner_stations, maximum_gradation):
     return tuple(sorted(splits))
 
 
-def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None,quadratic_free=False,cut_stations=None):
-    """Authenticate a complete shared plan before allocating any boundary IDs."""
+class _StationBalanceExhausted(MeshError):
+    """The halving of long boundary pieces did not settle within its rounds."""
+
+
+def _balanced_station_union(*arguments, report, **options):
+    """``_prepare_curvilinear_station_union`` with the default gradation, and with 2 where that does not settle.
+
+    A piece whose chord is longer than the limit times its neighbour's is halved, by its parameter. Where that halves the
+    chord too, as on a straight edge, a half with the limit 2 is still the longer of the two, so the shortest piece never
+    gets shorter and the rounds end; on other edges they mostly end, or are refused as before. With 1.5 a piece 1.6 times
+    longer than its neighbour becomes the shorter one, 0.8 of it, which can make the next neighbour too long, and so on
+    without end. Then the rounds are all used, or the owner refuses pieces that the halving made: they cost more work than the plan may use.
+    The second plan starts from the first stations, with an allowance of its own and half the rounds, so that a refusal
+    stays limited. ``report`` gets the two limits when the second one is used."""
+    try:
+        return _prepare_curvilinear_station_union(*arguments, maximum_gradation=1.5, _halving=_StationBalanceExhausted, **options)
+    except _StationBalanceExhausted as error:
+        refusal = error.__cause__ or error
+    try:
+        stations = _prepare_curvilinear_station_union(*arguments, maximum_gradation=2., _rounds=lambda depth: depth//2,
+                                                      _halving=_StationBalanceExhausted, **options)
+    except _StationBalanceExhausted:
+        raise refusal from None
+    report.update(requested=1.5, used=2., reason='balancing with the requested gradation did not settle')
+    return stations
+
+
+def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,cancellation_check=None,*,maximum_gradation=None,quadratic_free=False,cut_stations=None,
+                                       _rounds=lambda depth: depth,_halving=None):
+    """Authenticate a complete shared plan before allocating any boundary IDs.
+
+    ``_halving``: the error to raise from the owner's refusal of stations that the balancing has added."""
     from .hybrid import _station_parameters
     from contextlib import nullcontext
+    from anygeometry.plane_nurbs import PlaneNurbsNotCertified
     from anygeometry.prepared_material_curvilinear import prepared_material_boundary_sampling_operation
     bindings=tuple(bindings)
+    def halved(sample):
+        try:
+            return sample()
+        except PlaneNurbsNotCertified as error:
+            if _halving is None: raise
+            raise _halving(str(error)) from error
     scope = (nullcontext(None) if maximum_gradation is None else
              prepared_material_boundary_sampling_operation())
     if quadratic_free:
@@ -2108,12 +2145,15 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
             requested=_pair_sampling_parameters(binding,own,shared_parameters)
             for edge,targets in binding.prepare_curvilinear_seed(requested,cancellation_check).items():
                 shared_parameters.setdefault(edge,set()).update(targets)
+        if maximum_gradation is not None:
+            depth_limit=_rounds(depth_limit)
         for round_number in range(1 if maximum_gradation is None else depth_limit+1):
             owner_stations={}
             for binding in bindings:
-                for edge,targets in binding.prepare_curvilinear_seed(
-                        {edge:tuple(sorted(values)) for edge,values in shared_parameters.items()},
-                        cancellation_check,refine=False).items():
+                sample=lambda: binding.prepare_curvilinear_seed(
+                    {edge:tuple(sorted(values)) for edge,values in shared_parameters.items()},
+                    cancellation_check,refine=False)
+                for edge,targets in (halved(sample) if round_number else sample()).items():
                     previous=owner_stations.setdefault(edge,targets)
                     if previous != targets:
                         raise MeshError('incident NURBS faces disagree on owner source stations')
@@ -2124,13 +2164,13 @@ def _prepare_curvilinear_station_union(geometry,bindings,seeding,size_field,canc
                 for binding in bindings: binding.validate(None)
                 return owner_stations
             if round_number == depth_limit:
-                raise MeshError('boundary station balancing qualification depth exhausted')
+                raise _StationBalanceExhausted('boundary station balancing qualification depth exhausted')
             for edge,parameter in splits: shared_parameters[edge].add(parameter)
             # Every numerical split is processed by fresh owner sampling under
             # this ONE operation allowance, before any shared registry exists.
             for binding in _pair_sampling_order(bindings):
                 requested={edge:tuple(sorted(values)) for edge,values in shared_parameters.items()}
-                for edge,targets in binding.prepare_curvilinear_seed(requested,cancellation_check).items():
+                for edge,targets in halved(lambda: binding.prepare_curvilinear_seed(requested,cancellation_check)).items():
                     shared_parameters.setdefault(edge,set()).update(targets)
         raise MeshError('boundary station balancing did not complete')
 

@@ -3816,6 +3816,9 @@ def _merge_quad_first_and_legacy(
         quad_faces
     )
     merged_mesh.hybrid_diagnostics["legacy_face_ids"] = sorted(legacy_faces)
+    if "boundary_station_gradation" in legacy_mesh.hybrid_diagnostics:
+        merged_mesh.hybrid_diagnostics["boundary_station_gradation"] = dict(
+            legacy_mesh.hybrid_diagnostics["boundary_station_gradation"])
     merged_mesh.hybrid_diagnostics["quad_first"] = quad_diagnostics
 
     legacy_strategies: dict[int, str] = {
@@ -8722,7 +8725,7 @@ def generate_hybrid_mesh_result(
     # Source parameters are identities, not a grading hint. Refine the actual
     # FE stations through the owner, then authenticate their shared-edge union
     # on every incident material region before allocating any mesh nodes.
-    from ._material_region_binding import _prepare_curvilinear_station_union
+    from ._material_region_binding import _balanced_station_union, _prepare_curvilinear_station_union
     material_gradation = (
         (native_options.metric_field.maximum_gradation if native_options.metric_field is not None else 1.5)
         if curvilinear_bindings and native_options.point_placement == 'frontal_delaunay'
@@ -8826,12 +8829,20 @@ def generate_hybrid_mesh_result(
                                     material_gradation, cancellation_check)
         if proposal:
             material_seed = {**seeding.divisions, **proposal}
-    owner_stations = _prepare_curvilinear_station_union(
-        geometry, curvilinear_bindings, material_seed, size_field, cancellation_check,
-        maximum_gradation=material_gradation, cut_stations=cut_stations,
+    station_options = dict(cut_stations=cut_stations,
         quadratic_free=quadratic_material and not supplied_seeding and not final_overrides)
+    station_gradation = {}
+    if material_gradation is not None and native_options.metric_field is None:
+        # The default gradation, not one that was asked for.
+        owner_stations = _balanced_station_union(
+            geometry, curvilinear_bindings, material_seed, size_field, cancellation_check,
+            report=station_gradation, **station_options)
+    else:
+        owner_stations = _prepare_curvilinear_station_union(
+            geometry, curvilinear_bindings, material_seed, size_field, cancellation_check,
+            maximum_gradation=material_gradation, **station_options)
     grid_faces = (cut_stations.keys() - _triangle_faces) | triangle_grids
-    del cut_stations
+    del cut_stations, station_options
     _ensure_edge_registry(
         geometry,
         view,
@@ -9214,6 +9225,8 @@ def generate_hybrid_mesh_result(
         candidate.extra_diagnostics["imprint_sizing"] = imprint_sizing
     if seeding_release is not None:
         candidate.extra_diagnostics['seeding_release'] = seeding_release
+    if station_gradation:
+        candidate.extra_diagnostics['boundary_station_gradation'] = station_gradation
     if _defer_finalization:
         # Deferred candidate generation: the caller owns candidate selection
         # and applies connectivity exactly once, to the selected candidate

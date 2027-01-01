@@ -371,5 +371,6 @@ MESH_RECORDS = {
         "imprint_sizing": _report_fields("mapped_elements_before mapped_elements_after changed_edges "
                                          "compatibility_sweeps", _count),
         "seeding_release": {"released_faces": [_as_int], "reason": _string},
+        "boundary_station_gradation": {**_report_fields("requested used", _finite), "reason": _string},
     }.items()},
 }

@@ -120,6 +120,9 @@ def _approximation_report(record):
         'source': {'model_id': string, 'revision': integer, 'source_checksum': string},
         'local_field': optional(lambda value, path: regional._validate_report(value, path, local)),
     }
+    if type(record) is dict and 'section_joints' in record:
+        schema['section_joints'] = {'method': string, 'edges': [integer],
+                                    **dict.fromkeys(('unjoined_face_pairs', 'element_pairs'), integer)}
     regional._validate_report(record, 'geometry_approximation', schema)
     return deepcopy(record)
 
