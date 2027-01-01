@@ -533,6 +533,8 @@ def generate_hybrid_mesh_result_parallel(
             any(face_requires_curvilinear(geometry,face) for face in selected))
     if active_local:
         return _serial(geometry,options,'live local approximation field requires serial owner context')
+    if getattr(resolution,'section_joint_edges',()):
+        return _serial(geometry,options,'plate-to-shell joints are checked on the whole mesh')
     if parallel.executor is not None and parallel.pool_lease is not None:
         raise ValueError(
             "pass either executor or pool_lease to ParallelOptions, not both"
@@ -874,6 +876,9 @@ def generate_hybrid_mesh_result_parallel(
         "merge_reasons": len(partition.merge_reasons),
         "runtime": runtime,
     }
+    gradation = next((d["boundary_station_gradation"] for d in component_diagnostics if "boundary_station_gradation" in d), None)
+    if gradation is not None:
+        base_diagnostics["boundary_station_gradation"] = gradation
     mesh.hybrid_diagnostics = base_diagnostics
     connectivity = (
         ConnectivityReport(tuple(actions), tuple(issues), tuple(states))

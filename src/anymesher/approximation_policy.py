@@ -62,11 +62,15 @@ class GeometryApproximationResolution:
     clearance_face_ids: tuple = ()
     connect_intent: bool = False
     _field: object = field(repr=False, compare=False, default=None)
+    # Plate-to-shell section joints: the default policy then uses one common error, see _section_joints.
+    section_joint_edges: tuple = ()
 
     def to_dict(self):
         from anygeometry.local_approximation_field import local_approximation_field_fingerprint
         local_identity=None if self._field is None else local_approximation_field_fingerprint(self._field)
-        return dict(local_field=local_identity,connect_intent=self.connect_intent,mode=self.mode, adaptation=self.adaptation, effective_error=self.effective_error,
+        joints={} if not self.section_joint_edges else dict(section_joints=dict(method='common_error',
+            edges=list(self.section_joint_edges)))
+        return dict(**joints,local_field=local_identity,connect_intent=self.connect_intent,mode=self.mode, adaptation=self.adaptation, effective_error=self.effective_error,
             face_ids=list(self.face_ids), clearance_face_ids=list(self.clearance_face_ids), relative_accuracy=self.relative_accuracy,
             reference_scale=self.reference_scale, maximum_error=self.maximum_error,
             policy_floor=self.policy_floor, floor_limited=self.floor_limited,
@@ -125,7 +129,16 @@ def resolve_geometry_approximation(geometry, faces=None, *, geometry_approximati
                 raise MeshError('source changed during automatic approximation resolution')
             from dataclasses import replace
             chosen=policy or GeometryApproximationPolicy()
+            from ._section_joints import require_unjoined_faces_apart, section_joint_edges
+            joints=() if policy is not None else section_joint_edges(geometry,selected)
+            if joints:
+                # The local field has no proof for a plate that meets a shell along a section edge.
+                chosen=replace(chosen,adaptation='scale')
             result = _automatic(chosen, scale)
+            if joints:
+                # a quick refusal; what is meshed is proved again (_resolve_public_approximation)
+                require_unjoined_faces_apart(geometry,selected,result.effective_error,cancellation_check,around=clearance)
+                result=replace(result,section_joint_edges=joints,clearance_face_ids=clearance)
             if chosen.adaptation=='local':
                 from anygeometry.local_approximation_field import query_local_approximation_field
                 local=query_local_approximation_field(geometry,clearance,relative_accuracy=chosen.relative_accuracy,
@@ -165,8 +178,17 @@ def validate_geometry_approximation_binding(geometry, resolution, *, cancellatio
                 raise MeshError('local structural contact intent changed')
             expected=replace(expected,adaptation='local',clearance_face_ids=resolution.clearance_face_ids,
                 connect_intent=resolution.connect_intent,_field=resolution._field)
-        elif resolution.adaptation!='scale' or resolution._field is not None or resolution.clearance_face_ids or resolution.connect_intent:
+        elif (resolution.adaptation!='scale' or resolution._field is not None or resolution.connect_intent
+                or resolution.clearance_face_ids and not resolution.section_joint_edges):
             raise MeshError('invalid approximation adaptation context')
+        if resolution.section_joint_edges:
+            from ._section_joints import section_joint_edges
+            if (resolution.adaptation!='scale' or not set(resolution.section_joint_edges)<=set(
+                    section_joint_edges(geometry,tuple(sorted(geometry.faces))))
+                    or not set(resolution.face_ids)<=set(resolution.clearance_face_ids)<=set(geometry.faces)):
+                raise MeshError('plate-to-shell joints changed from resolution')
+            expected=replace(expected,section_joint_edges=resolution.section_joint_edges,
+                clearance_face_ids=resolution.clearance_face_ids)
         if expected != resolution:
             raise MeshError('geometry approximation resolution changed')
     elif resolution.mode == 'explicit':
@@ -226,12 +248,38 @@ def _connected_native_extrusions(geometry, selected, options):
     return tuple(sorted(curves)) if curves <= connected else ()
 
 
+def _unjoined_faces_apart(geometry, faces, resolution, cancellation_check):
+    """Beside plate-to-shell joints: the proof for the very faces that are meshed, whatever model the resolution is for."""
+    if not resolution.section_joint_edges:
+        return None
+    from .hybrid import _face_ids
+    from ._section_joints import require_unjoined_faces_apart
+    if not set(resolution.clearance_face_ids)<=set(geometry.faces):
+        raise MeshError('faces that a plate-to-shell joint must keep clear of are missing from the meshed model')
+    return require_unjoined_faces_apart(geometry, _face_ids(geometry, faces), resolution.effective_error,
+        cancellation_check, around=resolution.clearance_face_ids)
+
+
+def _record_approximation(result, resolution, unjoined, cancellation_check):
+    """The resolution in the diagnostics of a finished mesh; one with plate-to-shell joints is checked first."""
+    report = resolution.to_dict()
+    if resolution.section_joint_edges:
+        from ._section_joints import require_elements_apart
+        report['section_joints'].update(unjoined_face_pairs=unjoined,
+            element_pairs=require_elements_apart(result.mesh, cancellation_check))
+    if hasattr(result, 'extra_diagnostics'):
+        result.extra_diagnostics['geometry_approximation'] = report
+    else:
+        result.mesh.hybrid_diagnostics['geometry_approximation'] = report
+
+
 def _resolve_public_approximation(function):
     """Bind automatic resolution across every return and user callback."""
     @wraps(function)
     def wrapped(geometry, **options):
         if "_connected_extrusions" in options:
             raise MeshError("connected extrusion selection requires an owner intersection plan")
+        import anygeometry as owner
         policy = options.pop('geometry_approximation_policy', None)
         supplied=options.pop('geometry_approximation_resolution',None)
         original=options.pop('geometry_approximation_source',None)
@@ -241,12 +289,17 @@ def _resolve_public_approximation(function):
             validate_geometry_approximation_binding(original,supplied,cancellation_check=options.get('cancellation_check'))
             if options.get('geometry_approximation_error') != supplied.effective_error:
                 raise MeshError('resolved approximation scalar does not match live resolution')
+            if options.get('face_ids') is not None:
+                options['face_ids']=tuple(options['face_ids'])
+            # the proof beside plate-to-shell joints is for the model that is meshed, which may be a copy of the source
+            meshed=(owner.query_approximation_source_binding(geometry) if supplied.section_joint_edges else None)
+            unjoined=_unjoined_faces_apart(geometry,options.get('face_ids'),supplied,options.get('cancellation_check'))
             token=_ACTIVE_LOCAL_FIELD.set((original,supplied._field) if supplied._field is not None else None)
             try: result=function(geometry,**options)
             finally: _ACTIVE_LOCAL_FIELD.reset(token)
+            _record_approximation(result,supplied,unjoined,options.get('cancellation_check'))
             validate_geometry_approximation_binding(original,supplied,cancellation_check=options.get('cancellation_check'))
-            if hasattr(result,'extra_diagnostics'):result.extra_diagnostics['geometry_approximation']=supplied.to_dict()
-            else:result.mesh.hybrid_diagnostics['geometry_approximation']=supplied.to_dict()
+            if meshed is not None: owner.validate_approximation_source_binding(geometry,meshed)
             return result
         if original is not None:raise MeshError('approximation source requires live resolution')
         scalar = options.get('geometry_approximation_error')
@@ -281,15 +334,12 @@ def _resolve_public_approximation(function):
         resolution = resolve_geometry_approximation(geometry, faces, policy=policy,
                                                     cancellation_check=callback)
         options['geometry_approximation_error'] = resolution.effective_error
+        unjoined = _unjoined_faces_apart(geometry, faces, resolution, callback)
         token=_ACTIVE_LOCAL_FIELD.set((geometry,resolution._field) if resolution._field is not None else None)
         try: result = function(geometry, **options)
         finally: _ACTIVE_LOCAL_FIELD.reset(token)
-        validate_geometry_approximation_binding(geometry, resolution, cancellation_check=callback)
         if resolution.mode == 'automatic':
-            diagnostics = resolution.to_dict()
-            if hasattr(result, 'extra_diagnostics'):
-                result.extra_diagnostics['geometry_approximation'] = diagnostics
-            else:
-                result.mesh.hybrid_diagnostics['geometry_approximation'] = diagnostics
+            _record_approximation(result, resolution, unjoined, callback)
+        validate_geometry_approximation_binding(geometry, resolution, cancellation_check=callback)
         return result
     return wrapped

@@ -14,7 +14,7 @@ from math import ceil
 import numpy as np
 from anygeometry.model import GeometryModel
 
-__all__ = ["grid_folds", "mapped_face_folds"]
+__all__ = ["grid_folds", "mapped_face_folds", "mapped_face_grid"]
 
 # Relative tolerance below which a corner Jacobian counts as degenerate-zero
 # rather than inverted; strictly negative values beyond it are folds.
@@ -82,28 +82,36 @@ def _resample(polyline: np.ndarray, stations: int) -> np.ndarray:
     ])
 
 
-def mapped_face_folds(geometry: GeometryModel, face_id: int, stations: int = _CHECK_STATIONS) -> bool:
-    """Pre-check whether a four-sided face's transfinite map folds.
+def mapped_face_grid(
+    geometry: GeometryModel, face_id: int, stations: int = _CHECK_STATIONS, *, fineness: int = 1,
+) -> np.ndarray | None:
+    """The transfinite map of a four-sided face, before seeding is known.
 
     Samples the declared sides by arc length (the mapped route's station
-    distribution under a uniform size field) and tests the blended grid.  A
-    face without exactly four declared corners, or with holes, is not a mapped
-    candidate and reports ``False`` here.
+    distribution under a uniform size field) and blends them.  A face without
+    exactly four declared corners, or with holes, is not a mapped candidate
+    and has none.  ``fineness`` multiplies the chords the sides are drawn with.
     """
     from .mapped import coons_grid
 
     face = geometry.faces[int(face_id)]
     if len(face.corners) != 4 or face.holes:
-        return False
+        return None
     sides = face.sides()
     perimeter = sum(float(geometry.edge_length(use.edge)) for side in sides for use in side)
     if not perimeter > 0.0:
-        return False
-    density = 16.0 * 4.0 / perimeter
+        return None
+    density = 16.0 * 4.0 * fineness / perimeter
     polylines = [_side_polyline(geometry, side, density) for side in sides]
     side_a = _resample(polylines[0], stations)
     side_b = _resample(polylines[1], stations)
     # Sides C and D run against the parameter directions, as in _build_face.
     side_c = _resample(polylines[2], stations)[::-1]
     side_d = _resample(polylines[3], stations)[::-1]
-    return grid_folds(coons_grid(side_a, side_b, side_c, side_d))
+    return coons_grid(side_a, side_b, side_c, side_d)
+
+
+def mapped_face_folds(geometry: GeometryModel, face_id: int, stations: int = _CHECK_STATIONS) -> bool:
+    """Pre-check whether a four-sided face's transfinite map folds; ``False`` where it has none."""
+    grid = mapped_face_grid(geometry, face_id, stations)
+    return grid is not None and grid_folds(grid)
