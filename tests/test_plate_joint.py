@@ -257,6 +257,22 @@ def test_many_stations_close_together_are_found_a_place():
     assert len(points) == 32 and all(r["inside"] and r["clearance"] >= 0.1 for r in points)
 
 
+@pytest.mark.parametrize("number", range(0, 24, 5))
+def test_a_mesh_moved_by_ten_kilometres_still_covers_its_body(number):
+    # Review round 4: the rounding of the far coordinate was not allowed for in the outline of a surface.
+    turn = ROTATIONS[number]
+    box = np.abs(turn @ np.array(SLIM.half_sizes))
+
+    def body(shift):
+        return join_plates([ThickPlate(p.key, p.group, p.outline @ turn.T + shift, p.thickness) for p in t_joint(at=0.012)], JoinBox(tuple(shift), tuple(box)))
+
+    stations = [float((turn @ [s, 0, 0]).sum()) for s in (0.004, -0.011)]
+    mesh = mesh_plate_joint(body(np.zeros(3)), toe_divisions=1, stations=stations)
+    for far in (1e4, 300.0, -77.7):
+        for shift in far * np.eye(3):
+            joint_code._cover(body(shift), mesh.coordinates + shift, mesh.boundary_facets)
+
+
 def test_a_mesh_a_little_too_large_is_refused_far_from_the_origin():
     body = join_plates([ThickPlate(p.key, p.group, p.outline + [10, 0, 0], p.thickness) for p in t_joint()], JoinBox((10, 0, 0), (0.05,) * 3))
     mesh = mesh_plate_joint(body, toe_divisions=1)
@@ -478,6 +494,10 @@ def test_each_check_refuses_the_mesh_of_the_other_kind():
     # Review round 3: a region with a field of that name is still a region, and owners may be given as pairs.
     region.face_owners = {}
     validate_volume_mesh(box, region, boundary_tolerance=1e-9)
+    region.volume, volume = "bad", region.volume
+    with pytest.raises(InvalidVolumeMesh, match="^malformed solid-region snapshot$"):
+        checks.validate_source(region, 1e-9)
+    region.volume = volume
     with pytest.raises(InvalidVolumeMesh, match="validate_plate_joint_mesh"):
         validate_volume_mesh(changed(joint, face_owners=list(joint.face_owners.items())), region, boundary_tolerance=1e-9)
 

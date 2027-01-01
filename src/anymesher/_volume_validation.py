@@ -72,7 +72,8 @@ def validate_source(snapshot, delta):
     except (AttributeError, TypeError, OverflowError, ValueError) as exc:
         if isinstance(exc, (InvalidVolumeMesh, UnsupportedVolumeGeometry)):
             raise
-        if all(hasattr(snapshot, name) for name in ('plates', 'surfaces', 'receives')) or hasattr(snapshot, 'face_owners'):
+        if not hasattr(snapshot, 'schema_version') and (hasattr(snapshot, 'face_owners') or all(
+                hasattr(snapshot, name) for name in ('plates', 'surfaces', 'receives'))):
             raise UnsupportedVolumeGeometry('a solid-region snapshot is needed; a joined body of plates and its mesh are for '
                                             'mesh_plate_joint and validate_plate_joint_mesh') from exc
         raise InvalidVolumeMesh('malformed solid-region snapshot') from exc

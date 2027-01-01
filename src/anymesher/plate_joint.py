@@ -761,7 +761,7 @@ def _cover(body, x, exterior):
             raise InvalidVolumeMesh("an outer triangle lies on two surfaces of the body")
         of[rows] = number
         beside = float(near[np.abs(out) < 1 - 1e-9].max())            # in the plane of the surface
-        _along_loops(body, surface, x, exterior[rows], beside)
+        _along_loops(body, surface, x, exterior[rows], near)
         covered = float(area[rows].sum()) / 2
         round_it = sum(np.linalg.norm(body.points[a] - body.points[b]) for loop in surface.loops for a, b in zip(loop, [*loop[1:], loop[0]]))
         if abs(covered - sum(surface.area) / 2) > 1e-12 * surface.area[1] + beside * round_it:
@@ -791,6 +791,7 @@ def _inside(points, loops, normal, places):
 
 
 def _along_loops(body, surface, x, triangles, near):
+    """The open sides of the triangles run once along the loops of a surface, up to ``near`` along each axis."""
     steps = np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]])
     count = len(x)
     forward, backward = steps[:, 0] * count + steps[:, 1], steps[:, 1] * count + steps[:, 0]
@@ -806,11 +807,12 @@ def _along_loops(body, surface, x, triangles, near):
             length = np.linalg.norm(way)
             way = way / length
             at, to = (a - start) @ way, (b - start) @ way
-            off = np.maximum(np.linalg.norm(a - start - at[:, None] * way, axis=1), np.linalg.norm(b - start - to[:, None] * way, axis=1))
-            rows = np.flatnonzero((off <= near) & (at >= -near) & (to <= length + near) & (to > at) & ~taken)
+            on = np.all((np.abs(a - start - at[:, None] * way) <= near) & (np.abs(b - start - to[:, None] * way) <= near), axis=1)
+            end = float(np.abs(way) @ near)
+            rows = np.flatnonzero(on & (at >= -end) & (to <= length + end) & (to > at) & ~taken)
             rows = rows[np.argsort(at[rows], kind="stable")]
             ends = left[rows]
-            if not len(rows) or abs(at[rows[0]]) > near or abs(to[rows[-1]] - length) > near or np.any(ends[1:, 0] != ends[:-1, 1]):
+            if not len(rows) or abs(at[rows[0]]) > end or abs(to[rows[-1]] - length) > end or np.any(ends[1:, 0] != ends[:-1, 1]):
                 raise InvalidVolumeMesh(f"the outer triangles do not follow the outline of a surface of plate {surface.plate}")
             taken[rows] = True
     if not taken.all():
