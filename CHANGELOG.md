@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Quad-first could stop with `UnboundLocalError` when it repaired a plate element whose four corners all lie on edges or other
+  fixed points. If a corner of another element had been moved before, such an element was instead left out of the element
+  list of its face, and the finished mesh was refused with "final boundary changed". The element is now divided into two
+  triangles or reported, like any other. Other meshes are unchanged.
 - `remap_mesh_ids` and `remap_source_mesh_ids` carry every record that Automatic, Native and Quad-first write in ordinary
   use. A mesh whose junctions, pipes or plates had been repaired, replaced or sized by such a step could not be given
   permanent numbers, so ANYfem refused to mesh the same project a second time. Node and element numbers in records of the

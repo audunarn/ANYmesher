@@ -4974,6 +4974,8 @@ def _repair_quad_first_quality(
                 # corner, and accept the move only when every incident mapping
                 # already meets the full owner-normal and strict certificates.
                 domain = domains_by_face[face_id]
+                # Before the corners: with all of them protected, none is tried.
+                accepted = False
                 for node in body:
                     if node in protected:
                         continue
@@ -4984,7 +4986,6 @@ def _repair_quad_first_quality(
                     neighborhood = tuple((owner, cell) for owner, cells in
                                          mesh.elements_of_face.items() for cell in cells
                                          if node in (mesh.quads.get(cell) or mesh.tris[cell]))
-                    accepted = False
                     for fraction in (.1, .2, .3, .4, .5, .6):
                         if accepted:
                             break
