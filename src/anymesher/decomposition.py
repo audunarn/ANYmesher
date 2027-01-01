@@ -21,7 +21,8 @@ from anygeometry.model import GeometryModel
 from anygeometry.operations import surface_point
 from anygeometry.surfaces import Plane
 
-from ._mapped_fold import mapped_face_folds
+from ._mapped_fold import grid_folds, mapped_face_grid
+from ._support_departure import has_single_rim, leaves_surface
 
 __all__ = [
     "MappabilityReport",
@@ -52,6 +53,12 @@ class MappabilityReport:
         return f"face {self.face_id}: {state}. " + " ".join(self.messages)
 
 
+_SINGLE_RIM = (
+    "its single rim goes round its surface, so the edges do not enclose the "
+    "face. Divide it into panels between straight edges."
+)
+
+
 def check_mappable(geometry: GeometryModel, face_id: int) -> MappabilityReport:
     """Report whether a face is suitable for the mapped quad backend."""
 
@@ -64,6 +71,7 @@ def check_mappable(geometry: GeometryModel, face_id: int) -> MappabilityReport:
     if len(face.corners) != 4:
         counts = (0, 0, 0, 0)
         messages.append(
+            _SINGLE_RIM if has_single_rim(geometry, face_id) else
             f"the boundary has only {len(face.loop)} edges; a mapped face "
             "needs four sides. Split the boundary, or use triangle_to_quads "
             "for a three-sided region."
@@ -84,12 +92,21 @@ def check_mappable(geometry: GeometryModel, face_id: int) -> MappabilityReport:
             "same place. Set the corners explicitly."
         )
 
-    if not face.holes and mapped_face_folds(geometry, face_id):
+    grid = mapped_face_grid(geometry, face_id)
+    if grid is not None and grid_folds(grid):
         messages.append(
             "the transfinite map of the four declared sides folds over (a "
             "re-entrant corner lies inside one side, as on an L-shaped plate), "
             "so a mapped mesh would place elements outside the face. Split it "
             "into four-sided patches or mesh it natively."
+        )
+    elif has_single_rim(geometry, face_id):
+        messages.append(_SINGLE_RIM)
+    elif grid is not None and leaves_surface(geometry, face_id, grid):
+        messages.append(
+            "the surface bulges between the four declared sides, so a mapped "
+            "mesh, which is filled from the sides alone, would not lie on it. "
+            "Mesh it natively or split it into smaller patches."
         )
 
     lengths = geometry.face_side_lengths(face_id)

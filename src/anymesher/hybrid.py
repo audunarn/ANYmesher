@@ -47,7 +47,8 @@ from ._runtime_counters import (
     new_operation_counts,
     operation_counts_scope,
 )
-from ._mapped_fold import mapped_face_folds
+from ._mapped_fold import grid_folds, mapped_face_folds, mapped_face_grid
+from ._support_departure import leaves_surface, refuse_single_rim
 from .mapped import (
     ELEMENT_ORDERS,
     _refuse_curved_beams,
@@ -256,19 +257,19 @@ def _active_structural_owners(
 
 
 def _mappable(geometry: GeometryModel, face_id: int) -> bool:
-    """Automatic strategy: a four-sided face whose transfinite map does not fold.
+    """Automatic strategy: a four-sided face whose transfinite map is the face.
 
     An L-shaped plate can declare four corners with its re-entrant corner
     inside one mapped side; blending those sides folds the grid over and would
     publish elements outside the face, so such faces go to native meshing.
+    So do faces that bulge between their sides: the map knows only the sides,
+    while native meshing puts every point on the surface.
     """
     face = geometry.faces[face_id]
-    return (
-        len(face.corners) == 4
-        and not face_interior_edges(geometry, face_id)
-        and not face.holes
-        and not mapped_face_folds(geometry, face_id)
-    )
+    if len(face.corners) != 4 or face_interior_edges(geometry, face_id) or face.holes:
+        return False
+    grid = mapped_face_grid(geometry, face_id)
+    return grid is None or not (grid_folds(grid) or leaves_surface(geometry, face_id, grid))
 
 
 def _refuse_folded_topology_surface(geometry: GeometryModel, face_id: int) -> None:
@@ -5759,6 +5760,10 @@ def _quad_first_execute_faces(
         face = geometry.faces.get(face_id)
         if face is None:
             raise QuadPublicUnsupported(f"unknown quad-first face {face_id}")
+        try:
+            refuse_single_rim(geometry, face_id)
+        except MeshError as exc:
+            raise QuadPublicUnsupported(str(exc)) from exc
     cylinder_face_ids = tuple(
         face_id for face_id in quad_face_ids
         if isinstance(geometry.faces[face_id].surface, Cylinder)
@@ -8258,6 +8263,8 @@ def generate_hybrid_mesh_result(
             "preparation splits a source edge; retain the edge pins and regenerate"
         )
 
+    for face_id in prepared_faces:
+        refuse_single_rim(geometry, face_id)
     structured_report: StructuredLayoutReport | None = None
     if structured_options is not None and strategy is MeshingStrategy.NATIVE:
         raise MeshError(
