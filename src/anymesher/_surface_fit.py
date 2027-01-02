@@ -95,9 +95,9 @@ def _extruded(surface, grid: np.ndarray):
         t[_INSIDE] = now - step if period is not None else np.clip(now - step, 0.0, 1.0)
     else:
         raise _Unsure("their nearest places cannot be told")
-    # Between neighbours the profile must take the short way.
     place = directrix.point(t)
-    for at, drawn in ((t, place), (t.T, np.swapaxes(place, 0, 1))):
+    # Between neighbours a free profile must take the short way. An oval has one place for a direction.
+    for at, drawn in ((t, place), (t.T, np.swapaxes(place, 0, 1))) if period is None else ():
         half, middle = 0.5 * (drawn[1:] - drawn[:-1]), directrix.point(0.5 * (at[1:] + at[:-1]))
         if np.any(np.linalg.norm(middle - drawn[:-1] - half, axis=-1) > np.linalg.norm(half, axis=-1) + 1.0e-6 * size):
             raise _Unsure("its profile turns back between neighbouring nodes")
@@ -151,7 +151,8 @@ def fit_to_surface(geometry, face_id: int, grid: np.ndarray, quadratic: bool = F
     """
     face = geometry.faces[face_id]
     surface = _support(face) if hasattr(face, "surface") else None
-    if not isinstance(surface, (Cylinder, Cone, ExtrudedSurface)) or min(grid.shape[:2]) < 3:
+    if not isinstance(surface, (Cylinder, Cone, ExtrudedSurface)) or min(grid.shape[:2]) < 3 or (
+            quadratic and grid.shape[:2] == (3, 3)):        # no node inside
         return grid
     try:
         return _fitted(surface, grid, geometry.tolerance, quadratic)

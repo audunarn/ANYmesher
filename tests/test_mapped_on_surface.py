@@ -278,7 +278,21 @@ def test_a_wall_between_straight_ends_is_known_from_its_sides(monkeypatch, turne
 
 def test_the_middle_of_a_single_quadratic_element_is_no_node():
     surface, grid = _wall(_hairpin(0.05), (0.0, 0.0, 2.0), 0.05, 0.3, 0.35, across=2, along=2)
-    assert _fit(surface, grid, True) is grid and _fit(surface, grid) is not grid
+    assert _fit(surface, grid) is not grid
+    grid[1, 1] *= 1.5
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _fit(surface, grid, True) is grid
+
+
+def test_a_coarse_oval_wall_is_not_taken_for_one_that_turns_back():
+    oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.32, 0.0), 0.0, 0.8 * math.pi)
+    surface, grid = _wall(oval, (0.0, 0.0, 1.0), 0.0, 1.0, 0.48, across=2, along=4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fitted = _fit(surface, grid)
+    assert fitted is not grid
+    assert _off_profile(oval, (0.0, 0.0, 1.0), fitted[1:-1, 1:-1], 0.0, 1.0).max() < 1.0e-14
 
 
 @pytest.mark.parametrize("quadratic", (False, True))
