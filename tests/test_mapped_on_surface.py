@@ -6,13 +6,14 @@ or divided in two by another member, that filling is a little off the surface.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from anygeometry import GeometryModel, OrientedEdge
 from anygeometry.exact_curves import EllipticArc
-from anygeometry.extrusions import EllipseDirectrix
+from anygeometry.extrusions import BezierDirectrix, EllipseDirectrix
 from anygeometry.surfaces import Cone, Cylinder, ExtrudedSurface, Plane
 
 from anymesher import _mapped_cpp, mapped, native_cpp
@@ -164,9 +165,107 @@ def test_the_compiled_kernels_put_nodes_on_the_cylinder_too(order):
     assert _off_round(_places(mesh, mesh.nodes)).max() < 1.0e-14
 
 
+@pytest.mark.parametrize("order", ("linear", "quadratic"))
+def test_a_cone_sector_that_ends_in_its_tip_is_on_the_cone(order):
+    """One side goes down to the tip and is two mapped sides, as a triangle has only three."""
+    model = GeometryModel()
+    arc = EllipticArc((0.0, 0.0, 3.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.0, 0.8)
+    a, b = (np.asarray(arc.evaluate(t)) for t in (0.0, 1.0))
+    tip, half, first, second = model.add_points([(0.0, 0.0, 0.0), tuple(0.5 * a), tuple(a), tuple(b)])
+    edges = [model.add_line(tip, half), model.add_line(half, first), model.add_curve(first, second, arc),
+             model.add_line(second, tip)]
+    face = model.add_face(edges, surface=Cone((0.0, 0.0, 0.0), UP, EAST, 0.0, 1.0, 3.0))
+    mesh = generate_mesh(model, target_size=0.2, order=order)
+    assert _inside(mesh, face)
+    assert _off_round(_places(mesh, mesh.nodes), 0.0, 1.0).max() < 1.0e-14
+
+
+def test_a_pipe_far_along_its_axis_is_still_fitted():
+    """Only coordinates across the surface have to do with how far off it a point is."""
+    model, face = _pipe(0.1, away=(0.0, 0.0, 1.0e7))
+    points = _places(mesh := generate_mesh(model, target_size=0.2), mesh.nodes)
+    assert np.abs(np.hypot(points[:, 0], points[:, 1]) - 2.0).max() < 1.0e-14
+
+
+def _wall(directrix, vector, first, last, split=0.5, across=8, along=6):
+    """``(surface, grid)``: a filled piece of an extrusion between two profiles, the upper one divided at ``split``."""
+    surface, vector = ExtrudedSurface(directrix, vector), np.asarray(vector, dtype=float)
+    u, v = np.linspace(0.0, 1.0, across + 1), np.linspace(0.0, 1.0, along + 1)
+    upper = np.where(u <= 0.5, 2.0 * u * split, split + (2.0 * u - 1.0) * (1.0 - split))
+
+    def line(t, s):
+        t, s = np.broadcast_arrays(np.asarray(t, dtype=float), np.asarray(s, dtype=float))
+        return directrix.point(first + (last - first) * t) + s[:, None] * vector
+
+    return surface, mapped.coons_grid(line(u, 0.0), line(1.0, v), line(upper, 1.0), line(0.0, v))
+
+
+def _fit(surface, grid):
+    from anymesher._surface_fit import fit_to_surface
+
+    geometry = SimpleNamespace(faces={1: SimpleNamespace(surface=surface, parameterization=None)},
+                               tolerance=GeometryModel().tolerance)
+    return fit_to_surface(geometry, 1, grid)
+
+
+def _off_profile(directrix, vector, points, first, last):
+    """Distance from the piece of an extrusion between two parameters, by ever finer samples."""
+    line = np.asarray(vector, dtype=float) / np.linalg.norm(vector)
+    low, high = min(first, last), max(first, last)
+    found = []
+    for point in points.reshape(-1, 3):
+        a, b = low, high
+        for _ in range(8):
+            t = np.linspace(a, b, 201)
+            gap = directrix.point(t) - point
+            distance = np.linalg.norm(gap - (gap @ line)[:, None] * line, axis=1)
+            k = int(distance.argmin())
+            a, b = max(low, t[k] - (t[1] - t[0])), min(high, t[k] + (t[1] - t[0]))
+        found.append(distance.min())
+    return np.array(found)
+
+
+def _hairpin(gap):
+    return BezierDirectrix(((0.0, 1.0, 0.0), (-1.0, 0.2, 0.0), (0.0, -1.0, 0.0), (gap, -1.0, 0.0),
+                            (gap - 1.0, 0.2, 0.0), (gap, 1.0, 0.0)))
+
+
+PROFILES = {
+    "hairpin": (_hairpin(0.012), (0.0, 0.0, 2.0), 0.05, 0.40),
+    "hairpin other leg": (_hairpin(0.012), (0.0, 0.0, 2.0), 0.95, 0.60),
+    "oblique": (_hairpin(0.5), (0.3, 0.2, 2.0), 0.1, 0.9),
+    "oval over its start": (EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 1.0, 0.0)), (0.0, 0.0, 3.0), 0.9, 1.1),
+    "oblique oval": (EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, -2.0), (1.0, 0.5, 3.0), 0.0, 1.0),
+}
+
+
+@pytest.mark.parametrize("name", PROFILES)
+def test_an_extrusion_is_met_the_shortest_way_on_its_own_piece(name):
+    directrix, vector, first, last = PROFILES[name]
+    surface, grid = _wall(directrix, vector, first, last, 0.35, across=16)
+    fitted = _fit(surface, grid)
+    before = _off_profile(directrix, vector, grid[1:-1, 1:-1], first, last)
+    assert before.max() > 1.0e-4
+    assert _off_profile(directrix, vector, fitted[1:-1, 1:-1], first, last).max() < 1.0e-13
+    np.testing.assert_allclose(np.linalg.norm(fitted - grid, axis=2)[1:-1, 1:-1].ravel(), before, atol=1.0e-8)
+    for k in (0, -1):
+        assert fitted[k].tobytes() == grid[k].tobytes() and fitted[:, k].tobytes() == grid[:, k].tobytes()
+    surface, even = _wall(directrix, vector, first, last)
+    assert _fit(surface, even) is even
+
+
 def _grid(model, face, size=0.2):
     mesh = generate_mesh(model, target_size=size)
     return np.array([[mesh.nodes[int(node)] for node in row] for row in mesh.grid_of_face[face]])
+
+
+def _bulged(grid, size, *where):
+    grid = grid.copy()
+    grid[where] *= (size, size, 1.0)
+    return grid
+
+
+INSIDE = (slice(1, -1), slice(1, -1))
 
 
 def test_sides_off_the_surface_leave_the_filling_alone():
@@ -174,19 +273,26 @@ def test_sides_off_the_surface_leave_the_filling_alone():
 
     model, face = _pipe()
     grid = _grid(model, face)
-    bulged = grid.copy()
-    bulged[1:-1, 1:-1] *= (1.001, 1.001, 1.0)
-    assert fit_to_surface(model, face, bulged) is not bulged        # the inside alone is off: it goes back
-    np.testing.assert_allclose(fit_to_surface(model, face, bulged)[1:-1, 1:-1], grid[1:-1, 1:-1], atol=1.0e-14)
-    bulged[0] *= (1.0002, 1.0002, 1.0)                              # a side that is not on the surface
-    assert fit_to_surface(model, face, bulged) is bulged
+    bulged = _bulged(grid, 1.001, *INSIDE)
+    np.testing.assert_allclose(fit_to_surface(model, face, bulged), grid, atol=1.0e-14)
+    astray = _bulged(bulged, 1.0002, 0)                         # a side that is not on the surface
+    with pytest.warns(RuntimeWarning, match=f"face {face}: .* Cylinder, because its sides are up to 0.0004"):
+        assert fit_to_surface(model, face, astray) is astray
 
 
-def test_a_point_far_off_or_on_the_axis_leaves_the_filling_alone():
+@pytest.mark.parametrize("share", (0.5, 0.0))
+def test_a_point_far_off_or_on_the_axis_leaves_the_filling_alone(share):
     from anymesher._surface_fit import fit_to_surface
 
     model, face = _pipe()
-    for share in (0.5, 0.0):
-        grid = _grid(model, face)
-        grid[2, 2, :2] *= share
+    grid = _bulged(_grid(model, face), share, 2, 2)
+    with pytest.warns(RuntimeWarning, match="off it"):
         assert fit_to_surface(model, face, grid) is grid
+
+
+def test_a_profile_that_turns_back_between_neighbours_leaves_the_filling_alone():
+    """The legs are 8 mm apart, and points of the sides are taken to be on the other one."""
+    surface, grid = _wall(BezierDirectrix(((0.0, 1.0, 0.0), (-1.5, 0.2, 0.0), (0.0, -1.0, 0.0), (0.008, -1.0, 0.0),
+                                           (-1.492, 0.2, 0.0), (0.008, 1.0, 0.0))), (0.0, 0.0, 2.0), 0.05, 0.40, 0.3)
+    with pytest.warns(RuntimeWarning, match="ExtrudedSurface, because its profile turns back"):
+        assert _fit(surface, grid) is grid
