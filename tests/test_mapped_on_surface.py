@@ -286,8 +286,8 @@ def test_the_middle_of_a_single_quadratic_element_is_no_node():
 
 
 def test_a_coarse_oval_wall_is_not_taken_for_one_that_turns_back():
-    oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.32, 0.0), 0.0, 0.8 * math.pi)
-    surface, grid = _wall(oval, (0.0, 0.0, 1.0), 0.0, 1.0, 0.48, across=2, along=4)
+    oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.32, 0.0), math.radians(-114.0), math.radians(228.0))
+    surface, grid = _wall(oval, (0.0, 0.0, 1.0), 0.0, 1.0, 0.49, across=3, along=4)   # one goes round the narrow end
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         fitted = _fit(surface, grid)
