@@ -5,6 +5,7 @@ or divided in two by another member, that filling is a little off the surface.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import warnings
 from types import SimpleNamespace
@@ -276,6 +277,25 @@ def test_a_wall_between_straight_ends_is_known_from_its_sides(monkeypatch, turne
     assert _fit(surface, grid) is grid
 
 
+@pytest.mark.parametrize("quadratic", (False, True))
+@pytest.mark.parametrize("height", (0.0, 10.0, 1000.0))
+def test_a_wall_swept_aslant_between_undivided_ends_is_bit_identical(height, quadratic):
+    """The rounding of its sides counts for more the less the wall rises from the plane of its profile."""
+    for vector, start, turn in itertools.product(
+            ((1.0, 0.75, 0.1), (1.0, 0.75, 0.04), (0.3, 0.2, 2.0)), (-0.5, -0.6, -0.1), (1.2, 0.9, 0.8)):
+        oval = EllipseDirectrix((0.0, 0.0, height), (1.0, 0.0, 0.0), (0.0, 1.5, 0.0), start, turn)
+        surface, grid = _wall(oval, vector, 0.0, 1.0, across=16, along=12)
+        # The upper edge is a curve of its own.
+        upper = EllipticArc(tuple(oval.origin + vector), (1.0, 0.0, 0.0), (0.0, 1.5, 0.0), start, turn)
+        v = np.linspace(0.0, 1.0, 13)[:, None]
+        lower, upper = grid[:, 0], upper.evaluate(np.linspace(0.0, 1.0, 17))
+        grid = mapped.coons_grid(
+            lower, lower[-1] + v * (upper[-1] - lower[-1]), upper, lower[0] + v * (upper[0] - lower[0]))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert _fit(surface, grid, quadratic) is grid
+
+
 def test_the_middle_of_a_single_quadratic_element_is_no_node():
     surface, grid = _wall(_hairpin(0.05), (0.0, 0.0, 2.0), 0.05, 0.3, 0.35, across=2, along=2)
     assert _fit(surface, grid) is not grid
@@ -350,6 +370,7 @@ def test_a_wall_swept_far_aslant_is_met(reach, vector, turns, split, across, alo
         warnings.simplefilter("error")
         fitted = _fit(surface, grid, quadratic)
     assert _off_profile(oval, vector, _nodes(fitted, quadratic), 0.0, 1.0).max() < 1.0e-14
+    assert np.abs(fitted[..., 2] - grid[..., 2]).max() < 1.0e-14        # none goes along the extrusion
     assert _least(oval, vector, grid, quadratic) < 0.0 or _least(oval, vector, fitted, quadratic) > 0.0
 
 

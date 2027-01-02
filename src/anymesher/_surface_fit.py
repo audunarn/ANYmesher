@@ -51,6 +51,12 @@ def _round(surface, grid: np.ndarray, nodes: np.ndarray):
         radius - off / length)[_INSIDE]
 
 
+def _lean(surface) -> float:
+    """How much an extrusion enlarges the rounding of a point that is taken to the plane of its profile."""
+    vector = np.asarray(surface.vector, dtype=float)
+    return float(np.linalg.norm(vector) / abs(vector @ surface.directrix.normal))
+
+
 def _extruded(surface, grid: np.ndarray, nodes: np.ndarray):
     """``(move, normal, reach)`` of a grid and an extrusion, as for :func:`_round`.
 
@@ -68,7 +74,7 @@ def _extruded(surface, grid: np.ndarray, nodes: np.ndarray):
     # Between straight sides and two ends divided alike the filling is the surface.
     for first, second, along, other in ((a, c, b, d), (b, d, a, c)):
         if max(np.abs(second - first).max(), np.abs(along - along[0]).max(),
-               np.abs(other - other[0]).max()) <= _ROUNDING * size:
+               np.abs(other - other[0]).max()) <= _ROUNDING * _lean(surface) * size:
             return None
     nu, nv = grid.shape[:2]
     t = directrix.invert(np.concatenate((a, b[1:], c[-2::-1], d[-2::-1])))
@@ -220,6 +226,8 @@ def _fitted(surface, grid: np.ndarray, tolerance, quadratic: bool) -> np.ndarray
     # Large coordinates along the surface cost nothing, those across it do.
     origin = np.abs(surface.directrix.origin if extruded else surface.origin)
     rounding = _ROUNDING * np.sum(np.abs(normal[_INSIDE]) * (np.abs(grid[_INSIDE]) + origin), axis=-1).max()
+    if extruded:
+        rounding *= _lean(surface)
     off = off[_INSIDE] * nodes
     if off.max() <= max(2.0 * sides, rounding):
         return grid
