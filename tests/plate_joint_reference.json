@@ -1,0 +1,75 @@
+{
+ "made_by": "tools/plate_joint_reference.py",
+ "elastic_modulus": 210000000000.0,
+ "poisson_ratio": 0.3,
+ "traction": 100000000.0,
+ "box_half": 0.1,
+ "depth": 1e-05,
+ "read_at": [
+  0.5,
+  1.5
+ ],
+ "loads": "plane strain; the web is pulled at the box side(s), the flange held as named",
+ "cases": {
+  "t": {
+   "flange_thickness": 0.01,
+   "web_thickness": 0.008,
+   "held": "sides",
+   "flange": [
+    989146147.15625,
+    755292520.0
+   ],
+   "web": [
+    11622084.253112793,
+    100104326.95825934
+   ],
+   "work": 1418.8688272368436,
+   "unknowns": 740226,
+   "changes": [
+    0.028746423969569206,
+    0.001117397068080902,
+    0.00045722038747787475
+   ]
+  },
+  "t_on_a_base": {
+   "flange_thickness": 0.01,
+   "web_thickness": 0.008,
+   "held": "underside",
+   "flange": [
+    -8842562.25995922,
+    1410764.4409546852
+   ],
+   "web": [
+    97225797.16741943,
+    99958087.05360174
+   ],
+   "work": 34.97415528636424,
+   "unknowns": 740226,
+   "changes": [
+    0.0025669757522329686,
+    0.0005599761922437139,
+    7.570258757650853e-05
+   ]
+  },
+  "cross": {
+   "flange_thickness": 0.01,
+   "web_thickness": 0.008,
+   "held": "sides",
+   "flange": [
+    -9453590.951372266,
+    2016100.68959558
+   ],
+   "web": [
+    99746057.52581787,
+    99954652.71344995
+   ],
+   "work": 68.68756719739713,
+   "unknowns": 863490,
+   "changes": [
+    0.0017466979064904152,
+    0.00037500216241389514,
+    3.69565350663662e-05
+   ]
+  }
+ }
+}

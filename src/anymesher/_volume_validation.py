@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import defaultdict
+from fractions import Fraction
 from collections.abc import Mapping
 from types import MappingProxyType
 from itertools import combinations
@@ -71,6 +72,10 @@ def validate_source(snapshot, delta):
     except (AttributeError, TypeError, OverflowError, ValueError) as exc:
         if isinstance(exc, (InvalidVolumeMesh, UnsupportedVolumeGeometry)):
             raise
+        if not hasattr(snapshot, 'schema_version') and (hasattr(snapshot, 'face_owners') or all(
+                hasattr(snapshot, name) for name in ('plates', 'surfaces', 'receives'))):
+            raise UnsupportedVolumeGeometry('a solid-region snapshot is needed; a joined body of plates and its mesh are for '
+                                            'mesh_plate_joint and validate_plate_joint_mesh') from exc
         raise InvalidVolumeMesh('malformed solid-region snapshot') from exc
     try:
         uuid.UUID(model_id)
@@ -343,7 +348,6 @@ def _check_pair_fallback(p, q, common, planes_p, planes_q):
 
 
 def _exact_contact(p, q, common):
-    from fractions import Fraction
     def rows(a):
         return [tuple(Fraction(float(v)) for v in row) for row in a]
     def sub(a, b): return tuple(x - y for x, y in zip(a, b))
@@ -513,6 +517,138 @@ def _certify_cartesian_kuhn(y, t, cancel=None):
     return len(np.unique(keys)) == len(t)
 
 
+def _certify_layers(y, t, cancel=None):
+    """Prove that cells are prisms of a flat picture in layers along one axis, three cells in each, that fit corner to corner.
+
+    True only if, for one axis, in the coordinates exactly as supplied:
+      1. no two nodes are at one place; every cell lies between two neighbouring levels of that axis, and its four nodes stand on three
+         columns (equal other coordinates), so one column has both its ends in the cell;
+      2. the cells on the same three columns between the same levels are exactly three, and for an order a, b, c of the
+         columns they are (a0 b0 c0 c1), (a0 b0 b1 c1) and (a0 a1 b1 c1), where 0 is the lower and 1 the upper end. These three fill the
+         prism over the triangle a b c once;
+      3. prisms of one layer that share two columns divide the side between them over the same diagonal;
+      4. two different triangles of one layer, or of two neighbouring layers, have nothing in common but shared corners or one shared side.
+    All of this is decided exactly, without a tolerance.
+    Prisms of one layer then meet in whole sides, edges or columns, and prisms of neighbouring layers in whole triangles, edges or
+    corners. Anything else returns False and the generic search runs.
+    """
+    if len(np.unique(y, axis=0)) != len(y):
+        return False
+    for axis in range(3):
+        levels, level = np.unique(y[:, axis], return_inverse=True)
+        at = level.reshape(-1)[t]
+        low = at.min(axis=1)
+        if len(levels) < 2 or np.any(at.max(axis=1) != low + 1):
+            continue
+        points, column = np.unique(y[:, [k for k in range(3) if k != axis]], axis=0, return_inverse=True)
+        columns = column.reshape(-1)[t]
+        order = np.argsort(columns, axis=1, kind='stable')
+        columns = np.take_along_axis(columns, order, axis=1)
+        upper = np.take_along_axis(at, order, axis=1) - low[:, None]
+        same = columns[:, 1:] == columns[:, :-1]
+        if np.any(same.sum(axis=1) != 1):
+            continue
+        rows = np.arange(len(t))
+        first = same.argmax(axis=1)                  # the column with both ends is at places first and first + 1
+        if np.any(upper[rows, first] == upper[rows, first + 1]):
+            continue
+        keep = np.ones(columns.shape, dtype=bool)
+        keep[rows, first + 1] = False
+        three = columns[keep].reshape(-1, 3)
+        state = upper[keep].reshape(-1, 3)
+        state[rows, first] = 2                       # 0 lower end only, 1 upper end only, 2 both
+        prism = np.column_stack([low, three])
+        sort = np.lexsort((*prism.T[::-1],))
+        prism, state = prism[sort], state[sort]
+        if len(t) % 3 or np.any(prism[::3] != prism[1::3]) or np.any(prism[::3] != prism[2::3]):
+            continue
+        if len(prism) > 3 and np.any(np.all(prism[3::3] == prism[:-3:3], axis=1)):
+            continue
+        prism = prism[::3]
+        state = state.reshape(-1, 3, 3)
+        # Counting upper ends: a has (0 0 2), b (0 2 1), c (2 1 1) over the three cells in that order.
+        cells = np.argsort((state == 1).sum(axis=2), axis=1, kind='stable')
+        state = np.take_along_axis(state, cells[:, :, None], axis=1)
+        code = state[:, 0] * 9 + state[:, 1] * 3 + state[:, 2]
+        wanted = (2, 7, 22)                          # a, b and c
+        if np.any(np.sort(code, axis=1) != wanted):
+            continue
+        place = np.searchsorted(wanted, code)        # 0, 1, 2: the place of each column in the order of its prism
+        # The diagonal of a side goes from the lower end of its earlier column to the upper end of the later one.
+        sides, turned = [], []
+        for i, j in ((0, 1), (0, 2), (1, 2)):        # columns rise within a row
+            sides.append(prism[:, [0, 1 + i, 1 + j]])
+            turned.append(place[:, i] < place[:, j])
+        sides, side = np.unique(np.concatenate(sides), axis=0, return_inverse=True)
+        side, turned = side.reshape(-1), np.concatenate(turned)
+        count, ahead = np.bincount(side, minlength=len(sides)), np.bincount(side, weights=turned, minlength=len(sides))
+        if np.any((ahead != 0) & (ahead != count)):
+            continue
+        _check_cancel(cancel)
+        flat, kind = np.unique(prism[:, 1:], axis=0, return_inverse=True)
+        kind = kind.reshape(-1)
+        layers = [set(kind[prism[:, 0] == k].tolist()) for k in range(len(levels) - 1)]
+        layers = [one | two for one, two in zip(layers, [*layers[1:], set()])]
+        pairs = _flat_misfits(points, flat, cancel)
+        if not any(a in layer and b in layer for a, b in pairs for layer in layers):
+            return True
+    return False
+
+
+def _flat_misfits(points, triangles, cancel):
+    """Pairs of triangles that have more in common than shared corners or one shared side. Decided exactly.
+
+    Two triangles fit if one has a side with the other one not inside of it (they then meet on the line of that side at most), and what the side
+    and the other triangle have in common on that line is nothing, one corner of both, or a whole side of both."""
+    nodes = triangles.copy()
+    turn = _turns(*points[nodes].transpose(1, 0, 2))
+    nodes[turn < 0] = nodes[turn < 0][:, [0, 2, 1]]
+    p = points[nodes]
+    low, high = p.min(axis=1), p.max(axis=1)
+    found = [(i, i) for i in np.flatnonzero(turn == 0).tolist()]
+    for start in range(0, len(p), 256):
+        _check_cancel(cancel)
+        a = slice(start, start + 256)
+        i, j = np.nonzero(np.all((low[a, None] <= high[None]) & (high[a, None] >= low[None]), axis=2))
+        i += start
+        i, j = i[i < j], j[i < j]
+        fits = np.zeros(len(i), dtype=bool)
+        for one, two in ((i, j), (j, i)):
+            for k in range(3):
+                m = (k + 1) % 3
+                a, b = p[one, k], p[one, m]
+                ends = (nodes[two] == nodes[one, k][:, None]) | (nodes[two] == nodes[one, m][:, None])
+                side = np.zeros(ends.shape, dtype=np.int64)          # of the corners: 1 inside, 0 on the line, -1 outside
+                for n in range(3):
+                    rows = np.flatnonzero(~ends[:, n])
+                    side[rows, n] = _turns(a[rows], b[rows], p[two[rows], n])
+                # Places on the line, along a coordinate that changes on it.
+                axis = (a[:, 0] == b[:, 0]).astype(np.int64)
+                rows = np.arange(len(one))
+                ends = np.sort(np.stack([a[rows, axis], b[rows, axis]]), axis=0)
+                place = np.take_along_axis(p[two], axis[:, None, None], axis=2)[:, :, 0]
+                first = np.where(side == 0, place, np.inf).min(axis=1)
+                last = np.where(side == 0, place, -np.inf).max(axis=1)
+                fits |= np.all(side <= 0, axis=1) & ((last <= ends[0]) | (first >= ends[1]) | ((first == ends[0]) & (last == ends[1])))
+        found += list(zip(i[~fits].tolist(), j[~fits].tolist()))
+    return found
+
+
+def _turns(a, b, c):
+    """The sign of the turn a, b, c for rows of points in a plane, exact for the numbers as given."""
+    with np.errstate(over='ignore', invalid='ignore', under='ignore'):
+        left, right = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]), (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+        turn = left - right
+        sure = np.abs(turn) > 4 * np.finfo(float).eps * (np.abs(left) + np.abs(right)) + 1e-290
+    flat = ((b[:, 0] == a[:, 0]) | (c[:, 1] == a[:, 1])) & ((b[:, 1] == a[:, 1]) | (c[:, 0] == a[:, 0]))
+    out = np.where(sure & np.isfinite(turn), np.sign(turn), 0).astype(np.int64)
+    for i in np.flatnonzero(~(sure & np.isfinite(turn)) & ~flat):
+        (ax, ay), (bx, by), (cx, cy) = (map(Fraction, v[i].tolist()) for v in (a, b, c))
+        exact = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        out[i] = (exact > 0) - (exact < 0)
+    return out
+
+
 def _generic_overlap_check(y, t, p, cancel):
     planes = [_tet_planes(cell) for cell in p]
     low, high = p.min(axis=1), p.max(axis=1)
@@ -537,8 +673,10 @@ def _generic_overlap_check(y, t, p, cancel):
         active.append(i)
 
 
-def validate_cells(x, t, *, cancel=None):
-    """Validate connected conforming positive tet4 cells; return outward facets."""
+def validate_cells(x, t, *, cancel=None, layers=False):
+    """Validate connected conforming positive tet4 cells; return outward facets.
+
+    With ``layers`` the proof for cells in layers is tried before the search over pairs."""
     y, t = _normalized_mesh(x, t)
     p = y[t]
     d = p[:, 1:] - p[:, :1]
@@ -581,7 +719,7 @@ def validate_cells(x, t, *, cancel=None):
     # All incidence, manifold, orientation and Jacobian checks above have
     # passed. The certificate only replaces the pairwise overlap search; any
     # doubt returns False and the protected generic search below runs unchanged.
-    if not _certify_cartesian_kuhn(y, t, cancel):
+    if not _certify_cartesian_kuhn(y, t, cancel) and not (layers and _certify_layers(np.asarray(x, dtype=float), t, cancel)):
         _generic_overlap_check(y, t, p, cancel)
     exterior.sort(key=lambda face: tuple(sorted(face)))
     return np.asarray(exterior, dtype=np.int64).reshape(-1, 3)

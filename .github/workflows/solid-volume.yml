@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/solid-volume.yml'
       - 'src/anymesher/volume.py'
+      - 'src/anymesher/plate_joint.py'
+      - 'tests/test_plate_joint*.py'
       - 'src/anymesher/structured_box.py'
       - 'src/anymesher/regional_mapped.py'
       - 'tests/test_structured_box.py'
@@ -30,7 +32,7 @@ permissions:
 env:
   # One immutable owner identity feeds both validation and checkout. Dispatch
   # always validates its supplied input; PRs use the locally tested candidate.
-  CANDIDATE_GEOMETRY_REF: ${{ github.event_name == 'pull_request' && '33dfbaad89a76dd9e925fd6c628602213ce8c2b8' || inputs.geometry_ref }}
+  CANDIDATE_GEOMETRY_REF: ${{ github.event_name == 'pull_request' && 'c9071a7d8c88d467c00e6b29ba25cb2bafb90c08' || inputs.geometry_ref }}
   OMP_NUM_THREADS: '1'
   OPENBLAS_NUM_THREADS: '1'
   MKL_NUM_THREADS: '1'
@@ -80,7 +82,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: audunarn/ANYsolid
-          ref: 06f3276d9207376316502aca651c3455db984104
+          ref: a157b2a9dc2355291bdbe38a9729fbd8dc0e98f9
           path: .ecosystem/ANYsolid
           persist-credentials: false
       - name: Build candidate owner and consumer wheels
@@ -106,7 +108,7 @@ jobs:
           python -I -m pytest -q -o pythonpath= tests/test_workflow2_native_operations.py --junitxml=native-kernels.xml
           python -I -c "import xml.etree.ElementTree as E; t=E.parse('native-kernels.xml'); cases=t.findall('.//testcase'); assert len(cases)==2; assert all(c.find(k) is None for c in cases for k in ('failure','error','skipped')); assert all(int(s.get(k,'0'))==0 for s in t.findall('.//testsuite') for k in ('failures','errors','skipped'))"
       - name: Installed consumer and controlled process contracts
-        run: python -I -m pytest -q -o pythonpath= tests/test_structured_box.py tests/test_regional_mapped_arc.py tests/test_volume_mesh.py tests/test_volume_process.py tests/test_volume_consumer.py tests/test_installed_volume_example.py --junitxml=volume-contracts.xml
+        run: python -I -m pytest -q -o pythonpath= tests/test_structured_box.py tests/test_regional_mapped_arc.py tests/test_volume_mesh.py tests/test_volume_process.py tests/test_volume_consumer.py tests/test_plate_joint.py tests/test_plate_joint_stress.py tests/test_installed_volume_example.py --junitxml=volume-contracts.xml
       - run: python -m pip check
       - name: Retain candidate artifacts and diagnostics
         if: always()

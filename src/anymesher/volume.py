@@ -103,6 +103,17 @@ def _groups(groups, ids, name):
     return MappingProxyType(out)
 
 
+@dataclass(frozen=True, slots=True)
+class JointSurface:
+    """Owner of an outer triangle of a joined body of plates, which is not stored in a model: surface ``number`` of the
+    ``anygeometry.joined_plates.JoinedPlates`` with this signature, and its plate, kind and box side."""
+    signature: str
+    number: int
+    plate: str
+    kind: str
+    side: str | None
+
+
 @dataclass(frozen=True, init=False, eq=False)
 class VolumeMesh:
     """Owned immutable connected tet4 mesh with a complete outward exterior.
@@ -134,7 +145,7 @@ class VolumeMesh:
             raise InvalidVolumeMesh("only SI metre, geometry_order=1 tet4 meshes are supported")
         x = _array(coordinates, float)
         t = _integers(cells, 'cells')
-        exterior = validate_cells(x, t, cancel=_cancel)
+        exterior = validate_cells(x, t, cancel=_cancel, layers=_of_joint(face_owners))
         if boundary_facets is not None:
             f = _integers(boundary_facets, 'boundary_facets', exterior.shape)
             if {tuple(sorted(row)) for row in f} != {tuple(sorted(row)) for row in exterior}:
@@ -153,9 +164,11 @@ class VolumeMesh:
         if any(isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) for k in owners) or set(owners) != set(map(int, bi)):
             raise InvalidVolumeMesh('exactly one source face owner is required per boundary external ID')
         from anygeometry.identity import EntityHandle
-        if any(not isinstance(h, EntityHandle) or h.kind != 'face' for h in owners.values()):
+        if all(type(h) is JointSurface for h in owners.values()):
+            _check_joint_surfaces(owners.values())
+        elif any(not isinstance(h, EntityHandle) or h.kind != 'face' for h in owners.values()):
             raise InvalidVolumeMesh('boundary owners must be source face EntityHandles')
-        if len({h.model_id for h in owners.values()}) != 1:
+        elif len({h.model_id for h in owners.values()}) != 1:
             raise InvalidVolumeMesh('face owners must belong to one source model')
         if provenance is not None and not isinstance(provenance, Mapping):
             raise InvalidVolumeMesh('provenance must be a JSON-compatible mapping')
@@ -168,6 +181,24 @@ class VolumeMesh:
                       provenance=_freeze(provenance or {}))
         for name, value in values.items():
             object.__setattr__(self, name, value)
+
+
+def _of_joint(owners):
+    """Whether the owners are surfaces of a joined body: such a mesh is in layers."""
+    return isinstance(owners, Mapping) and len(owners) > 0 and all(type(h) is JointSurface for h in owners.values())
+
+
+def _check_joint_surfaces(owners):
+    """Owners of one joined body: one signature, and one plate, kind and side for each surface number."""
+    owners = list(owners)
+    for h in owners:
+        if (not isinstance(h.signature, str) or not h.signature or type(h.number) is not int or h.number < 0
+                or not isinstance(h.plate, str) or not h.plate or type(h.kind) is not str or h.kind not in ('top', 'bottom', 'edge', 'cut')
+                or (h.side is not None) != (h.kind == 'cut') or type(h.side) not in (str, type(None)) or h.side not in (None, 'xm', 'xp', 'ym', 'yp', 'zm', 'zp')):
+            raise InvalidVolumeMesh('a joint surface is malformed')
+    surfaces = set(owners)
+    if len({h.signature for h in surfaces}) != 1 or len({h.number for h in surfaces}) != len(surfaces):
+        raise InvalidVolumeMesh('joint surfaces must belong to one joined body')
 
 
 def validate_volume_mesh(mesh, snapshot, *, boundary_tolerance):
@@ -184,6 +215,8 @@ def validate_volume_mesh(mesh, snapshot, *, boundary_tolerance):
     except AttributeError as exc:
         raise InvalidVolumeMesh('object does not implement the VolumeMesh protocol') from exc
     mesh = checked
+    if _of_joint(mesh.face_owners):
+        raise InvalidVolumeMesh('the mesh is of a joined body of plates, not of a solid region: use validate_plate_joint_mesh')
     expected_source = dict(source_model_id=source.model_id, source_revision=source.revision,
                            source_region_id=source.region_id, source_signature=source.signature)
     if any(mesh.provenance.get(key) != value for key, value in expected_source.items()):

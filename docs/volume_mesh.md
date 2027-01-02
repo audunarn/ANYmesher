@@ -1,5 +1,7 @@
 # Convex-prism volume mesh development API
 
+Joints of flat plates have their own entry: see `PLATE_JOINT_MESH.md`.
+
 `VolumeMesh` is a separate immutable tet4 sibling of the existing shell `Mesh`.
 This is Workflow 2 development work, not volume-provider qualification or release
 approval. The canonical geometry handoff is ANYgeometry's
@@ -51,7 +53,8 @@ groups, SI units, first geometry order and frozen JSON-compatible provenance.
 Connectivity contains zero-based rows. All groups contain external IDs. The
 complete outward exterior is mandatory; partial exterior lists are refused.
 `face_owners` maps each boundary external ID to exactly one owner-bound
-ANYgeometry face handle. Source groups can overlap; every selection is preserved
+ANYgeometry face handle; in a mesh of `mesh_plate_joint` it holds `JointSurface` records of one joined
+body instead, never both. Code that reads owners must check which. Source groups can overlap; every selection is preserved
 without duplicating an ownership assignment. Arrays own immutable byte-backed
 storage and cannot have their WRITEABLE flag re-enabled. No consumer import or
 dependency is required.

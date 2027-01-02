@@ -105,8 +105,9 @@ from .mesh import Coupling, Mesh
 from .volume import (
     VolumeMesh, VolumeMeshError, VolumeBackendUnavailable,
     UnsupportedVolumeGeometry, InvalidVolumeMesh, VolumeMeshingTimeout,
-    VolumeMeshingCancelled, generate_volume_mesh, validate_volume_mesh,
+    VolumeMeshingCancelled, generate_volume_mesh, validate_volume_mesh, JointSurface,
 )
+from .plate_joint import PlateJointRefused, mesh_plate_joint, validate_plate_joint_mesh
 from .structured_box import generate_structured_box_mesh
 from .prepared_current_associations import (
     PREPARED_CURRENT_ASSOCIATIONS_CREATED_UV_SCHEMA,
@@ -400,6 +401,7 @@ __all__ = [
     "UnsupportedVolumeGeometry", "InvalidVolumeMesh", "VolumeMeshingTimeout",
     "VolumeMeshingCancelled", "generate_volume_mesh", "validate_volume_mesh",
     "generate_structured_box_mesh",
+    "JointSurface", "PlateJointRefused", "mesh_plate_joint", "validate_plate_joint_mesh",
     "validate_prepared_current_component_associations",
     "validate_material_source_transfer_for_mesh",
     "publish_model_closure_mesh_to_source",
