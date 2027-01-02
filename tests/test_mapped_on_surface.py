@@ -370,7 +370,7 @@ def test_a_wall_swept_far_aslant_is_met(reach, vector, turns, split, across, alo
         warnings.simplefilter("error")
         fitted = _fit(surface, grid, quadratic)
     assert _off_profile(oval, vector, _nodes(fitted, quadratic), 0.0, 1.0).max() < 1.0e-14
-    assert np.abs(fitted[..., 2] - grid[..., 2]).max() < 1.0e-14        # none goes along the extrusion
+    assert np.abs(_nodes(fitted - grid, quadratic)[:, 2]).max() < 1.0e-14        # none goes along the extrusion
     assert _least(oval, vector, grid, quadratic) < 0.0 or _least(oval, vector, fitted, quadratic) > 0.0
 
 
