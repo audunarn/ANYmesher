@@ -341,19 +341,34 @@ def test_a_coarse_oval_wall_is_not_taken_for_one_that_turns_back():
     (2.0, (1.0, 0.0, 0.5), (0.13, 0.38), 0.08), (2.0, (1.0, 0.75, 0.4), (0.13, 0.38), 0.92),
     (0.25, (1.0, 0.75, 0.4), (0.9, 1.1), 0.08), (1.0, (1.0, 0.0, 0.2), (0.13, 0.38), 0.92)))
 @pytest.mark.parametrize("across,along", ((8, 4), (16, 12)))
-def test_a_wall_swept_far_aslant_is_met_or_left_with_a_warning(reach, vector, turns, split, across, along, quadratic):
-    """Never a place off the surface, and no element that was sound before is turned over."""
+def test_a_wall_swept_far_aslant_is_met(reach, vector, turns, split, across, along, quadratic):
+    """Every node is on the surface, and no element that was sound before is turned over."""
     oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, reach, 0.0),
                             turns[0] * math.tau, (turns[1] - turns[0]) * math.tau)
     surface, grid = _wall(oval, vector, 0.0, 1.0, split, across, along)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         fitted = _fit(surface, grid, quadratic)
-    if caught:
-        assert fitted is grid and "may not lie on its ExtrudedSurface" in str(caught[0].message)
+    assert _off_profile(oval, vector, _nodes(fitted, quadratic), 0.0, 1.0).max() < 1.0e-14
+    assert _least(oval, vector, grid, quadratic) < 0.0 or _least(oval, vector, fitted, quadratic) > 0.0
+
+
+@pytest.mark.parametrize("surface", ("pipe", "oval"))
+def test_the_middles_of_quadratic_elements_have_no_say(surface):
+    if surface == "pipe":
+        profile = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.3, 1.5)
+        _, grid = _wall(profile, (0.0, 0.0, 2.0), 0.0, 1.0, 0.3)
+        surface = Cylinder((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), 1.0, 2.0)
     else:
-        assert _off_profile(oval, vector, _nodes(fitted, quadratic), 0.0, 1.0).max() < 1.0e-14
-        assert _least(oval, vector, grid, quadratic) < 0.0 or _least(oval, vector, fitted, quadratic) > 0.0
+        profile = BezierDirectrix(((0.0, 0.0, 0.0), (1.0, 1.9, 0.0), (2.0, 0.0, 0.0)))
+        surface, grid = _wall(profile, (0.0, 0.0, 2.0), 0.0, 1.0, 0.3)
+    other = grid.copy()
+    other[1::2, 1::2] = other[1::2, 1::2] * 0.5 + 0.4
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        first, second = _fit(surface, grid, True), _fit(surface, other, True)
+    assert first is not grid and second is not other
+    assert np.array_equal(_nodes(first, True), _nodes(second, True))
 
 
 def _least(oval, vector, grid, quadratic):
@@ -400,6 +415,22 @@ def _leaning_wall(high, start, turn, split, vector, lift, across, along, before,
     v = np.linspace(0.0, 1.0, step * along + 1)[:, None]
     grid = mapped.coons_grid(lower, lower[-1] + v * (upper[-1] - lower[-1]), upper, lower[0] + v * (upper[0] - lower[0]))
     return oval, ExtrudedSurface(oval, vector, v_range=(-0.5, 1.5)), grid
+
+
+@pytest.mark.parametrize("quadratic", (False, True))
+@pytest.mark.parametrize("away", (0.0, 1.0e4, 1.0e5))
+@pytest.mark.parametrize("across,along", ((6, 4), (16, 12)))
+def test_a_curved_wall_far_from_the_origin_is_met(away, across, along, quadratic):
+    """The steps end at the rounding of the coordinates, and the middle of a quadratic element is not looked for."""
+    at = np.array((away, -away, 0.0))
+    for middle in ((0.9, 0.5, 0.0), (1.0, 1.9, 0.0)):
+        profile = BezierDirectrix(tuple(tuple(at + p) for p in ((0.0, 0.0, 0.0), middle, (2.0, 0.0, 0.0))))
+        surface, grid = _wall(profile, (0.0, 0.0, 2.0), 0.0, 1.0, 0.3, across, along)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            fitted = _fit(surface, grid, quadratic)
+        assert fitted is not grid
+        assert _off_profile(profile, (0.0, 0.0, 2.0), _nodes(fitted, quadratic), 0.0, 1.0).max() < 1.0e-14 + 1.0e-15 * away
 
 
 def test_an_element_that_turns_over_between_its_nodes_is_not_made():
