@@ -15,7 +15,6 @@ import numpy as np
 from anygeometry.extrusions import EllipseDirectrix
 from anygeometry.surfaces import Cone, Cylinder, ExtrudedSurface
 
-from ._mapped_fold import grid_folds
 from ._support_departure import _support
 
 __all__ = ["fit_to_surface"]
@@ -34,7 +33,7 @@ class _Unsure(Exception):
 def _round(surface, grid: np.ndarray):
     """``(move, normal, reach)`` of a grid and a cylinder or cone.
 
-    The way of each point to the surface, and for those inside the direction square to it and the most allowed.
+    The way of each point to the surface and the direction square to it, and for those inside the most allowed.
     """
     offset = grid - surface.origin
     along = offset @ surface.axis
@@ -48,7 +47,7 @@ def _round(surface, grid: np.ndarray):
     outward = np.divide(outward, radius[..., None], out=np.zeros_like(outward), where=radius[..., None] > 0.0)
     normal = (outward - slope * surface.axis) / length
     move = -off[..., None] * normal
-    return np.where(radius[..., None] > 0.0, move, off[..., None] * surface.axis), normal[_INSIDE], _FAR_ROUND * (
+    return np.where(radius[..., None] > 0.0, move, off[..., None] * surface.axis), normal, _FAR_ROUND * (
         radius - off / length)[_INSIDE]
 
 
@@ -107,43 +106,61 @@ def _extruded(surface, grid: np.ndarray):
     far = _FAR_EXTRUDED * size
     if np.max(np.abs(t[_INSIDE] - guess) * np.sqrt(speed)) > 2.0 * far:
         raise _Unsure("their nearest places are far along its profile")
-    normal = np.cross(first, vector)
-    return place - flat, normal / np.linalg.norm(normal, axis=-1)[..., None], far
+    normal = np.cross(directrix.derivative(t), vector)
+    length = np.linalg.norm(normal, axis=-1)[..., None]
+    return place - flat, np.divide(normal, length, out=np.zeros_like(normal), where=length > 0.0), far
 
 
-def _slopes() -> np.ndarray:
-    """Derivatives of the shape functions of the 8-node element, ``(2, 9, 8)``, at its middle and its nodes."""
-    x, y = (np.array(at, dtype=float)[:, None] for at in (
-        (0, -1, 1, 1, -1, 0, 1, 0, -1), (0, -1, -1, 1, 1, -1, 0, 1, 0)))
-    a, b = np.array((-1.0, 1.0, 1.0, -1.0)), np.array((-1.0, -1.0, 1.0, 1.0))
-    along = 0.25 * a * (1 + b * y) * (2 * a * x + b * y)
-    aside = 0.25 * b * (1 + a * x) * (2 * b * y + a * x)
-    return np.stack((
-        np.hstack((along, -x * (1 - y), 0.5 * (1 - y * y), -x * (1 + y), -0.5 * (1 - y * y))),
-        np.hstack((aside, -0.5 * (1 - x * x), -y * (1 + x), 0.5 * (1 - x * x), -y * (1 - x)))))
+def _shapes(count: int, quadratic: bool) -> np.ndarray:
+    """Shape functions of the 4- or 8-node element and their derivatives, ``(3, places, nodes)``.
 
-
-_SLOPES = _slopes()
-
-
-def _normals(grid: np.ndarray) -> np.ndarray:
-    """Normals ``(3, 9, n)`` of the 8-node elements of a grid at their middles and nodes."""
-    nu, nv = grid.shape[:2]
-    nodes = np.stack([grid[i:nu - 2 + i:2, j:nv - 2 + j:2] for i, j in (
-        (0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))])
-    (ax, ay, az), (bx, by, bz) = np.moveaxis((_SLOPES @ nodes.reshape(8, -1)).reshape(2, 9, -1, 3), -1, 1)
-    return np.stack((ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx))
-
-
-def _turned_over(before: np.ndarray, after: np.ndarray) -> bool:
-    """Whether a sound 8-node element of a grid turns over, in part or as a whole.
-
-    The middles of the elements hold no nodes, so they are not looked at.
+    At ``count`` times ``count`` places evenly over the element, its edges included.
     """
-    old, new = _normals(before), _normals(after)
-    sound = np.sum(old * old[:, :1], axis=0) > 0.0
-    kept = (np.sum(new * new[:, :1], axis=0) > 0.0) & (np.sum(new * old, axis=0) > 0.0)
-    return bool(np.any(sound.all(axis=0) & ~kept.all(axis=0)))
+    x, y = (at.reshape(-1, 1) for at in np.meshgrid(*2 * (np.linspace(-1.0, 1.0, count),), indexing="ij"))
+    a, b = np.array((-1.0, 1.0, 1.0, -1.0)), np.array((-1.0, -1.0, 1.0, 1.0))
+    p, q = 1.0 + a * x, 1.0 + b * y
+    if not quadratic:
+        return 0.25 * np.stack((p * q, a * q, b * p))
+    s, t = 0.5 * (1.0 - x * x), 0.5 * (1.0 - y * y)
+    return np.stack((
+        np.hstack((0.25 * p * q * (p + q - 3.0), s * (1 - y), t * (1 + x), s * (1 + y), t * (1 - x))),
+        np.hstack((0.25 * a * q * (2 * p + q - 3.0), -x * (1 - y), t, -x * (1 + y), -t)),
+        np.hstack((0.25 * b * p * (2 * q + p - 3.0), -s, -y * (1 + x), s, -y * (1 - x)))))
+
+
+# The nodes of an element in its grid, and the places looked at: an 8-node element can turn over between its nodes.
+_ELEMENTS = {
+    False: (1, ((0, 0), (1, 0), (1, 1), (0, 1)), _shapes(3, False)),
+    True: (2, ((0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1)), _shapes(5, True))}
+
+
+def _facing(grid: np.ndarray, normal: np.ndarray, quadratic: bool) -> np.ndarray:
+    """How the elements of a grid lie to the normal of the surface, at places all over each.
+
+    Their own normal there times that of the surface, which is taken between its values at the nodes.
+    """
+    step, nodes, shapes = _ELEMENTS[quadratic]
+    nu, nv = (size - step for size in grid.shape[:2])
+    points, normals = (np.stack([part[i:nu + i:step, j:nv + j:step] for i, j in nodes]).reshape(len(nodes), -1)
+                       for part in (grid, normal))
+    along, aside = shapes[1:] @ points
+    (ax, ay, az), (bx, by, bz), (nx, ny, nz) = (
+        np.moveaxis(part.reshape(len(part), -1, 3), -1, 0) for part in (along, aside, shapes[0] @ normals))
+    return (ay * bz - az * by) * nx + (az * bx - ax * bz) * ny + (ax * by - ay * bx) * nz
+
+
+def _turned_over(before: np.ndarray, after: np.ndarray, normal: np.ndarray, quadratic: bool) -> bool:
+    """Whether an element of a grid that lies the right way round at a place no longer does.
+
+    Each is compared with the surface there. Neighbours, and the corners
+    of one element, can rightly differ by more than a right angle on a coarse
+    grid, so they are not compared with each other.
+    """
+    old, new = _facing(before, normal, quadratic), _facing(after, normal, quadratic)
+    if old.sum() < 0.0:
+        old, new = -old, -new
+    least = 1.0e-12 * old.max()
+    return bool(np.any((old > least) & (new <= least)))
 
 
 def fit_to_surface(geometry, face_id: int, grid: np.ndarray, quadratic: bool = False) -> np.ndarray:
@@ -183,7 +200,7 @@ def _fitted(surface, grid: np.ndarray, tolerance, quadratic: bool) -> np.ndarray
     sides = max(float(side.max()) for side in (off[0], off[-1], off[:, 0], off[:, -1]))
     # Large coordinates along the surface cost nothing, those across it do.
     origin = np.abs(surface.directrix.origin if extruded else surface.origin)
-    rounding = _ROUNDING * np.sum(np.abs(normal) * (np.abs(grid[_INSIDE]) + origin), axis=-1).max()
+    rounding = _ROUNDING * np.sum(np.abs(normal[_INSIDE]) * (np.abs(grid[_INSIDE]) + origin), axis=-1).max()
     off = off[_INSIDE]
     if quadratic:       # the middle of an element has no node
         off[::2, ::2] = 0.0
@@ -195,6 +212,6 @@ def _fitted(surface, grid: np.ndarray, tolerance, quadratic: bool) -> np.ndarray
         raise _Unsure(f"they are up to {off.max():.3g} off it")
     moved = grid.copy()
     moved[_INSIDE] += move[_INSIDE]
-    if _turned_over(grid, moved) if quadratic else grid_folds(moved):
+    if _turned_over(grid, moved, normal, quadratic):
         raise _Unsure("the mesh would fold there")
     return moved

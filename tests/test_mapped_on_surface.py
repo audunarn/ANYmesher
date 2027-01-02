@@ -314,11 +314,16 @@ def _met(profile, first, last, split, across, quadratic, along=6):
         warnings.simplefilter("error")
         fitted = _fit(surface, grid, quadratic)
     assert fitted is not grid
+    assert _off_profile(profile, (0.0, 0.0, 2.0), _nodes(fitted, quadratic), first, last).max() < 1.0e-13
+
+
+def _nodes(grid, quadratic):
+    """The inner points that become nodes; the middle of a quadratic element does not."""
     nodes = np.zeros(grid.shape[:2], dtype=bool)
     nodes[1:-1, 1:-1] = True
     if quadratic:
         nodes[1::2, 1::2] = False
-    assert _off_profile(profile, (0.0, 0.0, 2.0), fitted[nodes], first, last).max() < 1.0e-13
+    return grid[nodes]
 
 
 def test_a_coarse_oval_wall_is_not_taken_for_one_that_turns_back():
@@ -347,45 +352,92 @@ def test_a_wall_swept_far_aslant_is_met_or_left_with_a_warning(reach, vector, tu
     if caught:
         assert fitted is grid and "may not lie on its ExtrudedSurface" in str(caught[0].message)
     else:
-        assert _off_profile(oval, vector, fitted[1:-1, 1:-1], 0.0, 1.0).max() < 1.0e-14
-        assert not quadratic or not np.any(_inverted(fitted) & ~_inverted(grid))
+        assert _off_profile(oval, vector, _nodes(fitted, quadratic), 0.0, 1.0).max() < 1.0e-14
+        assert _least(oval, vector, grid, quadratic) < 0.0 or _least(oval, vector, fitted, quadratic) > 0.0
 
 
-def _inverted(grid):
-    """Elements whose mapping turns over at one of 5 x 5 places, from the shape functions of the 8-node element."""
-    def place(nodes, x, y):
+def _least(oval, vector, grid, quadratic):
+    """The least area an element covers, signed by the normal of the oval wall there, at 17 x 17 places of each."""
+    def place(x, y):
         at = ((-1, -1), (1, -1), (1, 1), (-1, 1))
-        corners = sum(0.25 * (1 + a * x) * (1 + b * y) * (a * x + b * y - 1) * nodes[2 * ((a + 1) // 2)][2 * ((b + 1) // 2)]
-                      for a, b in at)
+        if not quadratic:
+            return sum(0.25 * (1 + a * x) * (1 + b * y) * nodes[(a + 1) // 2][(b + 1) // 2] for a, b in at)
+        corners = sum(0.25 * (1 + a * x) * (1 + b * y) * (a * x + b * y - 1) * nodes[a + 1][b + 1] for a, b in at)
         return corners + 0.5 * (1 - x * x) * ((1 - y) * nodes[1][0] + (1 + y) * nodes[1][2]) + 0.5 * (1 - y * y) * (
             (1 - x) * nodes[0][1] + (1 + x) * nodes[2][1])
 
-    def normal(nodes, x, y):
-        h = 1.0e-5
-        return np.cross(place(nodes, x + h, y) - place(nodes, x - h, y), place(nodes, x, y + h) - place(nodes, x, y - h))
+    step = 2 if quadratic else 1
+    nu, nv = (size - step for size in grid.shape[:2])
+    nodes = [[grid[i:nu + i:step, j:nv + j:step] for j in range(step + 1)] for i in range(step + 1)]
+    (wide, _, _), (_, high, _), (*_, up) = oval.u_vector, oval.v_vector, vector
+    h, least = 1.0e-5, []
+    for x in np.linspace(-1.0, 1.0, 17):
+        for y in np.linspace(-1.0, 1.0, 17):
+            area = np.cross(place(x + h, y) - place(x - h, y), place(x, y + h) - place(x, y - h)) / (4.0 * h * h)
+            at = place(x, y)
+            at = at - at[..., 2:] / up * np.asarray(vector)
+            along = np.stack((-wide / high * at[..., 1], high / wide * at[..., 0], 0.0 * at[..., 0]), axis=-1)
+            outward = np.cross(along, vector)
+            least.append(np.sum(area * outward, axis=-1) / np.linalg.norm(outward, axis=-1))
+    return np.min(least)
 
-    nu, nv = grid.shape[:2]
-    nodes = [[grid[i:nu - 2 + i:2, j:nv - 2 + j:2] for j in range(3)] for i in range(3)]
-    middle = normal(nodes, 0.0, 0.0)
-    return np.min([np.sum(normal(nodes, x, y) * middle, axis=-1) for x in np.linspace(-1, 1, 5)
-                   for y in np.linspace(-1, 1, 5)], axis=0) <= 0.0
+
+def _leaning_wall(high, start, turn, split, vector, lift, across, along, before, quadratic):
+    """A wall of few elements between two ends that are cut aslant, the upper one divided after ``before``."""
+    oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, high, 0.0), start, turn)
+    step, vector = 2 if quadratic else 1, np.asarray(vector)
+
+    def piece(low, top, count, end):
+        def at(t):
+            return oval.point(t) + (end + lift[end] * np.cos(start + turn * t))[:, None] * vector
+
+        t = np.linspace(low, top, 65)
+        length = np.append(0.0, np.cumsum(np.linalg.norm(np.diff(at(t), axis=0), axis=1)))
+        return at(np.interp(np.linspace(0.0, length[-1], step * count + 1), length, t))
+
+    lower = piece(0.0, 1.0, across, 0)
+    upper = np.concatenate((piece(0.0, split, before, 1), piece(split, 1.0, across - before, 1)[1:]))
+    v = np.linspace(0.0, 1.0, step * along + 1)[:, None]
+    grid = mapped.coons_grid(lower, lower[-1] + v * (upper[-1] - lower[-1]), upper, lower[0] + v * (upper[0] - lower[0]))
+    return oval, ExtrudedSurface(oval, vector, v_range=(-0.5, 1.5)), grid
 
 
-def test_an_element_turned_over_by_its_nodes_is_found():
+def test_an_element_that_turns_over_between_its_nodes_is_not_made():
+    vector = (2.0, -1.7, 2.3)
+    oval, surface, grid = _leaning_wall(0.39, 0.7, 3.6, 0.75, vector, (-0.21, -0.21), 5, 1, 1, True)
+    assert _least(oval, vector, grid, True) > 0.0
+    with pytest.warns(RuntimeWarning, match="the mesh would fold there"):
+        assert _fit(surface, grid, True) is grid
+
+
+def test_neighbours_at_more_than_a_right_angle_are_met():
+    vector = (-0.9, -0.6, 1.9)
+    oval, surface, grid = _leaning_wall(0.95, -4.6, 3.2, 0.75, vector, (0.22, -0.09), 2, 3, 1, False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fitted = _fit(surface, grid)
+    assert fitted is not grid
+    assert _least(oval, vector, fitted, False) > 0.0
+    assert _off_profile(oval, vector, _nodes(fitted, False), 0.0, 1.0).max() < 1.0e-14
+
+
+@pytest.mark.parametrize("quadratic,slight,far", ((True, 0.02, 0.08), (False, 0.1, 0.2)))
+def test_an_element_turned_over_by_its_nodes_is_found(quadratic, slight, far):
     from anymesher._surface_fit import _turned_over
 
     u = np.linspace(0.0, 1.0, 9)
     grid = np.stack((*np.meshgrid(u, u, indexing="ij"), np.zeros((9, 9))), axis=2)
-    assert not _turned_over(grid, grid) and not _inverted(grid).any()
-    for along, turned in ((0.02, False), (0.08, True)):         # a mid-side node, past a quarter of its side
-        moved = grid.copy()
-        moved[3, 4, 0] += along
-        assert _turned_over(grid, moved) is turned and _inverted(moved).any() == turned
-    assert not _turned_over(moved, moved)                       # it was so before
-    unused = grid.copy()
-    unused[3, 3] += 0.3                                         # the middle of an element
-    assert not _turned_over(grid, unused)
-    assert _turned_over(grid, grid * (-1.0, 1.0, 1.0))          # every element as a whole
+    for normal in ((0.0, 0.0, 1.0), (0.0, 0.0, -1.0)):
+        normal = np.broadcast_to(normal, grid.shape)
+        assert not _turned_over(grid, grid, normal, quadratic)
+        for along, turned in ((slight, False), (far, True)):    # mid-side nodes may go a quarter of a side
+            moved = grid.copy()
+            moved[3, 4, 0] += along
+            assert _turned_over(grid, moved, normal, quadratic) is turned
+        assert not _turned_over(moved, moved, normal, quadratic)        # it was so before
+        unused = grid.copy()
+        unused[3, 3] += 0.3                                     # the middle of a quadratic element
+        assert _turned_over(grid, unused, normal, quadratic) is not quadratic
 
 
 def _grid(model, face, size=0.2):
