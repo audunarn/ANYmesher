@@ -20,6 +20,7 @@ from ._support_departure import _support
 
 __all__ = ["fit_to_surface"]
 
+_INSIDE = (slice(1, -1), slice(1, -1))
 # A point no farther off than this many roundings of its coordinates is on the surface.
 _ROUNDING = 16.0 * np.finfo(float).eps
 # A point is moved at most this share of the radius there, and on an extrusion this share of the size of the face.
@@ -31,7 +32,10 @@ class _Unsure(Exception):
 
 
 def _round(surface, grid: np.ndarray):
-    """``(move, normal, reach)`` of a grid and a cylinder or cone: the way to the surface, its direction, the most allowed."""
+    """``(move, normal, reach)`` of a grid and a cylinder or cone.
+
+    The way of each point to the surface, and for those inside the direction square to it and the most allowed.
+    """
     offset = grid - surface.origin
     along = offset @ surface.axis
     outward = offset - along[..., None] * surface.axis
@@ -44,7 +48,8 @@ def _round(surface, grid: np.ndarray):
     outward = np.divide(outward, radius[..., None], out=np.zeros_like(outward), where=radius[..., None] > 0.0)
     normal = (outward - slope * surface.axis) / length
     move = -off[..., None] * normal
-    return np.where(radius[..., None] > 0.0, move, off[..., None] * surface.axis), normal, _FAR_ROUND * (radius - off / length)
+    return np.where(radius[..., None] > 0.0, move, off[..., None] * surface.axis), normal[_INSIDE], _FAR_ROUND * (
+        radius - off / length)[_INSIDE]
 
 
 def _extruded(surface, grid: np.ndarray):
@@ -61,8 +66,10 @@ def _extruded(surface, grid: np.ndarray):
     flat = grid - surface.extrusion_coordinate(grid)[..., None] * vector
     a, b, c, d = flat[:, 0], flat[-1], flat[:, -1], flat[0]
     # Between straight sides and two ends divided alike the filling is the surface.
-    if max(np.abs(c - a).max(), np.abs(b - b[0]).max(), np.abs(d - d[0]).max()) <= _ROUNDING * size:
-        return None
+    for first, second, along, other in ((a, c, b, d), (b, d, a, c)):
+        if max(np.abs(second - first).max(), np.abs(along - along[0]).max(),
+               np.abs(other - other[0]).max()) <= _ROUNDING * size:
+            return None
     nu, nv = grid.shape[:2]
     t = directrix.invert(np.concatenate((a, b[1:], c[-2::-1], d[-2::-1])))
     period = 2.0 * np.pi / abs(directrix.sweep_angle) if isinstance(directrix, EllipseDirectrix) else None
@@ -75,42 +82,59 @@ def _extruded(surface, grid: np.ndarray):
     t = ((1.0 - v) * a[:, None] + v * c[:, None] + (1.0 - u) * d + u * b - (
         (1.0 - u) * (1.0 - v) * a[0] + u * (1.0 - v) * a[-1] + u * v * c[-1] + (1.0 - u) * v * c[0]))
     for _ in range(40):
-        gap, first = directrix.point(t) - flat, directrix.derivative(t)
+        # The sides have their places; a profile may stand still at its end.
+        now = t[_INSIDE]
+        gap, first = directrix.point(now) - flat[_INSIDE], directrix.derivative(now)
         speed = np.sum(first * first, axis=-1)
         if not np.all(speed > 0.0):
             raise _Unsure("its profile stands still somewhere")
-        bend = speed + np.sum(gap * directrix.second_derivative(t), axis=-1)
+        bend = speed + np.sum(gap * directrix.second_derivative(now), axis=-1)
         step = np.sum(gap * first, axis=-1) / np.where(bend > 0.5 * speed, bend, speed)
         if np.max(np.abs(step) * np.sqrt(speed)) <= 1.0e-12 * size:
             break
-        t = t - step
-        if period is None:
-            t = np.clip(t, 0.0, 1.0)
+        t[_INSIDE] = now - step if period is not None else np.clip(now - step, 0.0, 1.0)
     else:
         raise _Unsure("their nearest places cannot be told")
     # Between neighbours the profile must take the short way.
-    place = gap + flat
+    place = directrix.point(t)
     for at, drawn in ((t, place), (t.T, np.swapaxes(place, 0, 1))):
         half, middle = 0.5 * (drawn[1:] - drawn[:-1]), directrix.point(0.5 * (at[1:] + at[:-1]))
         if np.any(np.linalg.norm(middle - drawn[:-1] - half, axis=-1) > np.linalg.norm(half, axis=-1) + 1.0e-6 * size):
             raise _Unsure("its profile turns back between neighbouring nodes")
     normal = np.cross(first, vector)
-    return gap, normal / np.linalg.norm(normal, axis=-1)[..., None], np.full(grid.shape[:2], _FAR_EXTRUDED * size)
+    return place - flat, normal / np.linalg.norm(normal, axis=-1)[..., None], _FAR_EXTRUDED * size
+
+
+def _slopes() -> np.ndarray:
+    """Derivatives of the shape functions of the 8-node element, ``(2, 9, 8)``, at its middle and its nodes."""
+    x, y = (np.array(at, dtype=float)[:, None] for at in (
+        (0, -1, 1, 1, -1, 0, 1, 0, -1), (0, -1, -1, 1, 1, -1, 0, 1, 0)))
+    a, b = np.array((-1.0, 1.0, 1.0, -1.0)), np.array((-1.0, -1.0, 1.0, 1.0))
+    along = 0.25 * a * (1 + b * y) * (2 * a * x + b * y)
+    aside = 0.25 * b * (1 + a * x) * (2 * b * y + a * x)
+    return np.stack((
+        np.hstack((along, -x * (1 - y), 0.5 * (1 - y * y), -x * (1 + y), -0.5 * (1 - y * y))),
+        np.hstack((aside, -0.5 * (1 - x * x), -y * (1 + x), 0.5 * (1 - x * x), -y * (1 - x)))))
+
+
+_SLOPES = _slopes()
 
 
 def _inverted(grid: np.ndarray) -> np.ndarray:
     """Which 8-node elements of a grid turn over at a corner, a mid-side or the middle."""
-    p = [grid[i:grid.shape[0] - 2 + i:2, j:grid.shape[1] - 2 + j:2]
-         for i, j in ((0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))]
-    normals = []
-    for x in (0.0, -1.0, 1.0):
-        for y in (0.0, -1.0, 1.0):
-            along = [0.25 * a * (1 + b * y) * (2 * a * x + b * y) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
-            along += [-x * (1 - y), 0.5 * (1 - y * y), -x * (1 + y), -0.5 * (1 - y * y)]
-            aside = [0.25 * b * (1 + a * x) * (2 * b * y + a * x) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
-            aside += [-0.5 * (1 - x * x), -y * (1 + x), 0.5 * (1 - x * x), -y * (1 - x)]
-            normals.append(np.cross(sum(w * q for w, q in zip(along, p)), sum(w * q for w, q in zip(aside, p))))
-    return np.min([np.sum(normal * normals[0], axis=-1) for normal in normals], axis=0) <= 0.0
+    nu, nv = grid.shape[:2]
+    nodes = np.stack([grid[i:nu - 2 + i:2, j:nv - 2 + j:2] for i, j in (
+        (0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))])
+    shape = nodes.shape[1:3]
+    (ax, ay, az), (bx, by, bz) = np.moveaxis((_SLOPES @ nodes.reshape(8, -1)).reshape(2, 9, -1, 3), -1, 1)
+    x, y, z = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+    return np.min(x * x[0] + y * y[0] + z * z[0], axis=0).reshape(shape) <= 0.0
+
+
+def _turned_over(before: np.ndarray, after: np.ndarray) -> bool:
+    """Whether an element is turned over that was not."""
+    found = _inverted(after)
+    return bool(np.any(found) and np.any(found & ~_inverted(before)))
 
 
 def fit_to_surface(geometry, face_id: int, grid: np.ndarray, quadratic: bool = False) -> np.ndarray:
@@ -144,19 +168,22 @@ def _fitted(surface, grid: np.ndarray, tolerance, quadratic: bool) -> np.ndarray
     if found is None:
         return grid
     move, normal, reach = found
-    off, inside = np.linalg.norm(move, axis=-1), (slice(1, -1), slice(1, -1))
+    off = np.linalg.norm(move, axis=-1)
     sides = max(float(side.max()) for side in (off[0], off[-1], off[:, 0], off[:, -1]))
     # Large coordinates along the surface cost nothing, those across it do.
     origin = np.abs(surface.directrix.origin if extruded else surface.origin)
-    rounding = _ROUNDING * np.sum(np.abs(normal) * (np.abs(grid) + origin), axis=-1).max()
-    if off[inside].max() <= max(2.0 * sides, rounding):
+    rounding = _ROUNDING * np.sum(np.abs(normal) * (np.abs(grid[_INSIDE]) + origin), axis=-1).max()
+    off = off[_INSIDE]
+    if quadratic:       # the middle of an element has no node
+        off[::2, ::2] = 0.0
+    if off.max() <= max(2.0 * sides, rounding):
         return grid
     if not sides <= tolerance.effective_length(float(np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0)))):
         raise _Unsure(f"its sides are up to {sides:.3g} off it themselves")
-    if not np.all(off[inside] <= reach[inside]):
-        raise _Unsure(f"they are up to {off[inside].max():.3g} off it")
+    if not np.all(off <= reach):
+        raise _Unsure(f"they are up to {off.max():.3g} off it")
     moved = grid.copy()
-    moved[inside] += move[inside]
-    if grid_folds(moved) or quadratic and np.any(_inverted(moved) & ~_inverted(grid)):
+    moved[_INSIDE] += move[_INSIDE]
+    if grid_folds(moved) or quadratic and _turned_over(grid, moved):
         raise _Unsure("the mesh would fold there")
     return moved

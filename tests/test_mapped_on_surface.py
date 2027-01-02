@@ -259,6 +259,28 @@ def test_an_extrusion_is_met_nearby_on_its_own_piece(name):
     assert _fit(surface, even) is even
 
 
+def test_a_profile_that_stands_still_at_its_end_is_met():
+    directrix = BezierDirectrix(((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.8, 0.0), (2.0, 0.0, 0.0)))
+    surface, grid = _wall(directrix, (0.0, 0.0, 3.0), 0.0, 1.0, 0.35)
+    fitted = _fit(surface, grid)
+    assert _off_profile(directrix, (0.0, 0.0, 3.0), grid[1:-1, 1:-1], 0.0, 1.0).max() > 1.0e-4
+    assert _off_profile(directrix, (0.0, 0.0, 3.0), fitted[1:-1, 1:-1], 0.0, 1.0).max() < 1.0e-13
+
+
+@pytest.mark.parametrize("turned", (False, True))
+def test_a_wall_between_straight_ends_is_known_from_its_sides(monkeypatch, turned):
+    """Whichever side its loop begins with, no point inside is looked up."""
+    surface, grid = _wall(_hairpin(0.5), (0.0, 0.0, 2.0), 0.1, 0.9)
+    grid = np.swapaxes(grid, 0, 1)[::-1] if turned else grid
+    monkeypatch.setattr(BezierDirectrix, "point", None)
+    assert _fit(surface, grid) is grid
+
+
+def test_the_middle_of_a_single_quadratic_element_is_no_node():
+    surface, grid = _wall(_hairpin(0.05), (0.0, 0.0, 2.0), 0.05, 0.3, 0.35, across=2, along=2)
+    assert _fit(surface, grid, True) is grid and _fit(surface, grid) is not grid
+
+
 @pytest.mark.parametrize("quadratic", (False, True))
 @pytest.mark.parametrize("reach,vector,turns,split", (
     (2.0, (1.0, 0.0, 0.5), (0.13, 0.38), 0.08), (2.0, (1.0, 0.75, 0.4), (0.13, 0.38), 0.92),

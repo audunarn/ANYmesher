@@ -4,8 +4,8 @@
 
 - Nodes inside a mapped face on a cylinder, cone or extrusion now lie on that surface. They were filled in from the four
   sides alone, which is a little off where an end is cut aslant or is divided in two by another member, and where a
-  refinement zone divides opposite sides differently. **Such meshes change by what they were off**, mid-side nodes
-  included: 0.63 mm on a pipe panel of radius 2 m with one divided end, at 0.2 m elements; 0.3, 1.8 and 6.3 mm on a
+  refinement zone divides opposite sides differently. **Such meshes change by what they were off** (on an extrusion
+  that runs aslant from its profile, by more than that), mid-side nodes included: 0.63 mm on a pipe panel of radius 2 m with one divided end, at 0.2 m elements; 0.3, 1.8 and 6.3 mm on a
   quarter of that pipe with an end cut at 30, 45 and 60 degrees, at 0.5 m; 78 mm where a zone of 0.05 m elements stands
   at one corner of 0.8 m ones. Nodes on edges, elements and numbering are unchanged, and so are, to the last bit, panels
   between straight undivided ends with even elements, and flat faces. A beam with a scalar offset along such a face can
