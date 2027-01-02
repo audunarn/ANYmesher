@@ -285,6 +285,32 @@ def test_the_middle_of_a_single_quadratic_element_is_no_node():
         assert _fit(surface, grid, True) is grid
 
 
+CLOSED = BezierDirectrix(((0.0, 0.0, 0.0), (2.0, 2.0, 0.0), (-2.0, 2.0, 0.0), (0.0, 0.0, 0.0)))
+
+
+@pytest.mark.parametrize("quadratic", (False, True))
+@pytest.mark.parametrize("profile,first,last,split,across", (
+    (CLOSED, 0.0, 0.3, 0.35, 8), (CLOSED, 0.7, 1.0, 0.35, 8), (CLOSED, 1.0, 0.7, 0.35, 8), (CLOSED, 0.0, 1.0, 0.45, 16),
+    (EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.4, 0.0), 0.0, math.pi), 0.0, 1.0, 0.45, 6),
+), ids=("closed, start", "closed, end", "closed, end backwards", "closed, whole", "coarse oval"))
+def test_closed_and_coarse_profiles_are_met(profile, first, last, split, across, quadratic):
+    _met(profile, first, last, split, across, quadratic)
+
+
+def test_one_quadratic_element_round_a_deep_parabola_is_met():
+    profile = BezierDirectrix(((-1.0, 0.0, 0.0), (0.0, 4.0, 0.0), (1.0, 0.0, 0.0)))
+    _met(profile, 0.0, 1.0, 0.53, 2, True)
+
+
+def _met(profile, first, last, split, across, quadratic):
+    surface, grid = _wall(profile, (0.0, 0.0, 2.0), first, last, split, across)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fitted = _fit(surface, grid, quadratic)
+    assert fitted is not grid
+    assert _off_profile(profile, (0.0, 0.0, 2.0), fitted[1:-1, 1:-1], first, last).max() < 1.0e-13
+
+
 def test_a_coarse_oval_wall_is_not_taken_for_one_that_turns_back():
     oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.32, 0.0), math.radians(-114.0), math.radians(228.0))
     surface, grid = _wall(oval, (0.0, 0.0, 1.0), 0.0, 1.0, 0.49, across=3, along=4)   # one goes round the narrow end
@@ -382,9 +408,9 @@ def test_a_point_far_off_or_on_the_axis_leaves_the_filling_alone(share):
         assert fit_to_surface(model, face, grid) is grid
 
 
-def test_a_profile_that_turns_back_between_neighbours_leaves_the_filling_alone():
-    """The legs are 8 mm apart, and points of the sides are taken to be on the other one."""
+def test_sides_taken_for_the_other_leg_of_a_hairpin_leave_the_filling_alone():
+    """The legs are 8 mm apart."""
     surface, grid = _wall(BezierDirectrix(((0.0, 1.0, 0.0), (-1.5, 0.2, 0.0), (0.0, -1.0, 0.0), (0.008, -1.0, 0.0),
                                            (-1.492, 0.2, 0.0), (0.008, 1.0, 0.0))), (0.0, 0.0, 2.0), 0.05, 0.40, 0.3)
-    with pytest.warns(RuntimeWarning, match="ExtrudedSurface, because its profile turns back"):
+    with pytest.warns(RuntimeWarning, match="ExtrudedSurface, because their nearest places are far along"):
         assert _fit(surface, grid) is grid

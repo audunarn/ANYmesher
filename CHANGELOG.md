@@ -12,7 +12,8 @@
   move with the directions of the elements beside it. Where a place cannot be told with certainty the filling is kept
   and a `RuntimeWarning` says why: sides that do not lie on the surface within the tolerance of the model, a distance
   above a quarter of the radius there (on an extrusion, 5 % of the size of the face), an extruded profile that comes
-  back close to itself, or a mesh that would fold. Ruled, Coons and NURBS faces are filled as before.
+  back close to itself, or a mesh that would fold. Nodes no farther off than twice what the sides of their face are stay
+  as they were, without a warning. Ruled, Coons and NURBS faces are filled as before.
 - New: `mesh_plate_joint` makes a repeatable solid mesh of a joint of flat plates, from the body that
   `anygeometry.joined_plates.join_plates` gives. It covers plates at right angles, such as a square T, and refuses other joints by name.
   `validate_plate_joint_mesh` checks such a mesh against its body. `VolumeMesh.face_owners` also accepts `JointSurface`

@@ -59,7 +59,8 @@ def _extruded(surface, grid: np.ndarray):
     place in the plane of the profile, which is the shortest way where the
     extrusion is square to it. The parameters inside start from those of the
     four sides, so that a point stays on its own part of a profile that comes
-    back near itself.
+    back near itself. A side taken to be on another part is off the surface by
+    the gap between them, which the caller sees.
     """
     directrix, vector = surface.directrix, np.asarray(surface.vector, dtype=float)
     size = np.linalg.norm(np.ptp(grid.reshape(-1, 3), axis=0))
@@ -72,15 +73,22 @@ def _extruded(surface, grid: np.ndarray):
             return None
     nu, nv = grid.shape[:2]
     t = directrix.invert(np.concatenate((a, b[1:], c[-2::-1], d[-2::-1])))
-    period = 2.0 * np.pi / abs(directrix.sweep_angle) if isinstance(directrix, EllipseDirectrix) else None
-    if period is not None:
-        t = np.unwrap(t, period=period)
+    oval = isinstance(directrix, EllipseDirectrix)
+    if oval:
+        t = np.unwrap(t, period=2.0 * np.pi / abs(directrix.sweep_angle))
+    elif np.linalg.norm(np.ptp(directrix.point(np.array((0.0, 1.0))), axis=0)) <= 1.0e-9 * size:
+        # The two ends of a closed profile are one place; take the end its neighbours are at.
+        t = np.unwrap(t, period=1.0)
+        t -= np.floor(t.mean())
+        if t.min() < -1.0e-9 or t.max() > 1.0 + 1.0e-9:
+            raise _Unsure("it goes past the ends of its profile")
     a, b, c, d = np.split(t, np.cumsum([nu, nv - 1, nu - 1]))
     b, c, d = np.append(a[-1], b), np.append(c[::-1], b[-1]), np.append(d[::-1], c[-1])
     d[0] = a[0]
     u, v = np.linspace(0.0, 1.0, nu)[:, None], np.linspace(0.0, 1.0, nv)[None, :]
     t = ((1.0 - v) * a[:, None] + v * c[:, None] + (1.0 - u) * d + u * b - (
         (1.0 - u) * (1.0 - v) * a[0] + u * (1.0 - v) * a[-1] + u * v * c[-1] + (1.0 - u) * v * c[0]))
+    guess = t[_INSIDE].copy()
     for _ in range(40):
         # The sides have their places; a profile may stand still at its end.
         now = t[_INSIDE]
@@ -92,17 +100,15 @@ def _extruded(surface, grid: np.ndarray):
         step = np.sum(gap * first, axis=-1) / np.where(bend > 0.5 * speed, bend, speed)
         if np.max(np.abs(step) * np.sqrt(speed)) <= 1.0e-12 * size:
             break
-        t[_INSIDE] = now - step if period is not None else np.clip(now - step, 0.0, 1.0)
+        t[_INSIDE] = now - step if oval else np.clip(now - step, 0.0, 1.0)
     else:
         raise _Unsure("their nearest places cannot be told")
     place = directrix.point(t)
-    # Between neighbours a free profile must take the short way. An oval has one place for a direction.
-    for at, drawn in ((t, place), (t.T, np.swapaxes(place, 0, 1))) if period is None else ():
-        half, middle = 0.5 * (drawn[1:] - drawn[:-1]), directrix.point(0.5 * (at[1:] + at[:-1]))
-        if np.any(np.linalg.norm(middle - drawn[:-1] - half, axis=-1) > np.linalg.norm(half, axis=-1) + 1.0e-6 * size):
-            raise _Unsure("its profile turns back between neighbouring nodes")
+    far = _FAR_EXTRUDED * size
+    if np.max(np.abs(t[_INSIDE] - guess) * np.sqrt(speed)) > 2.0 * far:
+        raise _Unsure("their nearest places are far along its profile")
     normal = np.cross(first, vector)
-    return place - flat, normal / np.linalg.norm(normal, axis=-1)[..., None], _FAR_EXTRUDED * size
+    return place - flat, normal / np.linalg.norm(normal, axis=-1)[..., None], far
 
 
 def _slopes() -> np.ndarray:
@@ -132,9 +138,10 @@ def _inverted(grid: np.ndarray) -> np.ndarray:
 
 
 def _turned_over(before: np.ndarray, after: np.ndarray) -> bool:
-    """Whether an element is turned over that was not."""
+    """Whether 8-node elements fold or turn over that did not; the middles of a grid's elements have no nodes."""
     found = _inverted(after)
-    return bool(np.any(found) and np.any(found & ~_inverted(before)))
+    return bool(np.any(found) and np.any(found & ~_inverted(before))) or (
+        grid_folds(after[::2, ::2]) and not grid_folds(before[::2, ::2]))
 
 
 def fit_to_surface(geometry, face_id: int, grid: np.ndarray, quadratic: bool = False) -> np.ndarray:
@@ -145,8 +152,9 @@ def fit_to_surface(geometry, face_id: int, grid: np.ndarray, quadratic: bool = F
     surface to rounding, and where it is no farther off than twice what the
     sides are. So it is, with a warning, where a point cannot be placed with
     certainty: the sides do not lie on the surface within the tolerance of the
-    model, a point is far off, an extruded profile turns back between
-    neighbours, or the moved grid would fold or turn an element over. In a
+    model, a point is far off or belongs to another part of an extruded profile
+    that comes back near itself, or the moved grid would fold or turn an
+    element over. In a
     ``quadratic`` grid every other station holds mid-side nodes.
     """
     face = geometry.faces[face_id]
@@ -185,6 +193,6 @@ def _fitted(surface, grid: np.ndarray, tolerance, quadratic: bool) -> np.ndarray
         raise _Unsure(f"they are up to {off.max():.3g} off it")
     moved = grid.copy()
     moved[_INSIDE] += move[_INSIDE]
-    if grid_folds(moved) or quadratic and _turned_over(grid, moved):
+    if _turned_over(grid, moved) if quadratic else grid_folds(moved):
         raise _Unsure("the mesh would fold there")
     return moved
