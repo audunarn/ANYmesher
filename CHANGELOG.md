@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Nodes inside a mapped face on a cylinder, cone or extrusion now lie on that surface. They were filled in from the four
+  sides alone, which is a little off where an end is cut aslant or is divided in two by another member: up to 0.63 mm on
+  a pipe panel of radius 2 m with one divided end, at 0.2 m elements. **Such meshes change by that distance**, mid-side
+  nodes included. Nodes on edges, elements and numbering are unchanged, and so are, to the last bit, panels between
+  straight undivided ends and flat faces. A beam with a scalar offset along such a face can move with the directions of
+  the elements beside it. The filling is kept as it was where its sides do not lie on the surface within the tolerance
+  of the model, where a point is more than a twentieth of the radius off, and where the moved mesh would fold.
 - New: `mesh_plate_joint` makes a repeatable solid mesh of a joint of flat plates, from the body that
   `anygeometry.joined_plates.join_plates` gives. It covers plates at right angles, such as a square T, and refuses other joints by name.
   `validate_plate_joint_mesh` checks such a mesh against its body. `VolumeMesh.face_owners` also accepts `JointSurface`
