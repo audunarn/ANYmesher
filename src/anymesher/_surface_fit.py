@@ -126,22 +126,24 @@ def _slopes() -> np.ndarray:
 _SLOPES = _slopes()
 
 
-def _inverted(grid: np.ndarray) -> np.ndarray:
-    """Which 8-node elements of a grid turn over at a corner, a mid-side or the middle."""
+def _normals(grid: np.ndarray) -> np.ndarray:
+    """Normals ``(3, 9, n)`` of the 8-node elements of a grid at their middles and nodes."""
     nu, nv = grid.shape[:2]
     nodes = np.stack([grid[i:nu - 2 + i:2, j:nv - 2 + j:2] for i, j in (
         (0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))])
-    shape = nodes.shape[1:3]
     (ax, ay, az), (bx, by, bz) = np.moveaxis((_SLOPES @ nodes.reshape(8, -1)).reshape(2, 9, -1, 3), -1, 1)
-    x, y, z = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
-    return np.min(x * x[0] + y * y[0] + z * z[0], axis=0).reshape(shape) <= 0.0
+    return np.stack((ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx))
 
 
 def _turned_over(before: np.ndarray, after: np.ndarray) -> bool:
-    """Whether 8-node elements fold or turn over that did not; the middles of a grid's elements have no nodes."""
-    found = _inverted(after)
-    return bool(np.any(found) and np.any(found & ~_inverted(before))) or (
-        grid_folds(after[::2, ::2]) and not grid_folds(before[::2, ::2]))
+    """Whether a sound 8-node element of a grid turns over, in part or as a whole.
+
+    The middles of the elements hold no nodes, so they are not looked at.
+    """
+    old, new = _normals(before), _normals(after)
+    sound = np.sum(old * old[:, :1], axis=0) > 0.0
+    kept = (np.sum(new * new[:, :1], axis=0) > 0.0) & (np.sum(new * old, axis=0) > 0.0)
+    return bool(np.any(sound.all(axis=0) & ~kept.all(axis=0)))
 
 
 def fit_to_surface(geometry, face_id: int, grid: np.ndarray, quadratic: bool = False) -> np.ndarray:

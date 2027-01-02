@@ -297,18 +297,28 @@ def test_closed_and_coarse_profiles_are_met(profile, first, last, split, across,
     _met(profile, first, last, split, across, quadratic)
 
 
+def test_three_quadratic_elements_round_an_oval_are_met():
+    """Neighbouring elements meet at a sharp angle, and each is sound."""
+    oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.63, 0.0), -0.5 * math.pi, math.pi)
+    _met(oval, 0.0, 1.0, 0.3, 6, True, along=4)
+
+
 def test_one_quadratic_element_round_a_deep_parabola_is_met():
     profile = BezierDirectrix(((-1.0, 0.0, 0.0), (0.0, 4.0, 0.0), (1.0, 0.0, 0.0)))
     _met(profile, 0.0, 1.0, 0.53, 2, True)
 
 
-def _met(profile, first, last, split, across, quadratic):
-    surface, grid = _wall(profile, (0.0, 0.0, 2.0), first, last, split, across)
+def _met(profile, first, last, split, across, quadratic, along=6):
+    surface, grid = _wall(profile, (0.0, 0.0, 2.0), first, last, split, across, along)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         fitted = _fit(surface, grid, quadratic)
     assert fitted is not grid
-    assert _off_profile(profile, (0.0, 0.0, 2.0), fitted[1:-1, 1:-1], first, last).max() < 1.0e-13
+    nodes = np.zeros(grid.shape[:2], dtype=bool)
+    nodes[1:-1, 1:-1] = True
+    if quadratic:
+        nodes[1::2, 1::2] = False
+    assert _off_profile(profile, (0.0, 0.0, 2.0), fitted[nodes], first, last).max() < 1.0e-13
 
 
 def test_a_coarse_oval_wall_is_not_taken_for_one_that_turns_back():
@@ -361,15 +371,21 @@ def _inverted(grid):
                    for y in np.linspace(-1, 1, 5)], axis=0) <= 0.0
 
 
-def test_an_element_turned_over_by_its_mid_side_nodes_is_found():
-    from anymesher import _surface_fit
+def test_an_element_turned_over_by_its_nodes_is_found():
+    from anymesher._surface_fit import _turned_over
 
     u = np.linspace(0.0, 1.0, 9)
     grid = np.stack((*np.meshgrid(u, u, indexing="ij"), np.zeros((9, 9))), axis=2)
-    assert not _surface_fit._inverted(grid).any() and not _inverted(grid).any()
-    grid[3, 4, 0] += 0.08           # a mid-side node beyond a quarter of its side
-    found = _surface_fit._inverted(grid)
-    assert found.sum() == 2 and np.array_equal(found, _inverted(grid))
+    assert not _turned_over(grid, grid) and not _inverted(grid).any()
+    for along, turned in ((0.02, False), (0.08, True)):         # a mid-side node, past a quarter of its side
+        moved = grid.copy()
+        moved[3, 4, 0] += along
+        assert _turned_over(grid, moved) is turned and _inverted(moved).any() == turned
+    assert not _turned_over(moved, moved)                       # it was so before
+    unused = grid.copy()
+    unused[3, 3] += 0.3                                         # the middle of an element
+    assert not _turned_over(grid, unused)
+    assert _turned_over(grid, grid * (-1.0, 1.0, 1.0))          # every element as a whole
 
 
 def _grid(model, face, size=0.2):
