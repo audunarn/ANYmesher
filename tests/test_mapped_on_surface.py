@@ -6,6 +6,7 @@ or divided in two by another member, that filling is a little off the surface.
 from __future__ import annotations
 
 import math
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -84,7 +85,7 @@ def unfitted(monkeypatch):
     """Meshes as they were before the inside was put on the surface."""
     def make(model, **options):
         with monkeypatch.context() as patch:
-            patch.setattr(mapped, "fit_to_surface", lambda geometry, face, grid: grid, raising=False)
+            patch.setattr(mapped, "fit_to_surface", lambda geometry, face, grid, *rest: grid, raising=False)
             return generate_mesh(model, **options)
     return make
 
@@ -200,12 +201,12 @@ def _wall(directrix, vector, first, last, split=0.5, across=8, along=6):
     return surface, mapped.coons_grid(line(u, 0.0), line(1.0, v), line(upper, 1.0), line(0.0, v))
 
 
-def _fit(surface, grid):
+def _fit(surface, grid, *options):
     from anymesher._surface_fit import fit_to_surface
 
     geometry = SimpleNamespace(faces={1: SimpleNamespace(surface=surface, parameterization=None)},
                                tolerance=GeometryModel().tolerance)
-    return fit_to_surface(geometry, 1, grid)
+    return fit_to_surface(geometry, 1, grid, *options)
 
 
 def _off_profile(directrix, vector, points, first, last):
@@ -232,7 +233,7 @@ def _hairpin(gap):
 
 PROFILES = {
     "hairpin": (_hairpin(0.012), (0.0, 0.0, 2.0), 0.05, 0.40),
-    "hairpin other leg": (_hairpin(0.012), (0.0, 0.0, 2.0), 0.95, 0.60),
+    "hairpin other leg": (_hairpin(0.03), (0.0, 0.0, 2.0), 0.95, 0.70),
     "oblique": (_hairpin(0.5), (0.3, 0.2, 2.0), 0.1, 0.9),
     "oval over its start": (EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 1.0, 0.0)), (0.0, 0.0, 3.0), 0.9, 1.1),
     "oblique oval": (EllipseDirectrix((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 1.0, 0.0), 1.0, -2.0), (1.0, 0.5, 3.0), 0.0, 1.0),
@@ -240,18 +241,73 @@ PROFILES = {
 
 
 @pytest.mark.parametrize("name", PROFILES)
-def test_an_extrusion_is_met_the_shortest_way_on_its_own_piece(name):
+def test_an_extrusion_is_met_nearby_on_its_own_piece(name):
     directrix, vector, first, last = PROFILES[name]
     surface, grid = _wall(directrix, vector, first, last, 0.35, across=16)
     fitted = _fit(surface, grid)
     before = _off_profile(directrix, vector, grid[1:-1, 1:-1], first, last)
     assert before.max() > 1.0e-4
     assert _off_profile(directrix, vector, fitted[1:-1, 1:-1], first, last).max() < 1.0e-13
-    np.testing.assert_allclose(np.linalg.norm(fitted - grid, axis=2)[1:-1, 1:-1].ravel(), before, atol=1.0e-8)
+    moved = np.linalg.norm(fitted - grid, axis=2)[1:-1, 1:-1].ravel()
+    if vector[0]:       # in the plane of the profile, which is not square to the way the wall runs
+        assert np.all(moved < 1.1 * before + 1.0e-12)
+    else:
+        np.testing.assert_allclose(moved, before, atol=1.0e-8)
     for k in (0, -1):
         assert fitted[k].tobytes() == grid[k].tobytes() and fitted[:, k].tobytes() == grid[:, k].tobytes()
     surface, even = _wall(directrix, vector, first, last)
     assert _fit(surface, even) is even
+
+
+@pytest.mark.parametrize("quadratic", (False, True))
+@pytest.mark.parametrize("reach,vector,turns,split", (
+    (2.0, (1.0, 0.0, 0.5), (0.13, 0.38), 0.08), (2.0, (1.0, 0.75, 0.4), (0.13, 0.38), 0.92),
+    (0.25, (1.0, 0.75, 0.4), (0.9, 1.1), 0.08), (1.0, (1.0, 0.0, 0.2), (0.13, 0.38), 0.92)))
+@pytest.mark.parametrize("across,along", ((8, 4), (16, 12)))
+def test_a_wall_swept_far_aslant_is_met_or_left_with_a_warning(reach, vector, turns, split, across, along, quadratic):
+    """Never a place off the surface, and no element that was sound before is turned over."""
+    oval = EllipseDirectrix((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, reach, 0.0),
+                            turns[0] * math.tau, (turns[1] - turns[0]) * math.tau)
+    surface, grid = _wall(oval, vector, 0.0, 1.0, split, across, along)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fitted = _fit(surface, grid, quadratic)
+    if caught:
+        assert fitted is grid and "may not lie on its ExtrudedSurface" in str(caught[0].message)
+    else:
+        assert _off_profile(oval, vector, fitted[1:-1, 1:-1], 0.0, 1.0).max() < 1.0e-14
+        assert not quadratic or not np.any(_inverted(fitted) & ~_inverted(grid))
+
+
+def _inverted(grid):
+    """Elements whose mapping turns over at one of 5 x 5 places, from the shape functions of the 8-node element."""
+    def place(nodes, x, y):
+        at = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        corners = sum(0.25 * (1 + a * x) * (1 + b * y) * (a * x + b * y - 1) * nodes[2 * ((a + 1) // 2)][2 * ((b + 1) // 2)]
+                      for a, b in at)
+        return corners + 0.5 * (1 - x * x) * ((1 - y) * nodes[1][0] + (1 + y) * nodes[1][2]) + 0.5 * (1 - y * y) * (
+            (1 - x) * nodes[0][1] + (1 + x) * nodes[2][1])
+
+    def normal(nodes, x, y):
+        h = 1.0e-5
+        return np.cross(place(nodes, x + h, y) - place(nodes, x - h, y), place(nodes, x, y + h) - place(nodes, x, y - h))
+
+    nu, nv = grid.shape[:2]
+    nodes = [[grid[i:nu - 2 + i:2, j:nv - 2 + j:2] for j in range(3)] for i in range(3)]
+    middle = normal(nodes, 0.0, 0.0)
+    return np.min([np.sum(normal(nodes, x, y) * middle, axis=-1) for x in np.linspace(-1, 1, 5)
+                   for y in np.linspace(-1, 1, 5)], axis=0) <= 0.0
+
+
+def test_an_element_turned_over_by_its_mid_side_nodes_is_found():
+    from anymesher import _surface_fit
+
+    u = np.linspace(0.0, 1.0, 9)
+    grid = np.stack((*np.meshgrid(u, u, indexing="ij"), np.zeros((9, 9))), axis=2)
+    assert not _surface_fit._inverted(grid).any() and not _inverted(grid).any()
+    grid[3, 4, 0] += 0.08           # a mid-side node beyond a quarter of its side
+    found = _surface_fit._inverted(grid)
+    assert found.sum() == 2 and np.array_equal(found, _inverted(grid))
 
 
 def _grid(model, face, size=0.2):

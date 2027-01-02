@@ -801,7 +801,7 @@ def _build_face(
             "an L-shaped plate). Mesh it with the native strategy, or split it "
             "into four-sided patches."
         )
-    blended = fit_to_surface(geometry, face_id, blended)
+    blended = fit_to_surface(geometry, face_id, blended, step == 2)
     if step == 1:
         # Keep the original i-then-j numbering and the unchanged Coons values.
         # Row views avoid copying the full interior coordinate array.
